@@ -10,14 +10,23 @@ from typing import Any
 
 from sqlalchemy import case, func, literal_column, select
 
-from qnu.domains.knowledge.document_identity import document_number_key
+from qnu.domains.knowledge.document_identity import (
+    doc_key_matches_target,
+    document_number_key,
+    is_bare_preamble_doc_number,
+)
+from qnu.domains.knowledge.document_identity import (
+    extract_query_doc_keys as _extract_identity_query_doc_keys,
+)
 from qnu.domains.knowledge.index.models import IndexChunk
 from qnu.domains.knowledge.index.presentation import PRESENTATION_VERSION, rerank_text
+from qnu.domains.knowledge.index.relations import resolve_source_doc_number
 from qnu.domains.knowledge.publication.evidence import digest
 from qnu.domains.modelops import rerank as runtime_service
 from qnu.domains.modelops.usage.service import usage_service
 from qnu.platform.errors import AppException, Conflict
 from qnu.platform.logging import get_logger
+from qnu.platform.text import strip_diacritics_lower as _strip_vietnamese_diacritics
 from qnu.ports.provider_execution import bind_usage
 from qnu.ports.vector_store import VectorHit
 
@@ -45,7 +54,6 @@ _VN_PLAIN = (
     "aaaaaaaaaaaaaaaaadeeeeeeeeeeeiiiiiooooooooooooooooouuuuuuuuuuuyyyyy"
 )
 _VN_ACCENT_SET = frozenset(_VN_ACCENTED)
-_VN_TRANSLATE = str.maketrans(_VN_ACCENTED, _VN_PLAIN)
 _ROW_CARD_ENTITY_RE = re.compile(r"Đối tượng:\s*([^|\n(]+)")
 _INITIALISM_RE = re.compile(r"^[A-Za-z]{2,8}$")
 
@@ -71,10 +79,6 @@ def _is_mostly_unaccented_vietnamese(text: str) -> bool:
         return False
     accented = sum(1 for w in words if _has_vietnamese_diacritics(w))
     return accented == 0 or (len(words) >= 6 and (accented / len(words)) < 0.35)
-
-
-def _strip_vietnamese_diacritics(text: str) -> str:
-    return unicodedata.normalize("NFC", text or "").casefold().translate(_VN_TRANSLATE)
 
 
 def _phrase_initials(label: str) -> str:
@@ -555,27 +559,46 @@ def _hit_doc_number_key(hit) -> str:
     structure = getattr(hit, "structure", None)
     if not isinstance(structure, dict):
         return ""
-    for ctx_key in ("context", "search_context"):
-        ctx = structure.get(ctx_key)
-        if isinstance(ctx, dict):
-            doc_num = ctx.get("document_number")
-            if isinstance(doc_num, str) and doc_num:
-                key = document_number_key(doc_num)
-                if key:
-                    return key
+    resolved = resolve_source_doc_number(
+        structure,
+        getattr(hit, "text", None),
+        raw_title=getattr(hit, "source_title", None),
+    )
+    if resolved:
+        key = document_number_key(resolved)
+        if key:
+            return key
+    search_ctx = structure.get("search_context")
+    if isinstance(search_ctx, dict):
+        doc_num = search_ctx.get("document_number")
+        if isinstance(doc_num, str) and doc_num and not is_bare_preamble_doc_number(doc_num):
+            key = document_number_key(doc_num)
+            if key:
+                return key
     for ann in structure.get("retrieval_metadata") or ():
         if isinstance(ann, dict):
             doc_num = (ann.get("values") or {}).get("document_number")
-            if isinstance(doc_num, str) and doc_num:
+            if isinstance(doc_num, str) and doc_num and not is_bare_preamble_doc_number(doc_num):
                 key = document_number_key(doc_num)
                 if key:
                     return key
     return ""
 
 
+def _matching_target_doc_key(hit_key: str, target_doc_keys: set[str]) -> str | None:
+    if not hit_key:
+        return None
+    if hit_key in target_doc_keys:
+        return hit_key
+    for target in target_doc_keys:
+        if doc_key_matches_target(hit_key, target):
+            return target
+    return None
+
+
 def extract_query_doc_keys(query: str) -> set[str]:
-    """Extract canonical administrative document number keys mentioned explicitly in a query."""
-    keys: set[str] = set()
+    """Extract canonical administrative document number keys (full or shorthand) in a query."""
+    keys = _extract_identity_query_doc_keys(query)
     for match in DOC_CODE_PATTERN.finditer(query or ""):
         key = document_number_key(match.group(0))
         if key:
@@ -644,8 +667,8 @@ def fuse(
     if target_doc_keys and len(target_doc_keys) >= 2 and len(hits) > len(ranked):
         by_doc: dict[str, list[str]] = defaultdict(list)
         for key in sorted(hits, key=lambda cid: (-scores[cid], cid)):
-            dk = _hit_doc_number_key(hits[key])
-            if dk in target_doc_keys:
+            dk = _matching_target_doc_key(_hit_doc_number_key(hits[key]), target_doc_keys)
+            if dk is not None:
                 by_doc[dk].append(key)
         present_keys = [dk for dk in sorted(target_doc_keys) if by_doc.get(dk)]
         if len(present_keys) >= 2:
@@ -653,8 +676,8 @@ def fuse(
             chosen = set(ranked)
             doc_counts: dict[str, int] = defaultdict(int)
             for cid in ranked:
-                dk = _hit_doc_number_key(hits[cid])
-                if dk in target_doc_keys:
+                dk = _matching_target_doc_key(_hit_doc_number_key(hits[cid]), target_doc_keys)
+                if dk is not None:
                     doc_counts[dk] += 1
             needed_ids: list[str] = []
             for dk in present_keys:
@@ -675,8 +698,8 @@ def fuse(
                 for idx in range(len(ranked) - 1, -1, -1):
                     if len(evict_indices) >= len(needed_ids):
                         break
-                    dk = _hit_doc_number_key(hits[ranked[idx]])
-                    if dk not in target_doc_keys or temp_counts.get(dk, 0) > per_doc_floor:
+                    dk = _matching_target_doc_key(_hit_doc_number_key(hits[ranked[idx]]), target_doc_keys)
+                    if dk is None or temp_counts.get(dk, 0) > per_doc_floor:
                         evict_indices.append(idx)
                         if dk in temp_counts:
                             temp_counts[dk] -= 1
@@ -828,8 +851,8 @@ def apply_source_diversity(
     if target_doc_keys and len(target_doc_keys) >= 2:
         doc_buckets: dict[str, list] = defaultdict(list)
         for hit in candidates:
-            dk = _hit_doc_number_key(hit)
-            if dk in target_doc_keys:
+            dk = _matching_target_doc_key(_hit_doc_number_key(hit), target_doc_keys)
+            if dk is not None:
                 doc_buckets[dk].append(hit)
         present_keys = sorted(
             (dk for dk in target_doc_keys if doc_buckets.get(dk)),

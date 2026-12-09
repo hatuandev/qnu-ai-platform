@@ -16,6 +16,7 @@ from qnu.domains.rag.answer.table_selection import (
     select_catalog,
 )
 from qnu.platform.errors import AppException
+from qnu.platform.text import fold_vn
 
 MANDATORY_ADDED_KINDS = frozenset(
     {
@@ -57,6 +58,67 @@ _POINT_LOOKUP_STOPWORDS = frozenset(
     }
 )
 _ALNUM_CODE_RE = re.compile(r"\b(?:[A-Za-z]\d{2,}|\d{5,})\b")
+
+
+_COMPACT_JSON = {"ensure_ascii": False, "separators": (",", ":")}
+
+
+def _select_optional_evictions(
+    sources: list,
+    trimmable: list[int],
+    envelope: dict,
+    excess: int,
+    rank,
+) -> list[int]:
+    """Return optional source indices to evict in exact worst-first order without over-trimming."""
+    ordered = sorted(
+        trimmable,
+        key=lambda index: (rank(sources[index].chunk_id), index),
+        reverse=True,
+    )
+    ev_bytes: dict[str, int] = {}
+    same_targets: set[str] = set()
+    for item in envelope.get("evidence") or ():
+        if not isinstance(item, dict):
+            continue
+        eid = item.get("id")
+        if eid:
+            ev_bytes[eid] = len(json.dumps(item, **_COMPACT_JSON).encode()) + 1
+        same = item.get("same")
+        if same:
+            same_targets.add(same)
+    tbl_bytes = {
+        t["id"]: len(json.dumps(t, **_COMPACT_JSON).encode()) + 1
+        for t in envelope.get("tables") or ()
+        if isinstance(t, dict) and t.get("id")
+    }
+    unsel_bytes = {
+        u["id"]: len(json.dumps(u, **_COMPACT_JSON).encode()) + 1
+        for u in envelope.get("unselectable") or ()
+        if isinstance(u, dict) and u.get("id")
+    }
+    aux_blob = json.dumps(
+        {k: envelope[k] for k in ("computed", "cross_doc_links", "plan") if k in envelope},
+        **_COMPACT_JSON,
+    )
+
+    def _upper_bound(eid: str) -> int:
+        return ev_bytes.get(eid, 0) + tbl_bytes.get(eid, 0) + unsel_bytes.get(eid, 0) + 128
+
+    to_drop = [ordered[0]]
+    first_eid = sources[ordered[0]].evidence_id
+    if first_eid in same_targets or f'"{first_eid}"' in aux_blob:
+        return to_drop
+    saved_upper = _upper_bound(first_eid)
+    for idx in ordered[1:]:
+        if saved_upper >= excess:
+            break
+        eid = sources[idx].evidence_id
+        if eid in same_targets or f'"{eid}"' in aux_blob:
+            break
+        to_drop.append(idx)
+        saved_upper += _upper_bound(eid)
+    return to_drop
 
 
 def _anchor_rank(context: dict):
@@ -350,8 +412,6 @@ def pack_messages(req, sources, context, **options):
         or enumeration_requested
         or bool(_MULTI_ROW_CUE.search(resolved_q or ""))
     )
-    from qnu.domains.knowledge.index.edges import fold_vn
-
     is_open_collection_enum = bool(
         needs["count"]
         or re.search(
@@ -392,6 +452,7 @@ def pack_messages(req, sources, context, **options):
     mandatory.update(mandatory_added_ids)
     mandatory.update(bridge_priority_ids)
     optional = {item["chunk_id"] for item in added if item["chunk_id"] not in mandatory}
+    multi_facet_trimmable = set(context.get("multi_facet_trimmable_ids") or ())
     rank = _anchor_rank(context)
     skipped = []
     while True:
@@ -531,23 +592,25 @@ def pack_messages(req, sources, context, **options):
             )
             if key in envelope
         }
-        size = len(json.dumps(evidence, ensure_ascii=False, separators=(",", ":")).encode())
+        size = len(json.dumps(evidence, **_COMPACT_JSON).encode())
         if size <= req.context_max_bytes:
             context["computed"] = computed_summary
             return messages, cells, evidence, size, skipped
         trimmable = [index for index, source in enumerate(sources) if source.chunk_id in optional]
         if trimmable:
-            worst = max(trimmable, key=lambda index: (rank(sources[index].chunk_id), index))
-            skipped.append(sources.pop(worst).chunk_id)
+            to_drop = _select_optional_evictions(
+                sources, trimmable, envelope, size - req.context_max_bytes, rank
+            )
+            for idx in to_drop:
+                skipped.append(sources[idx].chunk_id)
+            drop_set = set(to_drop)
+            sources[:] = [s for idx, s in enumerate(sources) if idx not in drop_set]
             continue
         if context.get("allow_table_budget_trim") and len(sources) > 1:
-            clause_ids = {
-                item["chunk_id"] for item in added if item.get("kind") in MANDATORY_ADDED_KINDS
-            }
             trimmable_tables = [
                 index
                 for index, source in enumerate(sources)
-                if source.kind == "table" and source.chunk_id not in clause_ids
+                if source.kind == "table" and source.chunk_id not in mandatory_added_ids
             ]
             if trimmable_tables:
                 # Drop the lowest-relevance / worst-ranked table chunk first instead of failing 422.
@@ -561,7 +624,6 @@ def pack_messages(req, sources, context, **options):
                 )
                 skipped.append(sources.pop(worst_table).chunk_id)
                 continue
-        multi_facet_trimmable = set(context.get("multi_facet_trimmable_ids") or ())
         if multi_facet_trimmable and len(sources) > 1:
             trimmable_tail = [
                 index

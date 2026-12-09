@@ -220,10 +220,46 @@ def resolve_column_headers(
 
 
 class TableHeaderInheritanceTracker:
-    """Single source of truth for cross-page table header inheritance across chunking, row_cards & facts."""
+    """Single source of truth for cross-page table header & group-banner inheritance."""
 
     def __init__(self) -> None:
         self._by_cols: dict[int, tuple[int, str, list[list[dict]], str]] = {}
+        self._group_by_cols: dict[int, tuple[int, str, str]] = {}
+
+    def record_trailing_group(
+        self,
+        cols: int,
+        *,
+        page_number: int | None,
+        heading_key: str,
+        group: str | None,
+    ) -> None:
+        """Record the active group banner open at the end of a page's table."""
+        if cols <= 0 or not isinstance(page_number, int):
+            return
+        cleaned = (group or "").strip()
+        if cleaned:
+            self._group_by_cols[cols] = (page_number, heading_key, cleaned)
+        else:
+            self._group_by_cols.pop(cols, None)
+
+    def inherited_group(
+        self,
+        cols: int,
+        *,
+        page_number: int | None,
+        heading_key: str,
+    ) -> str | None:
+        """Return open group banner from immediately preceding page when width and heading match."""
+        if cols <= 0 or not isinstance(page_number, int):
+            return None
+        prev = self._group_by_cols.get(cols)
+        if prev is None:
+            return None
+        prev_page, prev_heading, prev_group = prev
+        if page_number == prev_page + 1 and heading_key == prev_heading:
+            return prev_group
+        return None
 
     def resolve(
         self,
@@ -281,5 +317,11 @@ class TableHeaderInheritanceTracker:
         ):
             # Advance page pointer so 3+ page continued tables keep inheriting cleanly.
             self._by_cols[cols] = (page_number, prev_heading, prev_rows, prev_cit)
-            return {"source_table_citation": prev_cit, "rows": prev_rows}
+            payload: dict = {"source_table_citation": prev_cit, "rows": prev_rows}
+            active_group = self.inherited_group(
+                cols, page_number=page_number, heading_key=heading_key
+            )
+            if active_group:
+                payload["active_group"] = active_group
+            return payload
         return None

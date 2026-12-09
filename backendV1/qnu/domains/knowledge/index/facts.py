@@ -120,6 +120,7 @@ class UniversalFact(BaseModel):
     detail_md_pointers: dict[str, str] = Field(default_factory=dict)
     applicable_note_ids: list[str] = Field(default_factory=list)
     source_cell_refs: list[str] = Field(default_factory=list)
+    column_indices: list[int] = Field(default_factory=list)
     cross_references: list[str] = Field(default_factory=list)
 
 
@@ -167,6 +168,7 @@ class UniversalTableProjection(BaseModel):
     facts: list[UniversalFact] = Field(default_factory=list)
     raw_rows: list[RawTableRow] = Field(default_factory=list)
     issues: list[str] = Field(default_factory=list)
+    trailing_group: str | None = None
 
     def table_schema(self) -> TableSchemaSummary:
         data_rows = len({f.row_index for f in self.facts if f.row_kind == "data"})
@@ -512,6 +514,7 @@ def project_table(
     small_table_row_limit: int = DEFAULT_SMALL_TABLE_ROWS,
     cross_references: list[str] | None = None,
     inherited_header_rows: list[list[dict]] | None = None,
+    initial_group: str | None = None,
 ) -> UniversalTableProjection:
     """Project one canonical table into Universal Facts (all headed tables) or raw_rows."""
     structure = table if "row_indices" in table else table_structure(table)
@@ -566,6 +569,7 @@ def project_table(
                 small_table_row_limit=small_table_row_limit,
                 cross_references=cross_references,
                 inherited_header_rows=None,
+                initial_group=initial_group,
             )
 
     if not headers:
@@ -634,7 +638,7 @@ def project_table(
     all_column_keys: list[str] = []
     facts: list[UniversalFact] = []
     xrefs = list(cross_references or [])
-    active_banner_group: str | None = None
+    active_banner_group: str | None = (initial_group or "").strip() or None
 
     for row_idx in body_rows:
         row_kind, banner_text = row_classifications[row_idx]
@@ -762,6 +766,7 @@ def project_table(
                     detail_md_pointers=detail_pointers,
                     applicable_note_ids=applicable,
                     source_cell_refs=cell_refs,
+                    column_indices=[col_idx for col_idx, _ in selected_cols],
                     cross_references=list(xrefs),
                 )
             )
@@ -778,4 +783,5 @@ def project_table(
         column_keys=all_column_keys,
         scoped_notes=notes,
         facts=facts,
+        trailing_group=active_banner_group,
     )

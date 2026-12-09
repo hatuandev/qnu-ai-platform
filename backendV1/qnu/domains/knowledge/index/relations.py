@@ -26,6 +26,14 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from qnu.domains.knowledge.document_identity import (
+    infer_document_kind,
+)
+from qnu.domains.knowledge.document_identity import (
+    is_bare_preamble_doc_number as _is_bare_preamble_doc_number,
+)
+
+infer_document_kind_from_number = infer_document_kind
 from qnu.domains.knowledge.index.edges import (
     _DOC_NUMBER_RE,
     _FORMAL_LEGAL_DOC_RE,
@@ -66,35 +74,6 @@ _FEE_SCHEDULE_CUE_RE = re.compile(
     r"\b(?:hoc\s+phi|muc\s+thu|tin\s+chi|tam\s+thu)\b",
     re.IGNORECASE,
 )
-_DOC_KIND_BY_PREFIX_RE = re.compile(
-    r"/(TTLT|TT|QĐ|QD|NĐ|ND|NQ|TB|HD|KH|CV|CT|QC)(?:-|$)",
-    re.IGNORECASE,
-)
-_DOC_KIND_LABELS: dict[str, str] = {
-    "TTLT": "Thông tư liên tịch",
-    "TT": "Thông tư",
-    "QĐ": "Quyết định",
-    "QD": "Quyết định",
-    "NĐ": "Nghị định",
-    "ND": "Nghị định",
-    "NQ": "Nghị quyết",
-    "TB": "Thông báo",
-    "HD": "Hướng dẫn",
-    "KH": "Kế hoạch",
-    "CV": "Công văn",
-    "CT": "Chỉ thị",
-    "QC": "Quy chế",
-}
-
-
-def infer_document_kind_from_number(doc_number: str | None) -> str | None:
-    """Infer Vietnamese administrative document kind from an official document number."""
-    if not doc_number:
-        return None
-    m = _DOC_KIND_BY_PREFIX_RE.search(doc_number.strip())
-    if not m:
-        return None
-    return _DOC_KIND_LABELS.get(m.group(1).upper())
 
 
 # ---------------------------------------------------------------------------
@@ -295,14 +274,6 @@ def normalize_cross_doc_links(
 # ---------------------------------------------------------------------------
 # Shared Layer-1 / Layer-2 read helpers (sidecar O(1) + safe fallback)
 # ---------------------------------------------------------------------------
-
-
-_BARE_PREAMBLE_DECISION_RE = re.compile(r"^\d{1,5}/(?:QĐ|QD|HĐBT|HDBT)$", re.IGNORECASE)
-
-
-def _is_bare_preamble_doc_number(doc_number: str | None) -> bool:
-    """True for bare historical founding-decree numbers without issuing authority (e.g. '1842/QĐ', '02/HĐBT')."""
-    return bool(doc_number and _BARE_PREAMBLE_DECISION_RE.fullmatch(doc_number.strip()))
 
 
 def resolve_source_doc_number(
@@ -535,9 +506,31 @@ def _extract_amends_doc_numbers(text: str, own_key: str) -> list[str]:
     return out
 
 
-def _extract_row_card_entities(text: str) -> list[ChunkEntityRef]:
+def _extract_row_card_entities(
+    text: str, structure: Mapping[str, Any] | None = None
+) -> list[ChunkEntityRef]:
     out: list[ChunkEntityRef] = []
     seen: set[tuple[str, str | None]] = set()
+    fact_records = (structure or {}).get("fact_records") if isinstance(structure, Mapping) else None
+    if isinstance(fact_records, list) and fact_records:
+        for rec in fact_records:
+            if not isinstance(rec, Mapping):
+                continue
+            if rec.get("row_kind") in {"group_header", "inline_note"}:
+                continue
+            name = " ".join(str(rec.get("subject_name") or "").split())
+            code = " ".join(str(rec.get("subject_code") or "").split()) or None
+            if not name:
+                continue
+            key = (name.casefold(), (code or "").upper() or None)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(ChunkEntityRef(name=name, code=code))
+            if len(out) >= MAX_ENTITIES_PER_CHUNK:
+                break
+        if out:
+            return out
     for m in _ROW_CARD_SUBJECT_RE.finditer(text or ""):
         name = " ".join(m.group(1).split())
         code = " ".join(m.group(2).split()) or None
@@ -558,19 +551,51 @@ def _extract_lookup_entry_records(
 ) -> list[LookupEntryRecord]:
     out: list[LookupEntryRecord] = []
     seen: set[tuple[str, tuple[tuple[str, ...], ...]]] = set()
-    if kind == "row_card" and "(Mã:" in text:
-        parsed = parse_lookup_card(text)
-        if parsed is not None:
-            card_items, code = parsed
-            raw_match = _ROW_CARD_SUBJECT_RE.search(text)
-            raw_val = raw_match.group(1).strip() if raw_match else None
-            out.append(
-                LookupEntryRecord(
-                    code=code,
-                    items=[list(item) for item in card_items],
-                    raw_value=raw_val,
+    if kind == "row_card":
+        fact_records = (
+            (structure or {}).get("fact_records") if isinstance(structure, Mapping) else None
+        )
+        if isinstance(fact_records, list) and fact_records:
+            for rec in fact_records:
+                if not isinstance(rec, Mapping):
+                    continue
+                subject = " ".join(str(rec.get("subject_name") or "").split())
+                code = " ".join(str(rec.get("subject_code") or "").split())
+                if not code or "," not in subject or "(" in subject or ")" in subject:
+                    continue
+                parts = [p.strip() for p in subject.split(",") if p.strip()]
+                if not (2 <= len(parts) <= 5):
+                    continue
+                card_items = [content_tokens(p) for p in parts]
+                if any(not item for item in card_items):
+                    continue
+                dedup = (code.upper(), tuple(card_items))
+                if dedup in seen:
+                    continue
+                seen.add(dedup)
+                out.append(
+                    LookupEntryRecord(
+                        code=code,
+                        items=[list(item) for item in card_items],
+                        raw_value=subject,
+                    )
                 )
-            )
+                if len(out) >= MAX_LOOKUP_ENTRIES_PER_CHUNK:
+                    break
+            return out
+        if "(Mã:" in text:
+            parsed = parse_lookup_card(text)
+            if parsed is not None:
+                card_items, code = parsed
+                raw_match = _ROW_CARD_SUBJECT_RE.search(text)
+                raw_val = raw_match.group(1).strip() if raw_match else None
+                out.append(
+                    LookupEntryRecord(
+                        code=code,
+                        items=[list(item) for item in card_items],
+                        raw_value=raw_val,
+                    )
+                )
     elif kind == "table":
         st_dict = dict(structure) if isinstance(structure, Mapping) else None
         for card_items, code in parse_lookup_table_entries(st_dict):
@@ -721,7 +746,9 @@ def compute_run_relations(
 
         for ch in ordered:
             text = ch.text or ""
-            entities = _extract_row_card_entities(text) if ch.kind == "row_card" else []
+            entities = (
+                _extract_row_card_entities(text, ch.structure) if ch.kind == "row_card" else []
+            )
             lookup_entries = _extract_lookup_entry_records(ch.kind, text, ch.structure)
             total_lookup_entries += len(lookup_entries)
             stats["lookup_entries_indexed"] += len(lookup_entries)

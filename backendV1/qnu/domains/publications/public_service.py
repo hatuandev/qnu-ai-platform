@@ -2,8 +2,9 @@
 
 The public surface accepts no identity and no scope from the request. A fixed
 server-built service actor is admitted for read roles only after an enabled
-publication row is resolved; each turn runs without conversation memory and the
-reply is reduced to presentation fields before it leaves the server.
+publication row is resolved; session history and active drafts are kept strictly
+inside the anonymous Redis session and replies are reduced to presentation fields
+before leaving the server.
 """
 
 import asyncio
@@ -29,6 +30,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from qnu.domains.assistants.models import Assistant, AssistantCollection
 from qnu.domains.assistants.schemas import AssistantRagPolicy
 from qnu.domains.assistants.service import assistant_readiness, get_assistant
+from qnu.domains.conversations.direct_chat import (
+    DEFAULT_DIRECT_PERSONA,
+    EMPTY_DIRECT_FALLBACK,
+    build_incomplete_draft_retry_messages,
+    extract_direct_text,
+    finalize_direct_draft,
+    finalize_rag_draft,
+)
 from qnu.domains.conversations.document_export import (
     EXPORT_MEDIA_TYPES,
     NO_KNOWLEDGE_GROUNDING_POLICY,
@@ -41,20 +50,17 @@ from qnu.domains.conversations.document_export import (
     disabled_requested_format,
     enabled_export_formats,
     export_policy_prompt_addon,
-    extract_document_draft,
     is_abnormally_truncated_reply,
     is_incomplete_draft_preamble,
     render_docx,
     render_pdf,
     render_xlsx,
-    requested_export_format,
-    resolve_preferred_format,
     safe_download_filename,
-    strip_document_markers,
     strip_leading_repeated_greeting,
     trim_direct_history,
     vietnam_time_context,
 )
+from qnu.domains.conversations.memory import extract_safe_conversation_memory
 from qnu.domains.identity.service_actor import public_chatbot_actor
 from qnu.domains.knowledge.compilation.models import utcnow
 from qnu.domains.knowledge.index.directory import directory_ready
@@ -704,6 +710,37 @@ async def _load_public_history(session_id: str, limit: int) -> list[dict[str, st
     return cleaned[-cap:]
 
 
+def _build_public_rag_context(
+    history_rows: list[dict[str, str]],
+    current_question: str,
+) -> tuple[list[dict[str, str]] | None, dict | None]:
+    """Build session-scoped history and safe conversation memory for public RAG turns."""
+    if not history_rows:
+        return None, None
+    prior_history = [
+        {
+            "question": item["question"],
+            "answer": item["answer"].strip()[:1200],
+        }
+        for item in history_rows[-6:]
+    ]
+    prior_turns = [
+        {
+            "status": "completed",
+            "question": item["question"],
+            "result": {
+                "status": "answered",
+                "statements": [{"text": item["answer"]}],
+                "sources": [],
+            },
+        }
+        for item in prior_history
+    ]
+    all_turns = [*prior_turns, {"question": current_question}]
+    memory = extract_safe_conversation_memory(prior_turns, all_turns=all_turns)
+    return prior_history, memory
+
+
 async def _append_public_history(
     session_id: str,
     question: str,
@@ -980,10 +1017,7 @@ async def turn(
             else None
         )
         if not collection_ids or social_only:
-            base_persona = (
-                assistant.persona
-                or "Bạn là trợ lý AI của Trường Đại học Quy Nhơn (QNU). Hãy hỗ trợ người dùng chu đáo, thân thiện và chuẩn mực sư phạm."
-            )
+            base_persona = assistant.persona or DEFAULT_DIRECT_PERSONA
             if not collection_ids:
                 system_content = (
                     base_persona
@@ -1014,25 +1048,6 @@ async def turn(
                 if item.answer:
                     messages.append(ChatMessage(role="assistant", content=item.answer))
             messages.append(ChatMessage(role="user", content=req.question))
-
-            def _parse_pub_reply(raw: str) -> str:
-                pub_raw = (raw or "").strip()
-                parsed_text = pub_raw
-                if pub_raw.startswith("{") and pub_raw.endswith("}"):
-                    try:
-                        p = json.loads(pub_raw)
-                        if isinstance(p, dict):
-                            extracted = (
-                                p.get("answer")
-                                or p.get("message")
-                                or p.get("content")
-                                or p.get("text")
-                            )
-                            if extracted and isinstance(extracted, str):
-                                parsed_text = extracted.strip()
-                    except Exception:
-                        pass
-                return parsed_text
 
             with use_account(budget):
                 runtime, chat_req, chat_budget = await prepare_chat_request(
@@ -1096,7 +1111,7 @@ async def turn(
                     return res
 
                 chat_res = await _run_public_completion()
-                pub_ans = _parse_pub_reply(chat_res.content)
+                pub_ans = extract_direct_text(chat_res.content)
                 incomplete_pub_preamble = (
                     not social_only
                     and bool(export_formats)
@@ -1117,61 +1132,31 @@ async def turn(
                         raw_len=len(pub_ans.strip()),
                         incomplete_preamble=incomplete_pub_preamble,
                     )
-                    retry_pub_messages = (
-                        [
-                            *messages,
-                            ChatMessage(role="assistant", content=pub_ans),
-                            ChatMessage(
-                                role="user",
-                                content=(
-                                    "Bạn vừa dừng ở lời dẫn mà chưa xuất nội dung văn bản. "
-                                    "Hãy xuất NGAY toàn bộ bản thảo hoàn chỉnh đặt trong cặp thẻ "
-                                    '<<<DOCUMENT title="..." layout="administrative" format="docx">>> ... <<<END_DOCUMENT>>>.'
-                                ),
-                            ),
-                        ]
-                        if incomplete_pub_preamble
-                        else messages
+                    retry_pub_messages = build_incomplete_draft_retry_messages(
+                        messages, pub_ans, incomplete_preamble=incomplete_pub_preamble
                     )
                     retry_res = await _run_public_completion(
                         call_messages=retry_pub_messages, is_retry=True
                     )
-                    retry_ans = _parse_pub_reply(retry_res.content)
+                    retry_ans = extract_direct_text(retry_res.content)
                     if retry_ans.strip():
                         pub_ans = retry_ans
             if not social_only:
                 pub_ans = strip_leading_repeated_greeting(pub_ans, len(trimmed_history))
             if not pub_ans or pub_ans == "{}":
-                pub_ans = (
-                    "Tôi đã ghi nhận câu hỏi của bạn. Về nội dung này, bạn có thể diễn đạt cụ thể hơn "
-                    "hoặc cung cấp thêm chi tiết để mình hỗ trợ chính xác nhất nhé."
-                )
-            pub_draft: PublicDocumentDraft | None = None
-            disabled_fmt = disabled_requested_format(req.question, export_formats)
-            if disabled_fmt is not None:
-                pub_ans = (
-                    strip_document_markers(pub_ans, remove_blocks=True)
-                    or disabled_format_refusal_message(disabled_fmt)
-                )
-            elif export_formats and not social_only:
-                pub_ans, extracted_draft = extract_document_draft(
-                    pub_ans,
-                    req.question,
-                    has_active_draft=latest_draft is not None,
-                )
-                if extracted_draft is None and latest_draft is not None:
-                    req_fmt = requested_export_format(req.question)
-                    if req_fmt is not None and req_fmt in export_formats:
-                        extracted_draft = latest_draft
-                if extracted_draft is not None:
-                    extracted_draft = resolve_preferred_format(
-                        extracted_draft, req.question, export_formats
-                    )
-                    pub_draft = await _store_public_draft(
-                        req.session_id, row.id, extracted_draft, ttl
-                    )
-            else:
-                pub_ans = strip_document_markers(pub_ans, remove_blocks=True)
+                pub_ans = EMPTY_DIRECT_FALLBACK
+            pub_ans, extracted_draft = finalize_direct_draft(
+                pub_ans,
+                req.question,
+                export_formats,
+                latest_draft,
+                allow_draft=not social_only,
+            )
+            pub_draft: PublicDocumentDraft | None = (
+                await _store_public_draft(req.session_id, row.id, extracted_draft, ttl)
+                if extracted_draft is not None
+                else None
+            )
             await _append_public_history(req.session_id, req.question, pub_ans, ttl)
             await _bump_stats(
                 db,
@@ -1207,6 +1192,12 @@ async def turn(
             mode="json", exclude={"guardrail_policy", "suggested_prompts"}
         )
         policy["metadata_filter"] = {}
+        public_history_rows = (
+            await _load_public_history(req.session_id, getattr(assistant, "history_turns", 3))
+            if prior_turns > 0
+            else []
+        )
+        prior_history, conv_mem = _build_public_rag_context(public_history_rows, req.question)
         effective_persona = (
             (assistant.persona or "")
             + export_policy_prompt_addon(export_formats)
@@ -1227,6 +1218,8 @@ async def turn(
                     top_k=assistant.top_k,
                     provider_id=selected_provider_id,
                     max_output_tokens=assistant.max_output_tokens,
+                    history=prior_history,
+                    conversation_memory=conv_mem,
                     **policy,
                 ),
                 persona=effective_persona,
@@ -1234,7 +1227,7 @@ async def turn(
                 compose_insufficient_message=True,
                 collection_ids=collection_ids,
                 public_channel=True,
-                is_follow_up=prior_turns > 0,
+                is_follow_up=bool(prior_history) or prior_turns > 0,
                 on_event=on_event,
             )
     except (Exception, asyncio.CancelledError) as exc:
@@ -1263,37 +1256,18 @@ async def turn(
             logger.warning("public_chat_error_stats_failed", publication_id=publication_id)
         raise
     insufficient = result.status == "insufficient_evidence"
-    rag_draft: PublicDocumentDraft | None = None
-    answer_override: str | None = None
-    raw_rag_text = result.answer or ""
-    disabled_rag_fmt = disabled_requested_format(req.question, export_formats)
-    if disabled_rag_fmt is not None:
-        if "<<<" in raw_rag_text:
-            answer_override = (
-                strip_document_markers(raw_rag_text, remove_blocks=True)
-                or disabled_format_refusal_message(disabled_rag_fmt)
-            )
-    elif export_formats and not insufficient:
-        display_rag_text, extracted_rag = extract_document_draft(
-            raw_rag_text,
-            req.question,
-            has_active_draft=latest_draft is not None,
-        )
-        if extracted_rag is None and latest_draft is not None:
-            req_fmt = requested_export_format(req.question)
-            if req_fmt is not None and req_fmt in export_formats:
-                extracted_rag = latest_draft
-        if extracted_rag is not None:
-            extracted_rag = resolve_preferred_format(
-                extracted_rag, req.question, export_formats
-            )
-            rag_draft = await _store_public_draft(req.session_id, row.id, extracted_rag, ttl)
-            if "<<<" in raw_rag_text:
-                answer_override = display_rag_text
-        elif "<<<" in raw_rag_text:
-            answer_override = strip_document_markers(raw_rag_text)
-    elif "<<<" in raw_rag_text:
-        answer_override = strip_document_markers(raw_rag_text, remove_blocks=True)
+    answer_override, extracted_rag = finalize_rag_draft(
+        result.answer or "",
+        req.question,
+        export_formats,
+        latest_draft,
+        allow_draft=not insufficient,
+    )
+    rag_draft: PublicDocumentDraft | None = (
+        await _store_public_draft(req.session_id, row.id, extracted_rag, ttl)
+        if extracted_rag is not None
+        else None
+    )
     await _bump_stats(
         db,
         row.id,
@@ -1326,6 +1300,6 @@ async def turn(
         document_draft=rag_draft,
         answer_override=answer_override,
     )
-    if reply_payload.answer:
+    if not insufficient and reply_payload.answer:
         await _append_public_history(req.session_id, req.question, reply_payload.answer, ttl)
     return reply_payload

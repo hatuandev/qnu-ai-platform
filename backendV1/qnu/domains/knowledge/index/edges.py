@@ -14,15 +14,23 @@ Builds zero-LLM, run-scoped edges inside ``kb_chunk_edges``:
 from __future__ import annotations
 
 import re
-import unicodedata
 from collections import defaultdict
 from typing import Any
 
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from qnu.domains.knowledge.document_identity import (
+    extract_doc_number_from_title,
+    extract_own_header_doc_number,
+    is_bare_preamble_doc_number,
+)
+from qnu.domains.knowledge.document_identity import (
+    normalize_doc_number_key as normalize_doc_number,
+)
 from qnu.domains.knowledge.index.models import IndexChunk, IndexChunkEdge
 from qnu.domains.ocr.ids import new_id
+from qnu.platform.text import fold_vn
 
 MAX_LOOKUP_EDGES_PER_CHUNK = 12
 MAX_LOOKUP_EDGES_PER_TABLE_CHUNK = 48
@@ -38,19 +46,6 @@ _ROW_CARD_SUBJECT_RE = re.compile(
 _DOC_NUMBER_RE = re.compile(
     r"\b(\d{1,5}/\d{4}/[A-ZĐ]{1,6}\d{0,2}(?:-[A-ZĐ0-9]+)*"
     r"|\d{1,5}/(?:QĐ|QD|NĐ|ND|TT|KH|TB|CV|HD|NQ|QC)(?:-[A-ZĐ0-9]+)*)\b",
-    re.IGNORECASE,
-)
-_HEADER_OWN_DOC_NUMBER_RE = re.compile(
-    r"\bSố:\s*(\d{1,5}/\d{4}/[A-ZĐ]{1,6}\d{0,2}(?:-[A-ZĐ0-9]+)*"
-    r"|\d{1,5}/(?:QĐ|QD|NĐ|ND|TT|KH|TB|CV|HD|NQ|QC)(?:-[A-ZĐ0-9]+)*)\b",
-    re.IGNORECASE,
-)
-_TITLE_DOC_NUMBER_YEAR_RE = re.compile(
-    r"(?:^|[^0-9A-ZĐ])(\d{1,5})[-/](\d{4})[-/]((?:TT|NĐ|ND|QĐ|QD|KH|TB|CV|HD|NQ|QC|QH\d{0,2})(?:-[A-ZĐ0-9]+)*)\b",
-    re.IGNORECASE,
-)
-_TITLE_DOC_NUMBER_TYPE_RE = re.compile(
-    r"(?:^|[^0-9A-ZĐ])(\d{1,5})[-/]((?:QĐ|QD|NĐ|ND|TT|KH|TB|CV|HD|NQ|QC)(?:-[A-ZĐ]{2,6}){0,2})(?=$|[-_\s.,(])",
     re.IGNORECASE,
 )
 _NOTICE_TITLE_RE = re.compile(
@@ -175,13 +170,6 @@ _GENERIC_ATTR_STOPWORDS = frozenset(
         "nao",
     }
 )
-
-
-def fold_vn(text: str) -> str:
-    """Lowercase, strip Vietnamese diacritics, and normalize y/i spelling variants (lí/lý)."""
-    decomposed = unicodedata.normalize("NFD", text.replace("đ", "d").replace("Đ", "D"))
-    stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn").lower()
-    return re.sub(r"([bcdfghklmnpqrstvwxz])y\b", r"\1i", stripped)
 
 
 def content_tokens(text: str) -> tuple[str, ...]:
@@ -995,11 +983,6 @@ def extract_chunk_attr_tuples(
     return extract_attr_tuples(text, max_tuples=limit)
 
 
-def normalize_doc_number(text: str) -> str:
-    """Canonical key for official document numbers (uppercase + Đ->D fold for OCR parity)."""
-    return (text or "").strip().upper().replace("Đ", "D")
-
-
 def extract_doc_numbers(text: str) -> list[str]:
     """Extract unique official document numbers from chunk text (case-insensitive, Đ/D tolerant)."""
     out: list[str] = []
@@ -1011,27 +994,6 @@ def extract_doc_numbers(text: str) -> list[str]:
             seen.add(key)
             out.append(raw)
     return out
-
-
-def extract_own_header_doc_number(text: str | None) -> str | None:
-    """Extract an explicit own declaration 'Số: XXXX/QĐ-ĐHQN' from a Page-1 header chunk."""
-    match = _HEADER_OWN_DOC_NUMBER_RE.search(text or "")
-    if not match:
-        return None
-    return match.group(1).strip().upper()
-
-
-def extract_doc_number_from_title(title: str | None) -> str | None:
-    """Recover an official document number from hyphenated/slashed titles (e.g. 'Quyết định-3583-QĐ-ĐHQN')."""
-    if not title:
-        return None
-    m_yr = _TITLE_DOC_NUMBER_YEAR_RE.search(title)
-    if m_yr:
-        return f"{m_yr.group(1)}/{m_yr.group(2)}/{m_yr.group(3)}".upper()
-    m_type = _TITLE_DOC_NUMBER_TYPE_RE.search(title)
-    if m_type:
-        return f"{m_type.group(1)}/{m_type.group(2)}".upper()
-    return None
 
 
 def resolve_input_doc_numbers(chunks: list[IndexChunk]) -> dict[str, str]:
@@ -1069,7 +1031,8 @@ def resolve_input_doc_numbers(chunks: list[IndexChunk]) -> dict[str, str]:
                     break
         if not own_num:
             raw = str(first_ctx.get("document_number") or "").strip()
-            own_num = raw.upper() if raw else None
+            if raw and not is_bare_preamble_doc_number(raw):
+                own_num = raw.upper()
         if own_num:
             resolved[inp_id] = normalize_doc_number(own_num)
     return resolved

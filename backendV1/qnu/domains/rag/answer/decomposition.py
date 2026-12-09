@@ -7,8 +7,9 @@ sub-queries while preserving codes, zero-prefixed IDs (0012), subject groups, an
 from __future__ import annotations
 
 import re
-import unicodedata
 from typing import Any
+
+from qnu.platform.text import normalize_nfc_lower as _normalize_text
 
 _CONDITION_KEYWORDS = (
     "nhưng",
@@ -284,10 +285,6 @@ def _enrich_clause(clause: str, context: dict[str, Any]) -> str:
         context_prefix = " ".join(missing_parts)
         return f"{context_prefix}: {clause}"
     return clause
-
-
-def _normalize_text(text: str) -> str:
-    return " ".join(unicodedata.normalize("NFC", text or "").split()).casefold()
 
 
 _INTERROGATIVE_WORDS = (

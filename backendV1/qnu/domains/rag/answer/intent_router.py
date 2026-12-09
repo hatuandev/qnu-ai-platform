@@ -7,10 +7,10 @@ and simple questions to standard direct hybrid RAG.
 
 from __future__ import annotations
 
-import unicodedata
 from typing import Literal
 
 from qnu.domains.rag.answer.decomposition import needs_decomposition
+from qnu.platform.text import normalize_nfc_lower as _normalize_text
 
 IntentType = Literal["tabular_aggregation", "rule_reasoning", "direct_lookup"]
 
@@ -46,10 +46,6 @@ _LEGAL_NARRATIVE_CUES = (
     "hành vi bị nghiêm cấm",
     "hành vi sinh viên bị nghiêm cấm",
 )
-
-
-def _normalize_text(text: str) -> str:
-    return " ".join(unicodedata.normalize("NFC", text or "").split()).casefold()
 
 
 def classify_intent(question: str) -> IntentType:

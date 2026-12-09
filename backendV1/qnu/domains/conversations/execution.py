@@ -1,7 +1,6 @@
 """Persist first, call existing answer pipeline once, then commit only a current owned turn."""
 
 import asyncio
-import json
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 
@@ -11,6 +10,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from qnu.domains.assistants.models import Assistant
 from qnu.domains.assistants.schemas import AssistantRagPolicy
 from qnu.domains.conversations.access import checkpoint
+from qnu.domains.conversations.direct_chat import (
+    DEFAULT_DIRECT_PERSONA,
+    EMPTY_DIRECT_FALLBACK,
+    build_incomplete_draft_retry_messages,
+    extract_direct_text,
+    finalize_direct_draft,
+    finalize_rag_draft,
+)
 from qnu.domains.conversations.document_export import (
     NO_KNOWLEDGE_GROUNDING_POLICY,
     DirectHistoryEntry,
@@ -22,12 +29,8 @@ from qnu.domains.conversations.document_export import (
     disabled_requested_format,
     enabled_export_formats,
     export_policy_prompt_addon,
-    extract_document_draft,
     is_abnormally_truncated_reply,
     is_incomplete_draft_preamble,
-    requested_export_format,
-    resolve_preferred_format,
-    strip_document_markers,
     strip_leading_repeated_greeting,
     trim_direct_history,
     vietnam_time_context,
@@ -44,7 +47,6 @@ from qnu.domains.modelops.catalog.service import catalog_service
 from qnu.domains.modelops.inference.service import prepare_chat_request
 from qnu.domains.modelops.providers.service import provider_service
 from qnu.domains.modelops.usage.service import usage_service
-from qnu.domains.rag.answer.hygiene import clean_text
 from qnu.domains.rag.answer.schemas import AnswerRequest
 from qnu.domains.rag.answer.service import answer
 from qnu.domains.workspaces.public_api import record_workspace_event
@@ -196,27 +198,7 @@ def _latest_turn_draft(turns: list[ConversationTurn]) -> DocumentDraft | None:
     return None
 
 
-def _extract_direct_text(raw: str) -> str:
-    raw_content = (raw or "").strip()
-    answer_text = raw_content
-    if raw_content.startswith("{") and raw_content.endswith("}"):
-        try:
-            parsed = json.loads(raw_content)
-            if isinstance(parsed, dict):
-                extracted = (
-                    parsed.get("answer")
-                    or parsed.get("message")
-                    or parsed.get("content")
-                    or parsed.get("text")
-                )
-                if extracted and isinstance(extracted, str):
-                    answer_text = extracted.strip()
-                elif not parsed or all(not v for v in parsed.values()):
-                    answer_text = ""
-        except Exception:
-            pass
-    cleaned, _hygiene = clean_text(answer_text)
-    return cleaned
+_extract_direct_text = extract_direct_text
 
 
 async def _direct_llm_turn(
@@ -258,10 +240,7 @@ async def _direct_llm_turn(
     )
     turn.history_turn_ids = [h.turn_id for h in trimmed_history if h.turn_id is not None]
 
-    system_prompt = (
-        config.get("persona")
-        or "Bạn là trợ lý AI của Trường Đại học Quy Nhơn (QNU). Hãy hỗ trợ người dùng chu đáo, thân thiện và chuẩn mực sư phạm."
-    )
+    system_prompt = config.get("persona") or DEFAULT_DIRECT_PERSONA
     export_formats = await _live_export_formats(db, conversation)
     latest_draft = _latest_turn_draft(all_turns) if export_formats else None
     system_prompt += (
@@ -358,21 +337,8 @@ async def _direct_llm_turn(
             incomplete_preamble=incomplete_preamble,
         )
         retried_truncated = True
-        retry_messages = (
-            [
-                *messages,
-                ChatMessage(role="assistant", content=answer_text),
-                ChatMessage(
-                    role="user",
-                    content=(
-                        "Bạn vừa dừng ở lời dẫn mà chưa xuất nội dung văn bản. "
-                        "Hãy xuất NGAY toàn bộ bản thảo hoàn chỉnh đặt trong cặp thẻ "
-                        '<<<DOCUMENT title="..." layout="administrative" format="docx">>> ... <<<END_DOCUMENT>>>.'
-                    ),
-                ),
-            ]
-            if incomplete_preamble
-            else messages
+        retry_messages = build_incomplete_draft_retry_messages(
+            messages, answer_text, incomplete_preamble=incomplete_preamble
         )
         retry_chat = await _run_completion(
             "direct_chat_retry:",
@@ -389,32 +355,11 @@ async def _direct_llm_turn(
     answer_text = strip_leading_repeated_greeting(answer_text, len(trimmed_history))
 
     if not answer_text.strip() or answer_text.strip() == "{}":
-        answer_text = (
-            "Tôi đã ghi nhận câu hỏi của bạn. Về nội dung này, bạn có thể diễn đạt cụ thể hơn "
-            "hoặc cung cấp thêm chi tiết để mình hỗ trợ chính xác nhất nhé."
-        )
-    draft_payload = None
-    disabled_fmt = disabled_requested_format(turn.question, export_formats)
-    if disabled_fmt is not None:
-        answer_text = (
-            strip_document_markers(answer_text, remove_blocks=True)
-            or disabled_format_refusal_message(disabled_fmt)
-        )
-    elif export_formats:
-        answer_text, draft = extract_document_draft(
-            answer_text,
-            turn.question,
-            has_active_draft=latest_draft is not None,
-        )
-        if draft is None and latest_draft is not None:
-            req_fmt = requested_export_format(turn.question)
-            if req_fmt is not None and req_fmt in export_formats:
-                draft = latest_draft
-        if draft is not None:
-            draft = resolve_preferred_format(draft, turn.question, export_formats)
-            draft_payload = draft.model_dump(mode="json")
-    else:
-        answer_text = strip_document_markers(answer_text, remove_blocks=True)
+        answer_text = EMPTY_DIRECT_FALLBACK
+    answer_text, draft = finalize_direct_draft(
+        answer_text, turn.question, export_formats, latest_draft
+    )
+    draft_payload = draft.model_dump(mode="json") if draft is not None else None
 
     turn.rewrite_trace = {
         **(turn.rewrite_trace or {}),
@@ -687,42 +632,21 @@ async def send(
                     if result.statements
                     else (result.answer or "")
                 )
-                disabled_rag_fmt = disabled_requested_format(turn.question, export_formats)
-                if disabled_rag_fmt is not None:
-                    if "<<<" in raw_rag_text:
-                        cleaned_rag = (
-                            strip_document_markers(raw_rag_text, remove_blocks=True)
-                            or disabled_format_refusal_message(disabled_rag_fmt)
-                        )
-                        result = result.model_copy(
-                            update={"answer": cleaned_rag, "statements": []}
-                        )
-                elif export_formats and result.status == "answered":
-                    display_rag_text, draft = extract_document_draft(
-                        raw_rag_text,
-                        turn.question,
-                        has_active_draft=latest_draft is not None,
-                    )
-                    if draft is None and latest_draft is not None:
-                        req_fmt = requested_export_format(turn.question)
-                        if req_fmt is not None and req_fmt in export_formats:
-                            draft = latest_draft
-                    if draft is not None:
-                        draft = resolve_preferred_format(draft, turn.question, export_formats)
-                        turn.rewrite_trace = {
-                            **(turn.rewrite_trace or {}),
-                            "document_draft": draft.model_dump(mode="json"),
-                        }
-                    if "<<<" in raw_rag_text:
-                        result = result.model_copy(
-                            update={"answer": display_rag_text, "statements": []}
-                        )
-                elif "<<<" in raw_rag_text:
+                rag_override, draft = finalize_rag_draft(
+                    raw_rag_text,
+                    turn.question,
+                    export_formats,
+                    latest_draft,
+                    allow_draft=result.status == "answered",
+                )
+                if draft is not None:
+                    turn.rewrite_trace = {
+                        **(turn.rewrite_trace or {}),
+                        "document_draft": draft.model_dump(mode="json"),
+                    }
+                if rag_override is not None:
                     result = result.model_copy(
-                        update={
-                            "answer": strip_document_markers(raw_rag_text, remove_blocks=True),
-                            "statements": [],
-                        }
+                        update={"answer": rag_override, "statements": []}
                     )
         else:
             result = reply

@@ -12,6 +12,8 @@ import unicodedata
 from dataclasses import dataclass, field
 from datetime import date
 
+from qnu.platform.text import strip_diacritics as _fold_ascii
+
 # Matches standard Vietnamese Decree 30/2020/ND-CP administrative document numbers,
 # tolerating minor OCR spacing around '/' and '-' (e.g. "06 /2026/TT-BGDĐT", "677 /QĐ-BGDĐT").
 _RAW_DOC_NUM_PATTERN = (
@@ -178,6 +180,21 @@ _NON_DOC_SUFFIXES = frozenset(
 _SO_ATTR_LABELS = frozenset({"số", "số hiệu", "số văn bản", "số quyết định", "số thông tư"})
 MAX_LEGAL_REFS = 8
 
+_BARE_PREAMBLE_DECISION_RE = re.compile(r"^\d{1,5}/(?:QĐ|QD|HĐBT|HDBT)$", re.IGNORECASE)
+_HEADER_OWN_DOC_NUMBER_RE = re.compile(
+    r"\bSố:\s*(\d{1,5}/\d{4}/[A-ZĐ]{1,6}\d{0,2}(?:-[A-ZĐ0-9]+)*"
+    r"|\d{1,5}/(?:QĐ|QD|NĐ|ND|TT|KH|TB|CV|HD|NQ|QC)(?:-[A-ZĐ0-9]+)*)\b",
+    re.IGNORECASE,
+)
+_TITLE_DOC_NUMBER_YEAR_RE = re.compile(
+    r"(?:^|[^0-9A-ZĐ])(\d{1,5})[-/](\d{4})[-/]((?:TT|NĐ|ND|QĐ|QD|KH|TB|CV|HD|NQ|QC|QH\d{0,2})(?:-[A-ZĐ0-9]+)*)\b",
+    re.IGNORECASE,
+)
+_TITLE_DOC_NUMBER_TYPE_RE = re.compile(
+    r"(?:^|[^0-9A-ZĐ])(\d{1,5})[-/]((?:QĐ|QD|NĐ|ND|TT|KH|TB|CV|HD|NQ|QC)(?:-[A-ZĐ]{2,6}){0,2})(?=$|[-_\s.,(])",
+    re.IGNORECASE,
+)
+
 
 @dataclass(frozen=True)
 class DocumentIdentity:
@@ -208,13 +225,6 @@ class DocumentIdentity:
         if self.replaces:
             fields["replaces_refs"] = list(self.replaces)
         return fields
-
-
-def _fold_ascii(value: str) -> str:
-    nfc = unicodedata.normalize("NFC", value or "")
-    replaced = nfc.replace("Đ", "D").replace("đ", "d")
-    decomposed = unicodedata.normalize("NFD", replaced)
-    return "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
 
 
 def normalize_document_number(raw: str | None) -> str | None:
@@ -258,6 +268,37 @@ def normalize_document_number(raw: str | None) -> str | None:
     if not _STRICT_DOC_NUM_RE.fullmatch(normalized):
         return None
     return normalized
+
+
+def is_bare_preamble_doc_number(doc_number: str | None) -> bool:
+    """True for bare historical founding-decree numbers without issuing authority (e.g. '1842/QĐ', '02/HĐBT')."""
+    return bool(doc_number and _BARE_PREAMBLE_DECISION_RE.fullmatch(doc_number.strip()))
+
+
+def normalize_doc_number_key(text: str | None) -> str:
+    """Uppercase + Đ->D key for official document numbers used across edge/relation lookup."""
+    return (text or "").strip().upper().replace("Đ", "D")
+
+
+def extract_own_header_doc_number(text: str | None) -> str | None:
+    """Extract an explicit own declaration 'Số: XXXX/QĐ-ĐHQN' from a Page-1 header chunk."""
+    match = _HEADER_OWN_DOC_NUMBER_RE.search(text or "")
+    if not match:
+        return None
+    return match.group(1).strip().upper()
+
+
+def extract_doc_number_from_title(title: str | None) -> str | None:
+    """Recover an official document number from hyphenated/slashed titles (e.g. 'Quyết định-3583-QĐ-ĐHQN')."""
+    if not title:
+        return None
+    m_yr = _TITLE_DOC_NUMBER_YEAR_RE.search(title)
+    if m_yr:
+        return f"{m_yr.group(1)}/{m_yr.group(2)}/{m_yr.group(3)}".upper()
+    m_type = _TITLE_DOC_NUMBER_TYPE_RE.search(title)
+    if m_type:
+        return f"{m_type.group(1)}/{m_type.group(2)}".upper()
+    return None
 
 
 def document_number_key(raw: str | None) -> str:
@@ -716,3 +757,72 @@ def match_document_numbers_in_query(
 
     matched_spans.sort(key=lambda item: item[0])
     return [val for _, val in matched_spans]
+
+
+def _doc_key_parts(key: str) -> tuple[str, str | None, str]:
+    """Split a canonical document_number_key ('3583/qd-dhqn' or '6/2026/tt') into (num, year, kind_prefix)."""
+    parts = key.split("/")
+    if len(parts) == 3:
+        num, year, code = parts[0], parts[1], parts[2]
+    elif len(parts) == 2:
+        num, year, code = parts[0], None, parts[1]
+    else:
+        return key, None, ""
+    return num, year, code.split("-", 1)[0]
+
+
+def doc_key_matches_target(hit_key: str, target_key: str) -> bool:
+    """Match an exact document key or a kind+number shorthand key against a full document key."""
+    if not hit_key or not target_key:
+        return False
+    if hit_key == target_key:
+        return True
+    h_num, h_year, h_kind = _doc_key_parts(hit_key)
+    t_num, t_year, t_kind = _doc_key_parts(target_key)
+    if h_num != t_num or not h_kind or h_kind != t_kind:
+        return False
+    # Allow shorthand target (no issuing-agency suffix) to match full hit key, and vice versa.
+    t_has_agency = "-" in target_key.split("/")[-1]
+    h_has_agency = "-" in hit_key.split("/")[-1]
+    if t_has_agency and h_has_agency:
+        return False
+    return not (t_year is not None and h_year is not None and t_year != h_year)
+
+
+def extract_query_doc_keys(query: str) -> set[str]:
+    """Extract canonical full and shorthand Vietnamese document keys mentioned in a query.
+
+    Deduplicates redundant shorthands when a more specific full key for the same
+    (number, kind) is already present (e.g. 'QĐ 3583/QĐ-ĐHQN' -> {'3583/qd-dhqn'}).
+    """
+    if not query:
+        return set()
+    nfc_query = unicodedata.normalize("NFC", query)
+    full_keys: set[str] = set()
+    for m in _RAW_DOC_NUM_RE.finditer(nfc_query):
+        key = document_number_key(m.group(1))
+        if key:
+            full_keys.add(key)
+
+    shorthand_keys: set[str] = set()
+
+    def _add_shorthand(kind_str: str, raw_num: str, q_year: str | None) -> None:
+        kind_raw = " ".join(kind_str.casefold().split())
+        kind_code = _QUERY_KIND_TO_CODE.get(kind_raw)
+        if not kind_code:
+            return
+        num_int = str(int(raw_num))
+        cand = f"{num_int}/{q_year}/{kind_code.lower()}" if q_year else f"{num_int}/{kind_code.lower()}"
+        if any(doc_key_matches_target(fk, cand) for fk in full_keys):
+            return
+        shorthand_keys.add(cand)
+
+    for m in _QUERY_KIND_LIST_RE.finditer(nfc_query):
+        q_year = m.group("year")
+        for num_m in re.finditer(r"\d{1,5}", m.group("nums")):
+            _add_shorthand(m.group("kind"), num_m.group(0), q_year)
+
+    for m in _QUERY_KIND_SHORTHAND_RE.finditer(nfc_query):
+        _add_shorthand(m.group("kind"), m.group("num"), m.group("year"))
+
+    return full_keys | shorthand_keys

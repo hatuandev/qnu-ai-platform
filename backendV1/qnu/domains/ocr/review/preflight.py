@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import re
-import unicodedata
 from collections import Counter, defaultdict
 from itertools import pairwise
 
 from qnu.domains.ocr.review.schemas import Suggestion, TextUnit
+from qnu.platform.text import strip_diacritics_lower as _fold_shape
 
 _WORD_TOKEN = re.compile(r"\b[^\W\d_]{2,24}\b", re.UNICODE)
 _VI_DIACRITIC = re.compile(
@@ -187,11 +187,6 @@ def has_internal_mixed_case(token: str) -> bool:
     if any(a.islower() and b.isupper() for a, b in pairwise(letters)):
         return True
     return letters[0].isupper() and letters[1].isupper() and any(ch.islower() for ch in letters[2:])
-
-
-def _fold_shape(text: str) -> str:
-    nfd = unicodedata.normalize("NFD", text.casefold().replace("đ", "d"))
-    return "".join(ch for ch in nfd if not unicodedata.combining(ch))
 
 
 def _ocr_skeleton(text: str) -> str:

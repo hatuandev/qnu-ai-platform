@@ -13,8 +13,9 @@ Strictly follows AGENTS.md and RULE_REASONING_PROMPTS_SPEC.md:
 from __future__ import annotations
 
 import re
-import unicodedata
 from typing import Any
+
+from qnu.platform.text import normalize_nfc as _normalize_text
 
 # Anaphoric references / elliptical indicators in Vietnamese
 _DOC_ANAPHORA_NOUNS = frozenset(
@@ -119,10 +120,6 @@ _ACTION_CONVERSION_RE = re.compile(
     r"\b(?:quy đổi|tương đương|bảng quy đổi|thang quy đổi)\b", re.IGNORECASE
 )
 _SUBJECT_ENG_RE = re.compile(r"\b(?:tiếng anh|ngoại ngữ)\b", re.IGNORECASE)
-
-
-def _normalize_text(text: str) -> str:
-    return " ".join(unicodedata.normalize("NFC", text or "").split())
 
 
 def _extract_history_pairs(

@@ -18,13 +18,9 @@ from qnu.domains.modelops.inference.service import prepare_chat_request
 from qnu.domains.modelops.public_api import resolve_chat_runtime
 from qnu.domains.modelops.usage.service import usage_service
 from qnu.domains.rag.answer import cache as answer_cache
-from qnu.domains.rag.answer.calculator import verify_answer_arithmetic
-from qnu.domains.rag.answer.cells import PROJECTION_VERSION, materialize
 from qnu.domains.rag.answer.cells import VERSION as CELLS_VERSION
-from qnu.domains.rag.answer.closed_set import verify_membership_consistency
 from qnu.domains.rag.answer.context import expand_collections, expand_context
-from qnu.domains.rag.answer.coverage import VERSION as COVERAGE_VERSION
-from qnu.domains.rag.answer.coverage import assess, plan_for, plan_ready, referenced_ids
+from qnu.domains.rag.answer.coverage import assess, plan_for, plan_ready
 from qnu.domains.rag.answer.drafting import (
     APPEAL_VERSION,
     PROMPT_VERSION,
@@ -32,22 +28,28 @@ from qnu.domains.rag.answer.drafting import (
     appeal_messages,
     name_repair_schema,
     output_schema,
-    parse_answer,
     payload_metrics,
     response_observation,
     sources_for,
 )
 from qnu.domains.rag.answer.fallback import compose as compose_fallback
 from qnu.domains.rag.answer.fallback import is_prompt_echo
-from qnu.domains.rag.answer.hygiene import clean_model_answer
 from qnu.domains.rag.answer.intent_router import classify_intent
-from qnu.domains.rag.answer.narrative import continuation_supports
 from qnu.domains.rag.answer.packing import pack_messages as _pack_messages
 from qnu.domains.rag.answer.projection import PAYLOAD_VERSION
-from qnu.domains.rag.answer.reasoning import split_reasoning_and_answer
 from qnu.domains.rag.answer.retrieval import search
 from qnu.domains.rag.answer.schemas import AnswerRequest, AnswerResponse, AnswerTrace, ModelAnswer
 from qnu.domains.rag.answer.selection import select_hits
+from qnu.domains.rag.answer.service_stages import (
+    build_cache_keys,
+    build_validation_failed_detail,
+    evaluate_model_output,
+    finalize_answer_response,
+    lookup_answer_caches,
+)
+from qnu.domains.rag.answer.service_stages import (
+    grounding_stats as _grounding_stats,
+)
 from qnu.domains.rag.answer.source_text import attach_source_text
 from qnu.domains.rag.answer.verification import verify
 from qnu.domains.workspaces.public_api import record_workspace_event
@@ -111,35 +113,6 @@ def _has_meaningful_conversation_memory(memory: dict | None) -> bool:
             return True
     facts = memory.get("session_facts")
     return isinstance(facts, dict) and any(v is not None and v != "" for v in facts.values())
-
-
-def _bridge_lookup_eids(sources: list, links: list[dict] | None) -> set[str]:
-    if not links:
-        return set()
-    from qnu.domains.knowledge.index.relations import normalize_cross_doc_links
-
-    target_cids = {
-        link.target_chunk_id
-        for link in normalize_cross_doc_links(links)
-        if link.type in {"lookup_appendix", "query_lookup"}
-    }
-    return {s.evidence_id for s in sources if s.chunk_id in target_cids}
-
-
-def _grounding_stats(cells: dict) -> dict:
-    return {
-        "available_cells": sum(len(t["cells"]) for t in cells["tables"]),
-        "available_rows": len(
-            {
-                (table["evidence_id"], cell["cell_id"].split(":")[1])
-                for table in cells["tables"]
-                for cell in table["cells"]
-            }
-        ),
-        "selectable_tables": sum(bool(t["cells"]) for t in cells["tables"]),
-        "unresolved_tables": len(cells["issues"]),
-        "catalog_sha256": digest(cells),
-    }
 
 
 async def answer(
@@ -319,11 +292,7 @@ async def answer(
         retrieval = retrieval.model_copy(update={"hits": selected_hits})
     bridge_trace: dict = {}
     if req.enable_cross_doc_bridge:
-        from qnu.domains.rag.answer.cross_doc_bridge import (
-            BRIDGE_CACHE_VERSION,
-            append_missing_lookup_codes,
-            expand_cross_document_bridge,
-        )
+        from qnu.domains.rag.answer.cross_doc_bridge import expand_cross_document_bridge
 
         bridge_started = time.monotonic()
         retrieval, bridge_trace = await expand_cross_document_bridge(
@@ -461,176 +430,47 @@ async def answer(
     inference_hash = runtime.inference_configuration_hash("answer")
     trace.inference_configuration_hash = inference_hash
     trace.reasoning = runtime.reasoning_trace() or {}
-    cache_ttl = answer_cache.ttl_seconds()
-    cache_prompt_version = (
-        f"{PROMPT_VERSION}:public-stream-v3:{'followup' if is_follow_up else 'first'}"
-        if public_channel
-        else PROMPT_VERSION
-    )
-    cache_material = {
-        "version": answer_cache.VERSION,
-        "workspace_id": workspace_id,
-        "collection_id": collection_id,
-        "question": req.question,
-        "retrieval_query": effective_query,
-        "persona": persona,
-        "document_ids": sorted(req.document_ids or []),
-        "retrieval": {
-            "mode": req.retrieval_mode,
-            "top_k": req.top_k,
-            "candidate_k": req.candidate_k,
-            "rrf_k": req.rrf_k,
-            "rerank_provider_id": req.rerank_provider_id,
-            "scope_resolution": req.scope_resolution,
-            "context_window": req.context_window,
-            "context_max_bytes": req.context_max_bytes,
-            "enable_cross_doc_bridge": req.enable_cross_doc_bridge,
-            "enable_adaptive_second_hop": req.enable_adaptive_second_hop,
-            "metadata": packing_metadata,
-        },
-        "index_run_id": retrieval.index_run_id,
-        "generation": retrieval.generation,
-        "manifest_sha256": trace.retrieval.get("manifest_sha256"),
-        "provider_id": runtime.provider_id,
-        "configuration_hash": runtime.configuration_hash,
-        "inference_configuration_hash": inference_hash,
-        "prompt_version": cache_prompt_version,
-        "appeal_version": APPEAL_VERSION,
-        "messages_sha256": digest([{"role": m.role, "content": m.content} for m in messages]),
-        "schema_sha256": digest(answer_schema),
-        "evidence_sha256": proof,
-        "catalog_sha256": trace.grounding["catalog_sha256"],
-        "temperature": req_temperature,
-    }
-    if len(ids) > 1:
-        cache_material["collection_ids"] = sorted(ids)
-        cache_material["collection_manifests"] = sorted(
-            (trace.retrieval.get("manifests") or {}).items()
-        )
-    cache_key = answer_cache.key(cache_material) if cache_ttl else None
-    cached = None
-    if cache_key is not None:
-        lookup_started = time.monotonic()
-        cached = await answer_cache.load(cache_key)
-        trace.stage_ms["cache_lookup"] = round((time.monotonic() - lookup_started) * 1000, 3)
-    materialization = {}
-    if cached is not None:
-        # Derived values are rebuilt from this request's sources, cells and scope.
-        try:
-            internal_reasoning, clean_content = split_reasoning_and_answer(cached.content)
-            if internal_reasoning:
-                trace.reasoning["irac_analysis"] = internal_reasoning
-            proposed = parse_answer(clean_content, sources)
-            proposed, hygiene = clean_model_answer(proposed, req.question)
-            draft = materialize(
-                proposed,
-                sources,
-                cells,
-                report=materialization,
-                question=req.question,
-                bridge_lookup_eids=_bridge_lookup_eids(sources, trace.context.get("cross_doc_links")),
-            )
-            draft = append_missing_lookup_codes(
-                draft, sources, trace.context.get("cross_doc_links"), effective_query
-            )
-            verify_membership_consistency(draft, envelope.get("computed"), req.question)
-            verify_answer_arithmetic(draft)
-            coverage = assess(draft, sources, trace.context, report=materialization)
-            trace.grounding["hygiene"] = {"stage": "cache", **hygiene}
-        except AppException:
-            await answer_cache.discard(cache_key)
-            cached = None
-
-    # Slice 6C: Semantic Cache tied to full isolation scope (workspace, collections,
-    # index run, document/metadata filters, persona, model, prompt version).
-    # Bypassed whenever personalized conversation history/memory is present.
-    from qnu.domains.rag.answer.semantic_cache import (
-        SemanticCacheEntry,
-        discard_semantic_cache,
-        get_semantic_cache,
-        normalize_for_semantic_cache,
-        semantic_cache_key,
-        store_semantic_cache,
-    )
-    from qnu.domains.rag.answer.semantic_cache import (
-        ttl_seconds as semantic_cache_ttl_seconds,
-    )
-
-    norm_q = normalize_for_semantic_cache(effective_query)
-    sem_key = semantic_cache_key(
-        workspace_id,
-        collection_id,
-        retrieval.index_run_id,
-        norm_q,
-        collection_ids=ids,
-        document_ids=req.document_ids,
-        metadata_filter=packing_metadata,
-        scope_resolution=req.scope_resolution,
+    cache_key, cache_ttl, sem_key, norm_q, sem_cache_ttl = build_cache_keys(
+        workspace_id=workspace_id,
+        collection_id=collection_id,
+        ids=ids,
+        req=req,
+        effective_query=effective_query,
         persona=persona,
-        provider_id=runtime.provider_id,
-        model_name=runtime.model_name,
-        prompt_version=(
-            f"{cache_prompt_version}:bridge={BRIDGE_CACHE_VERSION if req.enable_cross_doc_bridge else '0'}"
-            f":hop2={int(bool(req.enable_adaptive_second_hop))}"
-        ),
-        collection_manifests=trace.retrieval.get("manifests") if len(ids) > 1 else None,
+        packing_metadata=packing_metadata,
+        retrieval=retrieval,
+        trace=trace,
+        runtime=runtime,
+        inference_hash=inference_hash,
+        public_channel=public_channel,
+        is_follow_up=is_follow_up,
+        messages=messages,
+        answer_schema=answer_schema,
+        proof=proof,
+        has_memory=has_memory,
+        cache_mod=answer_cache,
     )
-    has_session_context = has_memory or bool(req.history)
-    sem_cache_enabled = (
-        getattr(req, "semantic_cache", True)
-        and semantic_cache_ttl_seconds() > 0
-        and not has_session_context
+    cached, cached_eval = await lookup_answer_caches(
+        cache_key=cache_key,
+        sem_key=sem_key,
+        norm_q=norm_q,
+        sem_cache_ttl=sem_cache_ttl,
+        sources=sources,
+        cells=cells,
+        envelope=envelope,
+        selection=selection,
+        req=req,
+        effective_query=effective_query,
+        trace=trace,
+        cache_mod=answer_cache,
     )
-    sem_cache_ttl = semantic_cache_ttl_seconds() if sem_cache_enabled else 0
-    if cached is None and sem_cache_ttl > 0:
-        sem_cached = await get_semantic_cache(sem_key)
-        if sem_cached is not None:
-            try:
-                internal_reasoning, clean_content = split_reasoning_and_answer(
-                    sem_cached.raw_answer
-                )
-                if internal_reasoning:
-                    trace.reasoning["irac_analysis"] = internal_reasoning
-                proposed = parse_answer(clean_content, sources)
-                proposed, hygiene = clean_model_answer(proposed, req.question)
-                selection_needs = selection.get("needs", {})
-                allow_prose_enumeration = bool(
-                    (envelope.get("computed") or {}).get("list_enumeration")
-                ) or (
-                    bool(selection_needs.get("enumeration"))
-                    and not bool(selection_needs.get("single_value"))
-                )
-                draft = materialize(
-                    proposed,
-                    sources,
-                    cells,
-                    report=materialization,
-                    question=req.question,
-                    allow_prose_enumeration=allow_prose_enumeration,
-                    bridge_lookup_eids=_bridge_lookup_eids(sources, trace.context.get("cross_doc_links")),
-                )
-                draft = append_missing_lookup_codes(
-                    draft, sources, trace.context.get("cross_doc_links"), req.question
-                )
-                verify_membership_consistency(draft, envelope.get("computed"), req.question)
-                verify_answer_arithmetic(draft)
-                coverage = assess(draft, sources, trace.context, report=materialization)
-                trace.grounding["hygiene"] = {"stage": "semantic_cache", **hygiene}
-                trace.semantic_cache = {
-                    "status": "hit",
-                    "key": sem_key,
-                    "normalized_query": norm_q,
-                    "saved_tokens": sem_cached.saved_tokens,
-                }
-                cached = answer_cache.Entry(
-                    version=answer_cache.VERSION,
-                    content=sem_cached.raw_answer,
-                    contract=dict(sem_cached.contract),
-                    total_tokens=sem_cached.saved_tokens,
-                )
-            except AppException:
-                await discard_semantic_cache(sem_key)
-                sem_cached = None
+    materialization: dict = {}
+    if cached_eval is not None:
+        proposed = cached_eval.proposed
+        draft = cached_eval.draft
+        coverage = cached_eval.coverage
+        materialization = cached_eval.report
+    result = None
     trace.evidence_sha256 = proof
     trace.provider_id, trace.model_name = runtime.provider_id, runtime.model_name
     trace.configuration_hash = runtime.configuration_hash
@@ -795,29 +635,23 @@ async def answer(
                     **response_observation(result),
                 }
                 try:
-                    internal_reasoning, clean_content = split_reasoning_and_answer(result.content)
-                    if internal_reasoning:
-                        trace.reasoning["irac_analysis"] = internal_reasoning
-                    proposed = parse_answer(clean_content, sources)
-                    proposed, hygiene = clean_model_answer(proposed, req.question)
-                    draft = materialize(
-                        proposed,
-                        sources,
-                        cells,
-                        report=materialization,
+                    gen_eval = evaluate_model_output(
+                        result.content,
+                        sources=sources,
+                        cells=cells,
+                        envelope=envelope,
+                        context=trace.context,
                         question=req.question,
+                        lookup_question=effective_query,
                         allow_prose_enumeration=allow_prose_enumeration,
-                        bridge_lookup_eids=_bridge_lookup_eids(
-                            sources, trace.context.get("cross_doc_links")
-                        ),
                     )
-                    draft = append_missing_lookup_codes(
-                        draft, sources, trace.context.get("cross_doc_links"), effective_query
-                    )
-                    verify_membership_consistency(draft, envelope.get("computed"), req.question)
-                    verify_answer_arithmetic(draft)
-                    coverage = assess(draft, sources, trace.context, report=materialization)
-                    trace.grounding["hygiene"] = {"stage": "generation", **hygiene}
+                    if gen_eval.reasoning:
+                        trace.reasoning["irac_analysis"] = gen_eval.reasoning
+                    proposed = gen_eval.proposed
+                    draft = gen_eval.draft
+                    coverage = gen_eval.coverage
+                    materialization = gen_eval.report
+                    trace.grounding["hygiene"] = {"stage": "generation", **gen_eval.hygiene}
                 except AppException as exc:
                     first_error = exc
                     await record_workspace_event(
@@ -825,38 +659,16 @@ async def answer(
                         workspace_id=workspace_id,
                         actor=actor,
                         action="answer.validation_failed",
-                        detail={
-                            "answer_id": answer_id,
-                            "usage_id": usage.id,
-                            "code": exc.code,
-                            "issues": getattr(exc, "validation_issues", []),
-                            "output_sha256": digest(result.content),
-                            "finish_reason": result.finish_reason,
-                            "prompt_tokens": result.prompt_tokens,
-                            "completion_tokens": result.completion_tokens,
-                            "total_tokens": result.total_tokens,
-                            "max_output_tokens": request.max_output_tokens,
-                            "inference_configuration_hash": inference_hash,
-                            "prompt_version": PROMPT_VERSION,
-                            "reasoning": trace.reasoning,
-                            "contract": trace.contract,
-                            # IDs, counts and hashes only: a failed turn keeps the
-                            # evidence shape without storing private source text.
-                            "context_trace": {
-                                "primary_ids": trace.context.get("primary_ids", []),
-                                "added": trace.context.get("added", []),
-                                "rank_band": trace.context.get("rank_band", []),
-                                "table_support": trace.context.get("table_support"),
-                                "unresolved_support_ids": trace.context.get(
-                                    "unresolved_support_ids", []
-                                ),
-                                "selection": trace.context.get("selection", {}),
-                                "bytes_used": trace.context.get("bytes_used"),
-                                "packing": trace.context.get("packing", {}),
-                                "materialization": materialization,
-                            },
-                            "grounding": trace.grounding,
-                        },
+                        detail=build_validation_failed_detail(
+                            answer_id=answer_id,
+                            usage_id=usage.id,
+                            exc=exc,
+                            result=result,
+                            request=request,
+                            inference_hash=inference_hash,
+                            trace=trace,
+                            materialization=materialization,
+                        ),
                     )
                     await db.commit()
                     if first_error.code not in REPAIR_INSTRUCTIONS:
@@ -1010,49 +822,25 @@ async def answer(
                         "total_tokens": appeal_result.total_tokens,
                     }
                 )
-                appeal_report = {}
-                appeal_hygiene = {}
                 try:
-                    appeal_reasoning, appeal_clean = split_reasoning_and_answer(appeal_result.content)
-                    if appeal_reasoning:
-                        trace.appeal["irac_analysis"] = appeal_reasoning
-                    appeal_proposed = parse_answer(appeal_clean, sources)
-                    appeal_proposed, appeal_hygiene = clean_model_answer(
-                        appeal_proposed, req.question
-                    )
-                    if names_schema is not None:
-                        allowed_names = set(
-                            names_schema["$defs"]["CellSelection"]["properties"]["cell_id"]["enum"]
-                        )
-                        if appeal_proposed.statements or any(
-                            item.cell_id not in allowed_names for item in appeal_proposed.lookups
-                        ):
-                            raise AppException(
-                                "Lượt sửa phải chọn tên trong danh mục.",
-                                code="answer_cell_invalid",
-                                status_code=502,
-                            )
-                    appeal_draft = materialize(
-                        appeal_proposed,
-                        sources,
-                        cells,
-                        report=appeal_report,
+                    appeal_eval = evaluate_model_output(
+                        appeal_result.content,
+                        sources=sources,
+                        cells=cells,
+                        envelope=envelope,
+                        context=trace.context,
                         question=req.question,
+                        lookup_question=effective_query,
                         allow_prose_enumeration=allow_prose_enumeration,
-                        bridge_lookup_eids=_bridge_lookup_eids(
-                            sources, trace.context.get("cross_doc_links")
-                        ),
+                        names_schema=names_schema,
                     )
-                    appeal_draft = append_missing_lookup_codes(
-                        appeal_draft, sources, trace.context.get("cross_doc_links"), effective_query
-                    )
-                    verify_membership_consistency(
-                        appeal_draft, envelope.get("computed"), req.question
-                    )
-                    verify_answer_arithmetic(appeal_draft)
-                    appeal_coverage = assess(
-                        appeal_draft, sources, trace.context, report=appeal_report
-                    )
+                    if appeal_eval.reasoning:
+                        trace.appeal["irac_analysis"] = appeal_eval.reasoning
+                    appeal_proposed = appeal_eval.proposed
+                    appeal_draft = appeal_eval.draft
+                    appeal_coverage = appeal_eval.coverage
+                    appeal_report = appeal_eval.report
+                    appeal_hygiene = appeal_eval.hygiene
                 except AppException as exc:
                     trace.appeal.update(
                         {
@@ -1356,35 +1144,21 @@ async def answer(
                                 and not bool(hop2_selection_needs.get("single_value"))
                             )
                             try:
-                                _r2, hop2_clean = split_reasoning_and_answer(hop2_result.content)
-                                hop2_proposed = parse_answer(hop2_clean, hop2_sources)
-                                hop2_proposed, hop2_hygiene = clean_model_answer(
-                                    hop2_proposed, req.question
-                                )
-                                hop2_draft = materialize(
-                                    hop2_proposed,
-                                    hop2_sources,
-                                    hop2_cells,
-                                    report=hop2_report,
+                                hop2_eval = evaluate_model_output(
+                                    hop2_result.content,
+                                    sources=hop2_sources,
+                                    cells=hop2_cells,
+                                    envelope=hop2_envelope,
+                                    context=hop2_ctx,
                                     question=req.question,
+                                    lookup_question=req.question,
                                     allow_prose_enumeration=hop2_allow_prose_enumeration,
-                                    bridge_lookup_eids=_bridge_lookup_eids(
-                                        hop2_sources, hop2_ctx.get("cross_doc_links")
-                                    ),
                                 )
-                                hop2_draft = append_missing_lookup_codes(
-                                    hop2_draft,
-                                    hop2_sources,
-                                    hop2_ctx.get("cross_doc_links"),
-                                    req.question,
-                                )
-                                verify_membership_consistency(
-                                    hop2_draft, hop2_envelope.get("computed"), req.question
-                                )
-                                verify_answer_arithmetic(hop2_draft)
-                                hop2_coverage = assess(
-                                    hop2_draft, hop2_sources, hop2_ctx, report=hop2_report
-                                )
+                                hop2_proposed = hop2_eval.proposed
+                                hop2_draft = hop2_eval.draft
+                                hop2_coverage = hop2_eval.coverage
+                                hop2_report = hop2_eval.report
+                                hop2_hygiene = hop2_eval.hygiene
                             except AppException as exc:
                                 hop2_trace["outcome"] = "invalid"
                                 hop2_trace["code"] = exc.code
@@ -1467,181 +1241,38 @@ async def answer(
             index_run_id=retrieval.index_run_id,
             saved_tokens=cached.total_tokens,
         )
-    await _emit({"type": "stage", "stage": "validation"})
-    trace.grounding["selected_cells"] = [item.cell_id for item in proposed.lookups]
-    trace.coverage = {"version": COVERAGE_VERSION, **coverage.model_dump()}
-    trace.grounding["narrative_supports"] = continuation_supports(sources)
-    trace.grounding["projection"] = {
-        "version": PROJECTION_VERSION,
-        "mode": (
-            "mixed"
-            if proposed.lookups and len(draft.statements) > len(proposed.lookups)
-            else "selected_cells"
-            if proposed.lookups
-            else "narrative"
-        ),
-        "omitted_model_statements": len(proposed.statements)
-        - (len(draft.statements) - len(proposed.lookups)),
-    }
-    trace.grounding["cell_proofs"] = [
-        {
-            key: cell[key]
-            for key in ("cell_id", "evidence_ids", "source_cells", "data_year")
-            if key in cell
-        }
-        for table in cells["tables"]
-        for cell in table["cells"]
-        if cell["cell_id"] in trace.grounding["selected_cells"]
-    ]
-    if materialization:
-        trace.grounding["materialization"] = materialization
-    started = time.monotonic()
-
-    await safety_check()
-    trace.stage_ms["validation"] = round((time.monotonic() - started) * 1000, 3)
-    if draft.status == "answered" and req.verification_mode != "off":
-        await _emit({"type": "stage", "stage": "verification"})
-        trace.verification = await verify(
-            db, chat, actor, workspace_id, answer_id, req, draft.statements, sources, safety_check
-        )
-        trace.stage_ms["verification"] = trace.verification["ms"]
-        await safety_check()
-    response.status, response.statements = draft.status, draft.statements
-    response.coverage = coverage
-    visible = referenced_ids(draft, coverage)
-    response.sources = [s for s in sources if s.evidence_id in visible]
-    if draft.status == "answered":
-        import re
-
-        from qnu.domains.knowledge.index.edges import extract_doc_numbers, normalize_doc_number
-
-        missing_q_doc_keys = {
-            normalize_doc_number(d) for d in (bridge_trace.get("missing_query_doc_numbers") or ())
-        }
-
-        def _render_stmt(stmt) -> str:
-            if missing_q_doc_keys and stmt.evidence_ids:
-                stmt_doc_keys = {normalize_doc_number(d) for d in extract_doc_numbers(stmt.text)}
-                if (
-                    stmt_doc_keys
-                    and stmt_doc_keys <= missing_q_doc_keys
-                    and re.search(
-                        r"\b(?:không\s+có|chưa\s+có|không\s+tìm\s+thấy|chưa\s+tìm\s+thấy|chưa\s+có\s+cơ\s+sở)\b",
-                        stmt.text,
-                        re.IGNORECASE,
-                    )
-                ):
-                    return stmt.text
-            return stmt.text + " " + " ".join(f"[{e}]" for e in stmt.evidence_ids)
-
-        response.answer = "\n\n".join(_render_stmt(s) for s in draft.statements)
-        requested_years = set(cells.get("selection", {}).get("requested_years", []))
-        proven_years = {
-            item["data_year"] for item in trace.grounding["cell_proofs"] if "data_year" in item
-        }
-        missing_years = requested_years - proven_years
-        if len(requested_years) > 1 and proven_years and missing_years and not proposed.statements:
-            missing = ", ".join(map(str, sorted(missing_years)))
-            response.answer += f"\n\nChưa xác minh được giá trị cho năm {missing} từ các ô đã đối chiếu."
-            response.coverage = coverage.model_copy(update={"status": "partial"})
-            trace.coverage["status"] = "partial"
-            trace.grounding["missing_data_years"] = sorted(missing_years)
-        if req.verification_mode == "enforce" and trace.verification["status"] != "supported":
-            response.status = "insufficient_evidence"
-            response.reason = (
-                "answer_not_supported"
-                if trace.verification["status"] == "unsupported"
-                else "answer_verification_uncertain"
-            )
-            response.answer, response.statements = None, []
-            response.coverage = coverage.model_copy(update={"status": "insufficient"})
-            trace.coverage["status"] = "insufficient"
-            if compose_insufficient_message:
-                await compose_message(response.reason)
-    else:
-        response.reason = "model_abstained"
-        trace.verification["skip_reason"] = "model_abstained"
-        draft_echoed = bool(draft.message and is_prompt_echo(draft.message))
-        if draft.message and not draft_echoed:
-            response.message = draft.message
-            trace.fallback = {"source": "draft", "version": PROMPT_VERSION}
-        elif compose_insufficient_message:
-            await compose_message(response.reason)
-            if draft_echoed:
-                trace.fallback["draft_message_rejected"] = "prompt_echo"
-        elif draft_echoed:
-            trace.fallback = {
-                "source": "none",
-                "version": PROMPT_VERSION,
-                "draft_message_rejected": "prompt_echo",
-            }
-    # Store exact answer cache (skip when Hop-2 expanded sources beyond Hop-1 cache key)
-    if (
-        cache_key is not None
-        and cached is None
-        and not hop2_improved
-        and req.fact_query is None
-        and response.status == "answered"
-        and trace.verification["status"] in {"not_run", "supported"}
-    ):
-        await answer_cache.store(
-            cache_key,
-            answer_cache.Entry(
-                version=answer_cache.VERSION,
-                content=result.content,
-                contract=trace.contract,
-                total_tokens=result.total_tokens,
-            ),
-            cache_ttl,
-        )
-        logger.info(
-            "rag_answer_cache_stored",
-            answer_id=answer_id,
-            total_tokens=result.total_tokens,
-        )
-
-    # Store semantic cache bound to (workspace_id, active_index_run_id, normalized_query)
-    if (
-        sem_cache_ttl > 0
-        and cached is None
-        and not hop2_improved
-        and req.fact_query is None
-        and response.status == "answered"
-        and trace.verification["status"] in {"not_run", "supported"}
-    ):
-        await store_semantic_cache(
-            sem_key,
-            SemanticCacheEntry(
-                workspace_id=workspace_id,
-                collection_id=collection_id,
-                index_run_id=retrieval.index_run_id,
-                normalized_query=norm_q,
-                raw_answer=result.content,
-                contract=trace.contract,
-                saved_tokens=result.total_tokens,
-            ),
-            sem_cache_ttl,
-        )
-        logger.info(
-            "rag_semantic_cache_stored",
-            answer_id=answer_id,
-            total_tokens=result.total_tokens,
-        )
-    if not trace.semantic_cache:
-        trace.semantic_cache = {
-            "status": "miss" if sem_cache_ttl > 0 else "disabled",
-            "normalized_query": norm_q,
-        }
-    trace.stage_ms["total"] = round((time.monotonic() - request_started) * 1000, 3)
-    logger.info(
-        "rag_answer_completed",
+    return await finalize_answer_response(
+        db=db,
+        chat=chat,
+        actor=actor,
+        workspace_id=workspace_id,
+        collection_id=collection_id,
         answer_id=answer_id,
-        status=response.status,
-        index_run_id=retrieval.index_run_id,
-        sources=len(response.sources),
-        provider_id=runtime.provider_id,
-        total_tokens=trace.total_tokens,
-        cache=trace.cache.get("status") or ("disabled" if cache_key is None else "miss"),
-        stage_ms=trace.stage_ms,
+        req=req,
+        response=response,
+        trace=trace,
+        retrieval=retrieval,
+        runtime=runtime,
+        sources=sources,
+        cells=cells,
+        proposed=proposed,
+        draft=draft,
+        coverage=coverage,
+        materialization=materialization,
+        bridge_trace=bridge_trace,
+        result=result,
+        cached=cached,
+        hop2_improved=hop2_improved,
+        cache_key=cache_key,
+        cache_ttl=cache_ttl,
+        sem_key=sem_key,
+        norm_q=norm_q,
+        sem_cache_ttl=sem_cache_ttl,
+        compose_insufficient_message=compose_insufficient_message,
+        request_started=request_started,
+        safety_check=safety_check,
+        compose_message=compose_message,
+        emit=_emit,
+        verify_fn=verify,
+        cache_mod=answer_cache,
     )
-    return response

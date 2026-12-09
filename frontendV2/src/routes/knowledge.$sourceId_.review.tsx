@@ -1,24 +1,10 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   createFileRoute,
-  Link,
   useBlocker,
   useNavigate,
 } from "@tanstack/react-router";
-import {
-  BadgeCheck,
-  CheckCheck,
-  Eye,
-  Filter,
-  Loader2,
-  MoreHorizontal,
-  ReplaceAll,
-  RotateCcw,
-  Search,
-  Square,
-  Trash2,
-  X,
-} from "lucide-react";
+import { Loader2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { z } from "zod";
@@ -56,17 +42,21 @@ import {
   type RecheckDialogMode,
   SpellingReviewDialogs,
 } from "@/components/knowledge/spelling-review-dialogs";
+import {
+  collectOpenSuggestions,
+  computeSuggestionCounts,
+  computeTabSuggestions,
+  filterSuggestionsByQuery,
+  type SpellingFilterTab,
+  suggestionKey,
+} from "@/components/knowledge/spelling-review-helpers";
 import { SpellingReviewStream } from "@/components/knowledge/spelling-review-stream";
+import {
+  SpellingReviewFilterBar,
+  SpellingReviewHeaderActions,
+} from "@/components/knowledge/spelling-review-toolbar";
 import type { SpellingFilter } from "@/components/knowledge/spelling-review-types";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import { Input } from "@/components/ui/input";
 import { useBackgroundTasksStore } from "@/lib/background-tasks-store";
 import { displayDocumentTitle } from "@/lib/knowledge-studio-helpers";
 import { isPlatformAdmin } from "@/lib/permissions";
@@ -93,19 +83,12 @@ import {
   spellingScope,
 } from "@/lib/spelling-review";
 import { useUiStore } from "@/lib/ui-store";
-import { cn } from "@/lib/utils";
 
 const reviewSearchSchema = z.object({
   collectionId: z.string().optional(),
   revisionId: z.string().optional(),
   runId: z.string().optional(),
 });
-
-const suggestionKey = (item: {
-  evidence_id: string;
-  start: number;
-  end: number;
-}) => `${item.evidence_id}:${item.start}:${item.end}`;
 
 export const Route = createFileRoute("/knowledge/$sourceId_/review")({
   validateSearch: (search) => reviewSearchSchema.parse(search),
@@ -571,86 +554,28 @@ function SpellingReviewWorkspace() {
   }, [reviewDoc]);
 
   // Tab-scoped suggestions before keyword filtering
-  const tabSuggestions = useMemo(() => {
-    if (filter === "withheld") {
-      const activeWithheld = withheldSuggestions.filter(
-        (s) =>
-          viewDecisions.get(`${s.evidence_id}:${s.start}:${s.end}`)?.status !==
-          "ignored",
-      );
-      if (withheldOnlyUnresolved) {
-        return activeWithheld.filter(
-          (s) => !viewDecisions.has(`${s.evidence_id}:${s.start}:${s.end}`),
-        );
-      }
-      // Prioritize unresolved "Cần đối chiếu" items at the top while keeping page order within each group
-      const unresolved: Suggestion[] = [];
-      const resolved: Suggestion[] = [];
-      for (const s of activeWithheld) {
-        if (viewDecisions.has(`${s.evidence_id}:${s.start}:${s.end}`)) {
-          resolved.push(s);
-        } else {
-          unresolved.push(s);
-        }
-      }
-      return [...unresolved, ...resolved];
-    }
+  const tabSuggestions = useMemo(
+    () =>
+      computeTabSuggestions(
+        allSuggestions,
+        withheldSuggestions,
+        viewDecisions,
+        filter,
+        withheldOnlyUnresolved,
+      ),
+    [
+      allSuggestions,
+      withheldSuggestions,
+      viewDecisions,
+      filter,
+      withheldOnlyUnresolved,
+    ],
+  );
 
-    if (filter === "ignored") {
-      const seen = new Set<string>();
-      const result: Suggestion[] = [];
-      for (const s of [...withheldSuggestions, ...allSuggestions]) {
-        const key = `${s.evidence_id}:${s.start}:${s.end}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        if (viewDecisions.get(key)?.status === "ignored") result.push(s);
-      }
-      return result;
-    }
-
-    if (filter === "applied") {
-      const seen = new Set<string>();
-      const result: Suggestion[] = [];
-      for (const s of [...allSuggestions, ...withheldSuggestions]) {
-        const key = `${s.evidence_id}:${s.start}:${s.end}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        const status = viewDecisions.get(key)?.status;
-        if (status === "applied" || status === "custom") result.push(s);
-      }
-      return result;
-    }
-
-    return allSuggestions.filter((s) => {
-      const key = `${s.evidence_id}:${s.start}:${s.end}`;
-      const d = viewDecisions.get(key);
-      const status = d?.status || "pending";
-
-      if (filter === "pending") return status === "pending";
-      return true; // "all"
-    });
-  }, [
-    allSuggestions,
-    withheldSuggestions,
-    viewDecisions,
-    filter,
-    withheldOnlyUnresolved,
-  ]);
-
-  const filteredSuggestions = useMemo(() => {
-    const needle = searchQuery.trim().toLowerCase();
-    if (!needle) return tabSuggestions;
-    return tabSuggestions.filter((s) => {
-      const page = unitPageById.get(s.evidence_id);
-      const pageText = page != null ? `trang ${page}` : "";
-      return (
-        s.original.toLowerCase().includes(needle) ||
-        s.replacement.toLowerCase().includes(needle) ||
-        s.reason.toLowerCase().includes(needle) ||
-        pageText.includes(needle)
-      );
-    });
-  }, [tabSuggestions, searchQuery, unitPageById]);
+  const filteredSuggestions = useMemo(
+    () => filterSuggestionsByQuery(tabSuggestions, searchQuery, unitPageById),
+    [tabSuggestions, searchQuery, unitPageById],
+  );
 
   // Clamp selected index when list changes
   useEffect(() => {
@@ -663,56 +588,26 @@ function SpellingReviewWorkspace() {
   const activeSuggestion = filteredSuggestions[selectedIndex] || null;
 
   // Counts for tabs and summary rail
-  const counts = useMemo(() => {
-    let pending = 0;
-    let applied = 0;
-    let withheld = 0;
-    const seen = new Set<string>();
-    const ignoredKeys = new Set<string>();
-
-    for (const s of allSuggestions) {
-      const key = `${s.evidence_id}:${s.start}:${s.end}`;
-      seen.add(key);
-      const status = viewDecisions.get(key)?.status || "pending";
-      if (status === "pending") pending++;
-      else if (status === "applied" || status === "custom") applied++;
-      else if (status === "ignored") ignoredKeys.add(key);
-    }
-
-    for (const s of withheldSuggestions) {
-      const key = `${s.evidence_id}:${s.start}:${s.end}`;
-      const status = viewDecisions.get(key)?.status;
-      if (status === "ignored") {
-        ignoredKeys.add(key);
-      } else if (status === "applied" || status === "custom") {
-        applied++;
-      } else {
-        withheld++;
-      }
-      seen.add(key);
-    }
-
-    return {
-      pending,
-      applied,
-      ignored: ignoredKeys.size,
-      withheld,
-      total: seen.size,
-    };
-  }, [allSuggestions, withheldSuggestions, viewDecisions]);
+  const counts = useMemo(
+    () =>
+      computeSuggestionCounts(
+        allSuggestions,
+        withheldSuggestions,
+        viewDecisions,
+      ),
+    [allSuggestions, withheldSuggestions, viewDecisions],
+  );
 
   // Every suggestion must be applied, hand-edited or ignored before approval.
-  const openSuggestions = useMemo(() => {
-    const seen = new Set<string>();
-    const result: Suggestion[] = [];
-    for (const s of [...allSuggestions, ...withheldSuggestions]) {
-      const key = `${s.evidence_id}:${s.start}:${s.end}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      if (!viewDecisions.has(key)) result.push(s);
-    }
-    return result;
-  }, [allSuggestions, withheldSuggestions, viewDecisions]);
+  const openSuggestions = useMemo(
+    () =>
+      collectOpenSuggestions(
+        allSuggestions,
+        withheldSuggestions,
+        viewDecisions,
+      ),
+    [allSuggestions, withheldSuggestions, viewDecisions],
+  );
 
   const remaining = openSuggestions.length;
   const openForeignCjkSuggestions = useMemo(
@@ -1661,12 +1556,7 @@ function SpellingReviewWorkspace() {
     latestCheck?.status === "completed" && coverage?.complete === false;
   const canResumeMissing = isFailed || isIncompleteCompleted;
 
-  const filterTabs: ReadonlyArray<{
-    id: Exclude<SpellingFilter, "all">;
-    label: string;
-    count: number;
-    title?: string;
-  }> = [
+  const filterTabs: ReadonlyArray<SpellingFilterTab> = [
     { id: "pending", label: "Chờ duyệt", count: counts.pending },
     { id: "applied", label: "Đã nhận", count: counts.applied },
     { id: "ignored", label: "Bỏ qua", count: counts.ignored },
@@ -1731,137 +1621,30 @@ function SpellingReviewWorkspace() {
         description={headerDescription}
         className="sm:flex-col sm:items-stretch xl:flex-row xl:items-end"
         actions={
-          <>
-            <Button
-              type="button"
-              variant={showOriginalFile ? "secondary" : "outline"}
-              size="sm"
-              onClick={() => {
-                if (showOriginalFile) {
-                  setShowOriginalFile(false);
-                } else {
-                  openOriginalFileAtPage(activeUnit?.page ?? null);
-                }
-              }}
-              className="h-8 gap-1.5 text-xs"
-            >
-              <Eye className="size-3.5" />
-              <span>
-                {showOriginalFile ? "Đóng đối chiếu" : "Đối chiếu tệp gốc"}
-              </span>
-            </Button>
-
-            {latestCheck?.scope === "selected" &&
-              latestCheck.status !== "running" && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => openRecheckDialog(false)}
-                  disabled={isRecheckPending || rerunReviewMutation.isPending}
-                  className="h-8 gap-1.5 text-xs"
-                >
-                  Soát toàn bộ
-                </Button>
-              )}
-
-            {latestCheck?.status === "running" && (
-              <>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => void handleCancelCheck()}
-                  disabled={
-                    cancelReviewMutation.isPending ||
-                    rerunReviewMutation.isPending
-                  }
-                  className="h-8 gap-1.5 text-xs"
-                >
-                  <Square className="size-3.5" />
-                  <span>Dừng soát</span>
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => openRecheckDialog(false, true)}
-                  disabled={
-                    cancelReviewMutation.isPending ||
-                    rerunReviewMutation.isPending
-                  }
-                  className="h-8 gap-1.5 text-xs"
-                >
-                  <RotateCcw className="size-3.5" />
-                  <span>Dừng &amp; chạy lại</span>
-                </Button>
-              </>
-            )}
-
-            {latestCheck &&
-              latestCheck.scope !== "selected" &&
-              latestCheck.status !== "running" && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() =>
-                    openRecheckDialog(
-                      isFailed,
-                      latestCheck.status === "completed",
-                    )
-                  }
-                  disabled={isRecheckPending || rerunReviewMutation.isPending}
-                  className="h-8 gap-1.5 text-xs"
-                >
-                  <RotateCcw className="size-3.5" />
-                  <span>Rà soát lại</span>
-                </Button>
-              )}
-
-            {isReviewed ? (
-              <Button
-                asChild
-                variant="outline"
-                size="sm"
-                className="h-8 text-xs"
-              >
-                <Link
-                  to="/knowledge/$sourceId"
-                  params={{ sourceId }}
-                  search={{ collectionId: resolvedCollectionId }}
-                >
-                  Về trang tài liệu
-                </Link>
-              </Button>
-            ) : (
-              <Button
-                type="button"
-                variant={canComplete ? "default" : "outline"}
-                size="sm"
-                onClick={openCompleteDialog}
-                disabled={!canComplete || isSaving}
-                className="h-8 gap-1.5 text-xs shadow-2xs"
-                title={
-                  canComplete
-                    ? "Hoàn tất duyệt chính tả (S)"
-                    : "Cần soát xong và xử lý hết gợi ý trước khi duyệt"
-                }
-                aria-keyshortcuts="S"
-              >
-                {isSaving ? (
-                  <Loader2 className="size-3.5 animate-spin" />
-                ) : (
-                  <BadgeCheck className="size-3.5" />
-                )}
-                <span>
-                  {latestCheck?.scope === "selected"
-                    ? "Duyệt phần đã soát"
-                    : "Hoàn tất duyệt"}
-                </span>
-              </Button>
-            )}
-          </>
+          <SpellingReviewHeaderActions
+            sourceId={sourceId}
+            resolvedCollectionId={resolvedCollectionId}
+            showOriginalFile={showOriginalFile}
+            onToggleOriginalFile={() => {
+              if (showOriginalFile) {
+                setShowOriginalFile(false);
+              } else {
+                openOriginalFileAtPage(activeUnit?.page ?? null);
+              }
+            }}
+            latestCheckScope={latestCheck?.scope}
+            latestCheckStatus={latestCheck?.status}
+            isRecheckPending={isRecheckPending}
+            isRerunPending={rerunReviewMutation.isPending}
+            isCancelPending={cancelReviewMutation.isPending}
+            isFailed={isFailed}
+            isReviewed={isReviewed}
+            canComplete={canComplete}
+            isSaving={isSaving}
+            onOpenRecheckDialog={openRecheckDialog}
+            onCancelCheck={() => void handleCancelCheck()}
+            onOpenCompleteDialog={openCompleteDialog}
+          />
         }
       />
 
@@ -1884,214 +1667,37 @@ function SpellingReviewWorkspace() {
 
       {/* 3. Flat Filter Bar (Same AppShell pattern as Kho tri thức) */}
       {!hasLoadError && !isLoadingReview && (
-        <div className="flex flex-col items-stretch justify-between gap-3 border-b border-border/60 pb-3 sm:flex-row sm:items-center">
-          <div
-            role="tablist"
-            aria-label="Lọc trạng thái gợi ý"
-            className="flex flex-wrap items-center gap-1.5"
-          >
-            {filterTabs.map((tab) => {
-              const active = filter === tab.id;
-              return (
-                <Button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  title={tab.title}
-                  variant={active ? "secondary" : "ghost"}
-                  size="sm"
-                  onClick={() => {
-                    setFilter(tab.id);
-                    setSelectedIndex(0);
-                  }}
-                  className={cn(
-                    "h-8 gap-1.5 rounded-lg px-3 text-xs",
-                    active
-                      ? "bg-primary/12 font-semibold text-primary hover:bg-primary/15"
-                      : "text-muted-foreground hover:text-foreground",
-                  )}
-                >
-                  <span>{tab.label}</span>
-                  <span
-                    className={cn(
-                      "rounded-full px-1.5 py-0.2 text-xs tabular-nums",
-                      active
-                        ? "bg-primary/15 text-primary"
-                        : "bg-muted text-muted-foreground",
-                    )}
-                  >
-                    {tab.count}
-                  </span>
-                </Button>
-              );
-            })}
-          </div>
-
-          <div className="flex items-center gap-2">
-            <div className="relative min-w-0 flex-1 sm:w-64">
-              <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                type="text"
-                value={searchQuery}
-                onChange={(event) => {
-                  setSearchQuery(event.target.value);
-                  setSelectedIndex(0);
-                }}
-                placeholder="Tìm từ, lý do hoặc trang..."
-                aria-label="Tìm gợi ý chính tả"
-                className="h-8 bg-card pl-8 pr-7 text-xs"
-              />
-              {searchQuery && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSearchQuery("");
-                    setSelectedIndex(0);
-                  }}
-                  aria-label="Xóa từ khóa tìm kiếm"
-                  className="absolute top-1/2 right-2 -translate-y-1/2 cursor-pointer rounded-sm p-0.5 text-muted-foreground hover:text-foreground"
-                >
-                  <X className="size-3.5" />
-                </button>
-              )}
-            </div>
-
-            {filter === "withheld" && !isReviewed && (
-              <Button
-                type="button"
-                variant={withheldOnlyUnresolved ? "secondary" : "outline"}
-                size="sm"
-                onClick={() => {
-                  setWithheldOnlyUnresolved((prev) => !prev);
-                  setSelectedIndex(0);
-                }}
-                className={cn(
-                  "h-8 shrink-0 gap-1.5 text-xs whitespace-nowrap",
-                  withheldOnlyUnresolved
-                    ? "bg-primary/12 font-medium text-primary hover:bg-primary/15"
-                    : "bg-card",
-                )}
-                title="Mặc định đã đưa các mục Cần đối chiếu lên trên cùng; bấm để chỉ hiện các mục chưa xử lý"
-              >
-                <Filter className="size-3.5" />
-                <span>
-                  {withheldOnlyUnresolved
-                    ? `Chỉ hiện cần đối chiếu (${counts.withheld})`
-                    : `Cần đối chiếu lên đầu (${counts.withheld})`}
-                </span>
-              </Button>
-            )}
-
-            {!isReviewed && (reviewDoc?.units.length ?? 0) > 0 && (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => setIsFindReplaceOpen(true)}
-                disabled={isSaving}
-                className="h-8 shrink-0 gap-1.5 bg-card text-xs whitespace-nowrap"
-                title="Tìm và thay thế hàng loạt chuỗi OCR sai trên toàn tài liệu"
-              >
-                <ReplaceAll className="size-3.5 text-primary" />
-                <span>
-                  Tìm &amp; thay thế
-                  {extraReplaceEdits.size > 0
-                    ? ` (${extraReplaceEdits.size})`
-                    : ""}
-                </span>
-              </Button>
-            )}
-
-            {filter === "withheld" &&
-              openForeignCjkSuggestions.length > 0 &&
-              !isReviewed && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={handleDeleteAllForeignCjk}
-                  disabled={isSaving}
-                  className="h-8 shrink-0 gap-1.5 border-destructive/30 bg-card text-xs whitespace-nowrap text-destructive hover:bg-destructive/10 hover:text-destructive"
-                  title="Đánh dấu xóa toàn bộ ký tự chữ Hán/CJK ngoại lai chưa xử lý"
-                >
-                  <Trash2 className="size-3.5" />
-                  <span>
-                    Xóa chữ Hán rác ({openForeignCjkSuggestions.length})
-                  </span>
-                </Button>
-              )}
-
-            {filter === "pending" &&
-              pendingApprovableSuggestions.length > 0 &&
-              !isReviewed && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => setIsApplyAllDialogOpen(true)}
-                  disabled={isSaving}
-                  className="h-8 shrink-0 gap-1.5 bg-card text-xs whitespace-nowrap"
-                  title="Áp dụng nhanh toàn bộ đề xuất đang chờ duyệt (không gồm mục Cần dò)"
-                >
-                  <CheckCheck className="size-3.5 text-primary" />
-                  <span>
-                    Áp dụng nhanh ({pendingApprovableSuggestions.length})
-                  </span>
-                </Button>
-              )}
-
-            {remaining > 0 && !isReviewed && (
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    className="size-8 shrink-0 bg-card p-0"
-                    aria-label="Thao tác hàng loạt"
-                    title="Thao tác khác"
-                  >
-                    <MoreHorizontal className="size-4" />
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="end">
-                  {pendingApprovableSuggestions.length > 0 && (
-                    <DropdownMenuItem
-                      onClick={() => setIsApplyAllDialogOpen(true)}
-                      disabled={isSaving}
-                    >
-                      <CheckCheck className="size-4 text-primary" />
-                      <span>
-                        Áp dụng tất cả chờ duyệt (
-                        {pendingApprovableSuggestions.length})
-                      </span>
-                    </DropdownMenuItem>
-                  )}
-                  {openForeignCjkSuggestions.length > 0 && (
-                    <DropdownMenuItem
-                      onClick={handleDeleteAllForeignCjk}
-                      disabled={isSaving}
-                    >
-                      <Trash2 className="size-4 text-destructive" />
-                      <span>
-                        Xóa tất cả chữ Hán rác (
-                        {openForeignCjkSuggestions.length})
-                      </span>
-                    </DropdownMenuItem>
-                  )}
-                  <DropdownMenuItem
-                    onClick={() => setIsIgnoreAllDialogOpen(true)}
-                    disabled={bulkIgnoreMutation.isPending}
-                  >
-                    <X className="size-4 text-muted-foreground" />
-                    <span>Bỏ qua tất cả còn lại ({remaining})</span>
-                  </DropdownMenuItem>
-                </DropdownMenuContent>
-              </DropdownMenu>
-            )}
-          </div>
-        </div>
+        <SpellingReviewFilterBar
+          filter={filter}
+          filterTabs={filterTabs}
+          searchQuery={searchQuery}
+          withheldOnlyUnresolved={withheldOnlyUnresolved}
+          withheldCount={counts.withheld}
+          isReviewed={isReviewed}
+          hasUnits={(reviewDoc?.units.length ?? 0) > 0}
+          isSaving={isSaving}
+          isBulkIgnorePending={bulkIgnoreMutation.isPending}
+          extraReplaceEditsCount={extraReplaceEdits.size}
+          openForeignCjkCount={openForeignCjkSuggestions.length}
+          pendingApprovableCount={pendingApprovableSuggestions.length}
+          remaining={remaining}
+          onSelectFilter={(next) => {
+            setFilter(next);
+            setSelectedIndex(0);
+          }}
+          onSearchChange={(next) => {
+            setSearchQuery(next);
+            setSelectedIndex(0);
+          }}
+          onToggleWithheldOnlyUnresolved={() => {
+            setWithheldOnlyUnresolved((prev) => !prev);
+            setSelectedIndex(0);
+          }}
+          onOpenFindReplace={() => setIsFindReplaceOpen(true)}
+          onDeleteAllForeignCjk={handleDeleteAllForeignCjk}
+          onOpenApplyAllDialog={() => setIsApplyAllDialogOpen(true)}
+          onOpenIgnoreAllDialog={() => setIsIgnoreAllDialogOpen(true)}
+        />
       )}
 
       {/* 4. Two-Column Editorial Proofreading Layout inside max-w-[1600px] */}

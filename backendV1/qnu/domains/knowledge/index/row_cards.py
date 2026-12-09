@@ -8,7 +8,7 @@ tables, and expands detail_md_pointers / cross_references within byte budgets.
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -79,6 +79,7 @@ class RowCard(BaseModel):
     detail_md_pointers: dict[str, str] = Field(default_factory=dict)
     cross_references: list[str] = Field(default_factory=list)
     source_cell_refs: list[str] = Field(default_factory=list)
+    fact_records: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class ExpandedRowCard(BaseModel):
@@ -196,6 +197,31 @@ def _format_fact_body(fact: UniversalFact, note_index: dict[str, ScopedNote]) ->
     return "\n".join(lines)
 
 
+def _serialize_fact_record(fact: UniversalFact) -> dict[str, Any]:
+    """Build compact structured JSON representation of a UniversalFact for row_card.structure."""
+    record: dict[str, Any] = {
+        "fact_id": fact.fact_id,
+        "row_kind": fact.row_kind,
+    }
+    if fact.subject_name:
+        record["subject_name"] = fact.subject_name
+    if fact.subject_code:
+        record["subject_code"] = fact.subject_code
+    if fact.group:
+        record["group"] = fact.group
+    if fact.data_year is not None:
+        record["data_year"] = fact.data_year
+    if fact.data_years:
+        record["data_years"] = list(fact.data_years)
+    if fact.data_status and fact.data_status != "unknown":
+        record["data_status"] = fact.data_status
+    if fact.attributes:
+        record["attributes"] = {
+            k: {"raw": v.raw, "value_kind": v.value_kind} for k, v in fact.attributes.items()
+        }
+    return record
+
+
 def render_fact_to_row_card(
     fact: UniversalFact,
     projection: UniversalTableProjection,
@@ -241,6 +267,7 @@ def render_fact_to_row_card(
         detail_md_pointers=dict(fact.detail_md_pointers),
         cross_references=list(fact.cross_references),
         source_cell_refs=list(fact.source_cell_refs),
+        fact_records=[_serialize_fact_record(fact)],
     )
 
 
@@ -346,6 +373,7 @@ def render_projection_to_cards(
         detail_pointers: dict[str, str] = {}
         xrefs: list[str] = []
         cell_refs: list[str] = []
+        fact_records: list[dict[str, Any]] = []
 
         for fact in projection.facts:
             if fact.row_kind == "group_header":
@@ -354,6 +382,7 @@ def render_projection_to_cards(
             if rendered:
                 body_blocks.append(rendered)
             fact_ids.append(fact.fact_id)
+            fact_records.append(_serialize_fact_record(fact))
             for col, ptr in fact.detail_md_pointers.items():
                 detail_pointers[f"{fact.fact_id}:{col}"] = ptr
             for ref in fact.cross_references:
@@ -390,6 +419,7 @@ def render_projection_to_cards(
                     detail_md_pointers=detail_pointers,
                     cross_references=xrefs,
                     source_cell_refs=cell_refs,
+                    fact_records=fact_records,
                 )
             ]
 
@@ -427,6 +457,7 @@ def _truncate_row_card(card: RowCard, max_bytes: int) -> RowCard:
         detail_md_pointers=card.detail_md_pointers,
         cross_references=card.cross_references,
         source_cell_refs=card.source_cell_refs,
+        fact_records=card.fact_records,
     )
 
 
@@ -562,6 +593,8 @@ def row_card_to_chunk(
         "table": True,
         "retrieval_metadata": retrieval_metadata or [],
     }
+    if card.fact_records:
+        structure["fact_records"] = card.fact_records
     if table_role:
         structure["table_role"] = table_role
     if scope_year is not None and not card.data_years:
@@ -694,6 +727,13 @@ def build_row_card_chunks(
             else doc_meta
         )
 
+        inherited_group = (
+            inherited_payload.get("active_group")
+            if isinstance(inherited_payload, dict)
+            else None
+        ) or header_tracker.inherited_group(
+            cols, page_number=page_no, heading_key=heading_key
+        )
         projected = project_table(
             table,
             table_id=citation,
@@ -701,7 +741,15 @@ def build_row_card_chunks(
             title=table_title,
             column_years=column_years,
             inherited_header_rows=inherited,
+            initial_group=inherited_group,
         )
+        if projected.trailing_group:
+            header_tracker.record_trailing_group(
+                cols,
+                page_number=page_no,
+                heading_key=heading_key,
+                group=projected.trailing_group,
+            )
         if not projected.facts:
             continue
 
@@ -713,18 +761,24 @@ def build_row_card_chunks(
         )
         parent = f"table:{citation}"
         fact_row_by_id = {f.fact_id: f.row_index for f in projected.facts}
+        fact_cols_by_id = {f.fact_id: f.column_indices for f in projected.facts}
         sec_cit = (section_citations or {}).get(citation)
-        base_targets = {parent, *(f"{parent}:column:{c}" for c in range(cols))}
+        table_base_targets = {parent}
         if sec_cit:
-            base_targets.add(f"section:{sec_cit}")
+            table_base_targets.add(f"section:{sec_cit}")
         for card in cards:
-            targets = set(base_targets)
+            card_cols = sorted(
+                {c for fid in card.fact_ids for c in fact_cols_by_id.get(fid, [])}
+            )
+            active_cols = card_cols if card_cols else list(range(cols))
+            targets = set(table_base_targets)
+            targets.update(f"{parent}:column:{c}" for c in active_cols)
             row_indices = [
                 fact_row_by_id[fid] for fid in card.fact_ids if fid in fact_row_by_id
             ]
             for r_idx in row_indices:
                 targets.add(f"{parent}:row:{r_idx}")
-                targets.update(f"{parent}:row:{r_idx}:column:{c}" for c in range(cols))
+                targets.update(f"{parent}:row:{r_idx}:column:{c}" for c in active_cols)
             card_meta = chunk_metadata(annotations, targets)
             card_scope_year = eligible_table_scope_year(
                 table_scope_year,
