@@ -74,7 +74,7 @@ export function AnswerReviewHistory({
           defaultOpen={index === 0}
         />
       ))}
-      <p className="text-[11px] text-muted-foreground">
+      <p className="text-xs text-muted-foreground">
         Hiển thị 20 lần kiểm thử gần nhất. Nhãn đánh giá chỉ lưu trên câu trả
         lời quan sát, không thay đổi kho tri thức.
       </p>

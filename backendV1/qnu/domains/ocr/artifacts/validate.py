@@ -110,13 +110,20 @@ def validate_document(canonical: dict[str, Any], *, expected_pages: int) -> Repo
                 )
             )
         elif status == "completed" and not any(block.get("text") for block in blocks):
-            errors.append(
-                Issue(
-                    "page_without_content",
-                    "Trang ở trạng thái có nội dung nhưng không có khối nào.",
-                    number,
+            images = {block["image"]["asset_no"] for block in blocks if block.get("image")}
+            unresolved = {item["image_asset_no"] for item in page.get("image_ocr_failures", [])}
+            if images and images <= unresolved and all(b.get("type") == "figure" for b in blocks):
+                warnings.append(
+                    Issue("image_text_unresolved", "Trang chỉ có ảnh cần đối chiếu.", number)
                 )
-            )
+            else:
+                errors.append(
+                    Issue(
+                        "page_without_content",
+                        "Trang ở trạng thái có nội dung nhưng không trích được văn bản.",
+                        number,
+                    )
+                )
         elif status == "blank" and any(block.get("text") for block in blocks):
             warnings.append(
                 Issue("blank_page_has_text", "Trang đo là trắng nhưng provider trả về chữ.", number)

@@ -49,13 +49,22 @@ def complete_citations(statements, sources):
 
 
 def reading_joins(sources: list[EvidenceSource]) -> list[dict]:
-    """Expose a split sentence together with the citations of both original lines."""
+    """Expose split sentences across non-contiguous chunks without repeating middle lines.
+
+    Merges contiguous continuation chains (E1 -> E2 -> E3) into a single unbroken span
+    and omits chains whose items already appear strictly back-to-back in ``sources``
+    (since ``evidence`` + ``reading`` already present them in exact reading order).
+    """
     by_id = {source.evidence_id: source for source in sources}
-    joins = []
+    order_index = {source.evidence_id: idx for idx, source in enumerate(sources)}
+    edges: dict[str, str] = {}
+    has_parent: set[str] = set()
     for child, parents in continuation_supports(sources).items():
         if len(parents) != 1:
             continue
         parent = parents[0]
+        if parent in edges:
+            continue
         left = by_id[parent].source_passages[-1]
         right = by_id[child].source_passages[0]
         if (
@@ -65,10 +74,37 @@ def reading_joins(sources: list[EvidenceSource]) -> list[dict]:
             or left["citation"].split(":", 1)[0] != right["citation"].split(":", 1)[0]
         ):
             continue
-        tail = left["text"].rsplit(". ", 1)[-1].strip()
-        text = " ".join((tail, right["text"].strip()))
-        if len(text) <= 600:
-            joins.append({"ids": [parent, child], "text": text})
+        edges[parent] = child
+        has_parent.add(child)
+
+    joins: list[dict] = []
+    visited: set[str] = set()
+    for start in edges:
+        if start in has_parent or start in visited:
+            continue
+        chain = [start]
+        visited.add(start)
+        cur = start
+        while cur in edges and edges[cur] not in visited:
+            nxt = edges[cur]
+            chain.append(nxt)
+            visited.add(nxt)
+            cur = nxt
+        # If every chunk in the chain is already immediately consecutive in the
+        # emitted evidence list, reading_order already links them without duplicating text.
+        if all(
+            order_index[chain[i]] + 1 == order_index[chain[i + 1]]
+            for i in range(len(chain) - 1)
+        ):
+            continue
+        head_text = by_id[chain[0]].source_passages[-1]["text"].rsplit(". ", 1)[-1].strip()
+        parts = [head_text]
+        for eid in chain[1:]:
+            parts.append(by_id[eid].source_passages[0]["text"].strip())
+        text = " ".join(p for p in parts if p)
+        max_len = 600 if len(chain) == 2 else 1200
+        if len(text) <= max_len:
+            joins.append({"ids": chain, "text": text})
     return joins
 
 

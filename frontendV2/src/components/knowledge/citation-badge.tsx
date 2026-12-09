@@ -69,7 +69,7 @@ export function CitationBadge({
             }
           }}
           className={cn(
-            "inline-flex items-center justify-center font-mono text-[11px] font-semibold text-primary bg-primary/10 hover:bg-primary/20 hover:text-primary px-1.5 py-0.5 rounded transition-colors ml-1 align-baseline cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary shadow-2xs",
+            "inline-flex items-center justify-center font-mono text-xs font-semibold text-primary bg-primary/10 hover:bg-primary/20 hover:text-primary px-1.5 py-0.5 rounded transition-colors ml-1 align-baseline cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary shadow-2xs",
             className,
           )}
           title={`Căn cứ [${index}]: Bấm để mở ngăn đối soát nguồn trích dẫn`}
@@ -93,7 +93,7 @@ export function CitationBadge({
                 type="button"
                 variant="ghost"
                 size="sm"
-                className="h-5 px-1.5 text-[10px] gap-1 text-primary hover:bg-primary/10 cursor-pointer"
+                className="h-5 px-1.5 text-xs gap-1 text-primary hover:bg-primary/10 cursor-pointer"
                 onClick={() => onSelect(index, rawKey)}
                 title="Mở ngăn đối chiếu bên phải"
               >
@@ -104,7 +104,7 @@ export function CitationBadge({
             {location && (
               <Badge
                 variant="outline"
-                className="text-[10px] px-1.5 py-0 font-medium max-w-[150px] truncate"
+                className="text-xs px-1.5 py-0 font-medium max-w-[150px] truncate"
                 title={location}
               >
                 {location}
@@ -130,7 +130,7 @@ export function CitationBadge({
                     <button
                       type="button"
                       onClick={() => setExpanded((prev) => !prev)}
-                      className="text-[10px] text-primary hover:underline font-medium cursor-pointer"
+                      className="text-xs text-primary hover:underline font-medium cursor-pointer"
                     >
                       {expanded
                         ? "Thu gọn"
@@ -141,7 +141,7 @@ export function CitationBadge({
                     type="button"
                     variant="ghost"
                     size="sm"
-                    className="h-5 px-1 text-[10px] text-muted-foreground hover:text-foreground cursor-pointer"
+                    className="h-5 px-1 text-xs text-muted-foreground hover:text-foreground cursor-pointer"
                     onClick={handleCopy}
                     title="Sao chép trích đoạn"
                   >
@@ -157,9 +157,9 @@ export function CitationBadge({
 
               <div
                 className={cn(
-                  "p-2 rounded-md bg-muted/40 text-foreground/90 text-[11px] leading-relaxed border border-border/40 select-text",
+                  "p-2 rounded-md bg-muted/40 text-foreground/90 text-xs leading-relaxed border border-border/40 select-text",
                   expanded
-                    ? "max-h-60 overflow-y-auto whitespace-pre-wrap font-mono text-[10.5px]"
+                    ? "max-h-60 overflow-y-auto whitespace-pre-wrap font-mono text-xs"
                     : "italic whitespace-pre-wrap",
                 )}
               >
@@ -169,7 +169,7 @@ export function CitationBadge({
           )}
         </div>
 
-        <details className="text-[10px] text-muted-foreground">
+        <details className="text-xs text-muted-foreground">
           <summary className="cursor-pointer">Thông tin đối chiếu</summary>
           <code className="break-all">{rawKey}</code>
         </details>

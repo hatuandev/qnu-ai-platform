@@ -59,7 +59,7 @@ export function PageBreadcrumbs({
         aria-label={ariaLabel}
         className={cn("type-supporting py-0.5", className)}
       >
-        <BreadcrumbList className="gap-1 sm:gap-1.5 text-xs">
+        <BreadcrumbList className="gap-1 sm:gap-1.5">
           {items.map((item, index) => {
             const isLast = index === items.length - 1;
             const isCurrent = item.current ?? isLast;

@@ -3,6 +3,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from qnu.domains.modelops.resilience.quota import ResetSchedule
+
 Task = Literal[
     "chat", "answer", "followup", "compiler", "compiler_review", "ocr_review", "ocr", "rerank"
 ]
@@ -17,9 +19,14 @@ class ResiliencePolicy(BaseModel):
     key_pool_enabled: bool = False
     wait_for_completion: bool = False
     retry_owner: Literal["qnu", "gateway"] = "qnu"
-    max_key_attempts: int = Field(1, ge=1, le=3)
+    max_key_attempts: int = Field(1, ge=1, le=25)
     auth_cooldown_seconds: int = Field(300, ge=1, le=86400)
     rate_cooldown_seconds: int = Field(30, ge=1, le=86400)
+    daily_reset_schedule: ResetSchedule = "none"
+    daily_token_limit: int | None = Field(default=None, ge=1000, le=1_000_000_000)
+    daily_request_limit: int | None = Field(default=None, ge=1, le=10_000_000)
+    warning_threshold_percent: int = Field(default=80, ge=50, le=99)
+    daily_exhausted_after_429s: int = Field(default=3, ge=1, le=20)
     fallbacks: dict[Task, list[str]] = Field(default_factory=dict)
 
     @model_validator(mode="after")

@@ -212,3 +212,36 @@ def test_coverage_counts_each_family_chunk_as_a_required_unit():
     assert (
         plan_for(evidence, {"structure": {"groups": [group]}})["groups"][0]["unprovided_units"] == 1
     )
+
+
+def test_low_rerank_score_table_is_never_expanded_into_table_family():
+    rows = family(3)
+    low_hit = sources([rows[1]])[0].model_copy(update={"score": 0.032})
+    assert (
+        table_family_groups(rows, [low_hit], [MetadataFilter()], min_score=0.15) == []
+    )
+    high_hit = sources([rows[1]])[0].model_copy(update={"score": 0.72})
+    groups = table_family_groups(rows, [high_hit], [MetadataFilter()], min_score=0.15)
+    assert len(groups) == 1 and groups[0]["required_ids"] == ["0", "1", "2"]
+
+
+def test_pack_messages_gracefully_trims_overflow_table_when_rerank_trim_enabled():
+    from qnu.domains.rag.answer.packing import pack_messages
+    from tests.unit.test_table_grounding_770 import source
+
+    para = sources([chunk(0, "Đoạn văn chính trả lời ngắn gọn.", 1)])[0].model_copy(
+        update={"score": 0.92}
+    )
+    big_table = source([["Ngành", "Chỉ tiêu"]] + [[f"Ngành {i}", str(100 + i)] for i in range(40)], key="E2").model_copy(
+        update={"score": 0.25}
+    )
+    req = AnswerRequest(question="Thông tin tuyển sinh?", context_max_bytes=1200)
+    trace = {
+        "primary_ids": [para.chunk_id, big_table.chunk_id],
+        "added": [],
+        "allow_table_budget_trim": True,
+    }
+    messages, _, _, used, skipped = pack_messages(req, [para, big_table], trace)
+    assert used <= 1200
+    assert skipped == [big_table.chunk_id]
+    assert len(messages) == 2

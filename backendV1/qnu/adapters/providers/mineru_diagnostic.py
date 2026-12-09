@@ -34,7 +34,14 @@ async def check_mineru(target, transport=None):
         result = await MineruOcrEngine(transport=transport).extract_document(
             pdf,
             OcrDocumentRequest(
-                target.endpoint, target.model, target.timeout_seconds, target.api_key
+                target.endpoint,
+                target.model,
+                target.timeout_seconds,
+                target.api_key,
+                file_name="diagnostic.pdf",
+                cooldown_seconds=0.0,
+                lock_timeout_seconds=min(12.0, float(target.timeout_seconds)),
+                http_timeout_seconds=min(30.0, float(target.timeout_seconds)),
             ),
             checkpoint={},
             save=save,

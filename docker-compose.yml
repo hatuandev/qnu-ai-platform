@@ -43,6 +43,14 @@ x-runtime: &runtime
   COMPILER_SEGMENT_CONCURRENCY: ${COMPILER_SEGMENT_CONCURRENCY:-2}
   MODEL_CHAT_CONCURRENCY: ${MODEL_CHAT_CONCURRENCY:-4}
   OCR_MAX_PAGES: ${OCR_MAX_PAGES:-300}
+  MINERU_MAX_CONCURRENCY: ${MINERU_MAX_CONCURRENCY:-1}
+  MINERU_JOB_COOLDOWN_SECONDS: ${MINERU_JOB_COOLDOWN_SECONDS:-1.5}
+  MINERU_POLL_TIMEOUT_SECONDS: ${MINERU_POLL_TIMEOUT_SECONDS:-1800}
+  MINERU_HTTP_TIMEOUT_SECONDS: ${MINERU_HTTP_TIMEOUT_SECONDS:-60}
+  MINERU_HTTP_MAX_RETRIES: ${MINERU_HTTP_MAX_RETRIES:-3}
+  MINERU_RETRY_BACKOFF_SECONDS: ${MINERU_RETRY_BACKOFF_SECONDS:-1.0}
+  MINERU_LOCK_TIMEOUT_SECONDS: ${MINERU_LOCK_TIMEOUT_SECONDS:-3600}
+  MINERU_CLEANUP_TASKS: ${MINERU_CLEANUP_TASKS:-false}
   MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-62914560}
   WORKER_MODEL_JOB_TIMEOUT_SECONDS: ${WORKER_MODEL_JOB_TIMEOUT_SECONDS:-86400}
   OWN_RECONCILE: ${OWN_RECONCILE:-true}
@@ -74,8 +82,13 @@ services:
       disable: true
   bootstrap:
     <<: *api
-    # Create database if missing and apply V1 migration chain.
-    command: ["sh", "-c", "python -m qnu.platform.database_init && alembic upgrade head"]
+    # Create database if missing, apply V1 migration chain, and backfill missing 3-layer relations.
+    command:
+      [
+        "sh",
+        "-c",
+        "python -m qnu.platform.database_init && alembic upgrade head && python -m qnu.domains.knowledge.index.backfill_relations --only-missing",
+      ]
     restart: "no"
     healthcheck:
       disable: true

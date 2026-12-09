@@ -208,6 +208,31 @@ def resolve_directive(policy: ReasoningPolicy | None) -> ReasoningDirective | No
     )
 
 
+def resolve_directive_for(
+    policy: ReasoningPolicy | None, preferred_level: ReasoningLevel
+) -> ReasoningDirective | None:
+    """Resolve a verified contract preferring ``preferred_level`` (falling back to any verified value)."""
+    if policy is None or policy.mode == "server_default" or not policy.verified:
+        return None
+    if policy.parameter is None:
+        return None
+    chosen: ReasoningLevel = preferred_level
+    value = policy.value_for(chosen)
+    if value is None:
+        alt: ReasoningLevel = "low" if preferred_level == "off" else "off"
+        value = policy.value_for(alt)
+        chosen = alt
+    if value is None:
+        return resolve_directive(policy)
+    return ReasoningDirective(
+        mode=policy.mode,
+        parameter=policy.parameter,
+        value=value,
+        level=chosen,
+        policy_sha256=policy_digest(policy),
+    )
+
+
 def trace_for(policy: ReasoningPolicy | None) -> dict[str, Any]:
     """Always explain the effective decision, including 'server default'."""
     directive = resolve_directive(policy)

@@ -8,6 +8,7 @@ from qnu.domains.identity.actor import AuthActor
 from qnu.domains.ocr.ids import new_id
 from qnu.domains.ocr.models import OcrProcessingRun, utcnow
 from qnu.domains.ocr.review import detection
+from qnu.domains.ocr.review.anchors import normalize_suggestion_span
 from qnu.domains.ocr.review.models import SpellingDisposition, SpellingRun
 from qnu.domains.ocr.review.schemas import (
     DetectionResponse,
@@ -21,10 +22,22 @@ from qnu.domains.workspaces.public_api import record_workspace_event
 from qnu.platform.errors import Conflict, EntityNotFound
 
 
-def _known(row: SpellingRun, req: IgnoredSuggestion | SpellingDispositionRequest) -> bool:
+def _matching_ends(row: SpellingRun, evidence_id: str, start: int, end: int) -> set[int]:
     candidates = list(row.suggestions) + list(row.trace.get("withheld_suggestions", []))
-    key = (req.evidence_id, req.start, req.end)
-    return any((item["evidence_id"], item["start"], item["end"]) == key for item in candidates)
+    matched: set[int] = set()
+    for raw in candidates:
+        norm = normalize_suggestion_span(raw)
+        if (
+            norm["evidence_id"] == evidence_id
+            and norm["start"] == start
+            and (norm["end"] == end or raw["end"] == end)
+        ):
+            matched.update({int(norm["end"]), int(raw["end"])})
+    return matched
+
+
+def _known(row: SpellingRun, req: IgnoredSuggestion | SpellingDispositionRequest) -> bool:
+    return bool(_matching_ends(row, req.evidence_id, req.start, req.end))
 
 
 async def reviewable_check(db: AsyncSession, run: OcrProcessingRun, check_id: str) -> SpellingRun:
@@ -89,12 +102,13 @@ async def set_ignored(
         )
         action = "ocr.spelling_ignored"
     else:
+        matching_ends = list(_matching_ends(row, req.evidence_id, req.start, req.end))
         result = await db.execute(
             delete(SpellingDisposition).where(
                 SpellingDisposition.check_id == check_id,
                 SpellingDisposition.evidence_id == req.evidence_id,
                 SpellingDisposition.span_start == req.start,
-                SpellingDisposition.span_end == req.end,
+                SpellingDisposition.span_end.in_(matching_ends),
             )
         )
         action = "ocr.spelling_ignore_undone"

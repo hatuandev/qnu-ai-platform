@@ -12,11 +12,48 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from qnu.domains.operations import system_backup
 from qnu.domains.operations.system_backup import inspect_and_restore_system_backup
 from qnu.domains.publications.public_service import turn as public_turn
 from qnu.domains.publications.schemas import PublicTurnRequest, PublicTurnResponse
 from qnu.domains.rag.answer import semantic_cache
-from qnu.platform.errors import Conflict
+from qnu.platform.errors import Conflict, DependencyUnavailable
+
+
+@pytest.mark.asyncio
+async def test_backup_preview_rejects_truncated_postgres_dump():
+    with pytest.raises(Conflict) as caught:
+        await inspect_and_restore_system_backup(b"PGDMP", "truncated.dump", confirm=False)
+    assert caught.value.code == "backup_integrity_failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("returncode", [0, 1])
+async def test_backup_preview_reads_dump_without_connecting_to_database(monkeypatch, returncode):
+    monkeypatch.setattr(system_backup.shutil, "which", lambda _: "pg_restore")
+    verify = MagicMock(return_value=SimpleNamespace(returncode=returncode))
+    restore = MagicMock(side_effect=AssertionError("Preview must not restore the database."))
+    monkeypatch.setattr(system_backup.subprocess, "run", verify)
+    monkeypatch.setattr(system_backup, "_restore_postgres_pg_dump", restore)
+    if returncode:
+        with pytest.raises(Conflict) as caught:
+            await inspect_and_restore_system_backup(b"PGDMP\x01fixture", "test.dump")
+        assert caught.value.code == "backup_integrity_failed"
+    else:
+        result = await inspect_and_restore_system_backup(b"PGDMP\x01fixture", "test.dump")
+        assert result["status"] == "verified" and result["targets"] == {}
+    command = verify.call_args.args[0]
+    assert command[:2] == ["pg_restore", "--file=-"]
+    assert "-d" not in command
+    restore.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_backup_preview_does_not_claim_verified_without_postgres_tool(monkeypatch):
+    monkeypatch.setattr(system_backup.shutil, "which", lambda _: None)
+    with pytest.raises(DependencyUnavailable) as caught:
+        await inspect_and_restore_system_backup(b"PGDMP\x01fixture", "test.dump")
+    assert caught.value.code == "pg_restore_unavailable"
 
 
 def test_semantic_cache_key_isolates_all_scope_dimensions():
@@ -146,6 +183,7 @@ async def test_public_turn_without_collections_returns_valid_response_and_accoun
         persona="Trợ lý QNU",
         chat_provider_id="prov_1",
         max_output_tokens=256,
+        rag_policy={},
     )
     mock_runtime = SimpleNamespace(
         provider_id="prov_1",
@@ -171,6 +209,15 @@ async def test_public_turn_without_collections_returns_valid_response_and_accoun
         patch("qnu.domains.publications.public_service._readiness", AsyncMock(return_value="ready")),
         patch("qnu.domains.publications.public_service._reserve_turn", AsyncMock(return_value=9)),
         patch("qnu.domains.publications.public_service.get_assistant", AsyncMock(return_value=mock_assistant)),
+        patch(
+            "qnu.domains.publications.public_service.provider_service.list",
+            AsyncMock(
+                return_value=[
+                    SimpleNamespace(id="prov_1", model_name="chat", capabilities=["chat"])
+                ]
+            ),
+        ),
+        patch("qnu.domains.publications.public_service._append_public_history", AsyncMock()),
         patch(
             "qnu.domains.publications.public_service.prepare_chat_request",
             AsyncMock(return_value=(mock_runtime, SimpleNamespace(), mock_budget)),

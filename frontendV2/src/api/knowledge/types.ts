@@ -3,6 +3,7 @@
  * Matches backend schemas in `backendV1/qnu/domains/knowledge/`.
  */
 
+import type { PreparationIntent } from "../preparation/types";
 import type { PageParams } from "../workspaces/types";
 
 // ==========================================
@@ -91,6 +92,7 @@ export type ProcessingRunResponse = {
   id: string;
   source_id: string;
   revision_id: string;
+  generation: number;
   status:
     | "queued"
     | "running"
@@ -116,12 +118,33 @@ export type RevisionResponse = {
   created_at: string;
 };
 
+export type SourceReviewOverview = {
+  spelling:
+    | "waiting"
+    | "running"
+    | "failed"
+    | "partial"
+    | "pending"
+    | "skipped"
+    | "complete"
+    | "selected";
+  text_version: number;
+  pending_count: number;
+  preparation_status: string | null;
+  compilation_run_id: string | null;
+  compilation_review_status: string | null;
+  version_status: string | null;
+  can_approve: boolean;
+};
+
 export type SourceResponse = {
   id: string;
   workspace_id: string;
   collection_id: string;
   folder_id: string | null;
   title: string;
+  document_number?: string | null;
+  document_number_source?: "manual" | "auto" | null;
   status: string;
   revision_count: number;
   current_revision_no: number;
@@ -134,11 +157,13 @@ export type SourceResponse = {
   created_at: string;
   updated_at: string;
   processing?: ProcessingRunResponse | null;
+  review?: SourceReviewOverview | null;
 };
 
 export type SourceUploadResponse = {
   source: SourceResponse;
   revision: RevisionResponse;
+  preparation?: PreparationIntent | null;
 };
 
 export type SourceMoveRequest = {
@@ -147,11 +172,26 @@ export type SourceMoveRequest = {
 
 export type SourceRenameRequest = {
   title: string;
+  document_number?: string | null;
 };
 
 export type SourceListParams = PageParams & {
   folderId?: string | null;
   allFolders?: boolean;
+  statusFilter?:
+    | "all"
+    | "ready_to_approve"
+    | "approved"
+    | "published"
+    | "processing"
+    | "failed";
+  spellingFilter?:
+    | "all"
+    | "needs_review"
+    | "incomplete"
+    | "running"
+    | "clean"
+    | "failed";
 };
 
 // ==========================================

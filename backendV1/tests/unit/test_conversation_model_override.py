@@ -8,7 +8,7 @@ import pytest
 from qnu.domains.conversations.execution import _resolve_turn_provider_id
 from qnu.domains.conversations.schemas import TurnRequest
 from qnu.domains.identity.actor import AuthActor
-from qnu.platform.errors import Conflict, EntityNotFound
+from qnu.platform.errors import AppException, Conflict, EntityNotFound
 
 
 def _actor() -> AuthActor:
@@ -230,3 +230,69 @@ async def test_resolve_turn_provider_id_distinguishes_multiple_models_under_same
             None,
         )
     assert exc_info.value.code == "model_mismatch"
+
+
+@pytest.mark.asyncio
+async def test_resolve_turn_provider_id_enforces_assistant_visible_allowlist(monkeypatch):
+    qwen = _provider("prv_qwen", "qwen3.8-27b-q4")
+    gem3 = _provider("prv_gem3", "gemini-3-flash-preview")
+    gem4 = _provider("prv_gem4", "gemini-4-hydrogen")
+    monkeypatch.setattr(
+        "qnu.domains.conversations.execution.catalog_service.visible_providers",
+        AsyncMock(return_value=[qwen, gem3, gem4]),
+    )
+    monkeypatch.setattr(
+        "qnu.domains.conversations.execution.provider_service.require_capability",
+        AsyncMock(
+            side_effect=lambda _db, pid, _cap: {
+                "prv_qwen": qwen,
+                "prv_gem3": gem3,
+                "prv_gem4": gem4,
+            }[pid]
+        ),
+    )
+
+    # Disallowed model still held by another browser tab is rejected with 422
+    with pytest.raises(AppException) as exc_info:
+        await _resolve_turn_provider_id(
+            None,
+            _actor(),
+            "ws_1",
+            TurnRequest(
+                question="Hỏi",
+                expected_turn_no=0,
+                model="gemini-4-hydrogen",
+                provider_id="prv_gem4",
+            ),
+            "prv_qwen",
+            allowed_provider_ids=["prv_qwen", "prv_gem3"],
+        )
+    assert exc_info.value.code == "conversation_model_unavailable"
+    assert exc_info.value.status_code == 422
+
+    # Allowed model succeeds normally
+    pid, req_sel = await _resolve_turn_provider_id(
+        None,
+        _actor(),
+        "ws_1",
+        TurnRequest(
+            question="Hỏi",
+            expected_turn_no=0,
+            model="gemini-3-flash-preview",
+            provider_id="prv_gem3",
+        ),
+        "prv_qwen",
+        allowed_provider_ids=["prv_qwen", "prv_gem3"],
+    )
+    assert (pid, req_sel) == ("prv_gem3", "gemini-3-flash-preview")
+
+    # Default omitted falls back to first allowed model when old default was hidden
+    pid_default, req_default = await _resolve_turn_provider_id(
+        None,
+        _actor(),
+        "ws_1",
+        TurnRequest(question="Hỏi", expected_turn_no=0),
+        "prv_gem4",
+        allowed_provider_ids=["prv_qwen", "prv_gem3"],
+    )
+    assert (pid_default, req_default) == ("prv_qwen", None)

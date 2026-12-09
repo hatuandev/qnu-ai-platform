@@ -12,12 +12,11 @@ import {
   useCompiledVersionQuery,
   useCreateCompiledDocumentMutation,
   useDecisionPreviewMutation,
-  useDocumentSummaryQuery,
   useRegisterCompiledDocumentVersionMutation,
   useRegistrationMetadataQuery,
   useReviewGateQuery,
 } from "@/api/documents/queries";
-import { getReviewGate } from "@/api/documents/requests";
+import { getDocumentSummary, getReviewGate } from "@/api/documents/requests";
 import type {
   DecisionPreviewRequest,
   DocumentSummaryResponse,
@@ -61,7 +60,7 @@ export function PublicationDialog({
   existingDocumentId?: string | null;
   existingVersion?: SourceVersionRef | null;
   canRegister?: boolean;
-  onSuccess?: (summary: DocumentSummaryResponse) => void;
+  onSuccess?: (summary?: DocumentSummaryResponse) => void;
 }) {
   const [documentId, setDocumentId] = useState<string | null>(
     existingVersion?.document_id ?? existingDocumentId ?? null,
@@ -90,11 +89,6 @@ export function PublicationDialog({
     collectionId,
     open ? documentId : null,
     open ? versionId : null,
-  );
-  const summaryQuery = useDocumentSummaryQuery(
-    workspaceId,
-    collectionId,
-    open ? documentId : null,
   );
   const gateQuery = useReviewGateQuery(
     workspaceId,
@@ -273,15 +267,24 @@ export function PublicationDialog({
         idempotencyKey: `dec_pub_${publishPreviewRes.id}`,
       });
 
-      // BƯỚC 4: Thông báo thành công & đóng modal gọn gàng
+      // BƯỚC 4: Thông báo thành công, đồng bộ lại trạng thái & đóng modal gọn gàng
       toast.success(
         "Đã duyệt và phát hành tài liệu thành công. Hệ thống đang tiến hành lập chỉ mục.",
       );
 
-      const refetchedSummary = await summaryQuery.refetch();
-      if (refetchedSummary.data) {
-        onSuccess?.(refetchedSummary.data);
+      let latestSummary: DocumentSummaryResponse | undefined;
+      if (currentDocId) {
+        try {
+          latestSummary = await getDocumentSummary(
+            workspaceId,
+            collectionId,
+            currentDocId,
+          );
+        } catch {
+          // Không chặn onSuccess nếu việc đọc lại summary tạm thời thất bại
+        }
       }
+      onSuccess?.(latestSummary);
 
       onOpenChange(false);
     } catch (err: unknown) {
@@ -298,8 +301,8 @@ export function PublicationDialog({
 
   return (
     <Dialog open={open} onOpenChange={isProcessing ? undefined : onOpenChange}>
-      <DialogContent className="sm:max-w-md">
-        <DialogHeader>
+      <DialogContent className="sm:max-w-lg">
+        <DialogHeader className="min-w-0 pr-8">
           <DialogTitle className="flex items-center gap-2 text-base text-foreground">
             <ShieldCheck className="size-5 text-primary shrink-0" />
             <span>Xác nhận duyệt & phát hành tài liệu</span>
@@ -310,20 +313,20 @@ export function PublicationDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <div className="space-y-3 py-2 text-xs">
+        <div className="min-w-0 space-y-3 py-2 text-xs">
           {/* Thông tin tên tài liệu */}
-          <div className="rounded-lg border border-border/70 bg-card p-3 space-y-1">
-            <span className="text-[11px] text-muted-foreground block font-medium">
+          <div className="min-w-0 rounded-lg border border-border/70 bg-card p-3 space-y-1">
+            <span className="text-xs text-muted-foreground block font-medium">
               Tên tài liệu
             </span>
-            <span className="text-xs font-semibold text-foreground block truncate">
+            <span className="block break-words text-xs font-semibold leading-snug text-foreground">
               {sourceTitle.replace(/_/g, " ")}
             </span>
           </div>
 
           {/* Ghi chú thông tin rà soát AI & tiến trình ngầm (chỉ để tham khảo) */}
           <div className="rounded-lg border border-border/60 bg-muted/30 p-3 space-y-2">
-            {gateQuery.isFetching && Boolean(versionId) ? (
+            {gateQuery.isFetching && versionId ? (
               <div className="flex items-center gap-2 text-muted-foreground">
                 <Loader2 className="size-3.5 animate-spin shrink-0" />
                 <span>Đang kiểm tra trạng thái rà soát AI...</span>
@@ -364,7 +367,7 @@ export function PublicationDialog({
             )}
           </div>
 
-          <p className="text-[11px] text-muted-foreground leading-relaxed">
+          <p className="text-xs text-muted-foreground leading-relaxed">
             Sau khi bấm <strong>Đồng ý</strong>, hệ thống sẽ thực hiện toàn bộ
             các bước duyệt, phát hành và tự động đẩy vào hàng đợi lập chỉ mục
             vector.
@@ -382,7 +385,7 @@ export function PublicationDialog({
           )}
         </div>
 
-        <DialogFooter className="gap-2 sm:gap-0">
+        <DialogFooter className="gap-2">
           <Button
             variant="outline"
             size="sm"

@@ -49,12 +49,56 @@ def table_prefix(hit: SearchHit) -> str | None:
     return head + separator
 
 
+def _inherited_header_lines(structure: dict) -> list[str]:
+    inherited = structure.get("inherited_headers")
+    if isinstance(inherited, dict):
+        rows = inherited.get("rows")
+        if isinstance(rows, list):
+            lines: list[str] = []
+            for row in rows:
+                if not isinstance(row, list):
+                    continue
+                cells = [" ".join(str(cell.get("text") or "").split()) for cell in row]
+                if any(cells):
+                    lines.append("header[inherited]: " + " | ".join(cells))
+            if lines:
+                return lines
+    # Fallback for split table fragments (e.g. mid/tail chunks missing row 0) that carry
+    # self-contained resolved_columns from Step 2 indexing.
+    row_indices = structure.get("row_indices") or []
+    resolved = structure.get("resolved_columns")
+    if (
+        isinstance(resolved, dict)
+        and resolved
+        and isinstance(row_indices, list)
+        and 0 not in row_indices
+    ):
+        ordered = sorted(
+            (
+                (int(col), info.get("path") or [])
+                for col, info in resolved.items()
+                if str(col).isdigit() and isinstance(info, dict)
+            ),
+            key=lambda item: item[0],
+        )
+        labels = [" / ".join(" ".join(str(p).split()) for p in path if str(p).strip()) for _, path in ordered]
+        if any(labels):
+            return ["header[resolved]: " + " | ".join(labels)]
+    return []
+
+
 def reading_text(hit: SearchHit) -> str:
     prefix = table_prefix(hit)
     if prefix is None:
         return original_text(hit)
     structure = hit.structure
-    lines = [prefix.rstrip()]
+    scope_year = structure.get("scope_year")
+    scope_lines = (
+        [f"[Phạm vi tài liệu: năm {scope_year}]"]
+        if type(scope_year) is int and 2000 <= scope_year <= 2099
+        else []
+    )
+    lines = [prefix.rstrip(), *scope_lines, *_inherited_header_lines(structure)]
     for index, row in zip(structure["row_indices"], structure["rows"], strict=True):
         cells = [" ".join(cell["text"].split()) for cell in row]
         # Cell positions describe the supplied list, not expanded column offsets.
@@ -68,6 +112,32 @@ def rerank_text(hit: SearchHit) -> str:
     # natural text, not cell IDs, serialization keys or duplicate JSON.
     context = (hit.structure or {}).get("search_context", {})
     return " ".join((context.get("prefix", "") + reading_text(hit)).split())
+
+
+def embedding_text(kind: str, text: str, structure: dict | None) -> str:
+    """Compact natural text for embedding table chunks without altering sealed chunk bytes."""
+    if kind != "table" or not isinstance(structure, dict):
+        return text
+    rows = structure.get("rows")
+    row_indices = structure.get("row_indices")
+    if not rows or not isinstance(row_indices, list) or len(row_indices) != len(rows):
+        return text
+    original = original_text_fields(text, structure)
+    head, separator, tail = original.rpartition("\n")
+    if not separator:
+        return text
+    try:
+        serialized = json.loads(tail)
+    except ValueError:
+        return text
+    if not isinstance(serialized, dict) or not all(key in serialized for key in TABLE_FIELDS):
+        return text
+    search_prefix = (structure.get("search_context") or {}).get("prefix", "")
+    lines = [head.rstrip(), *_inherited_header_lines(structure)]
+    for index, row in zip(row_indices, rows, strict=True):
+        cells = [" ".join(str(cell.get("text") or "").split()) for cell in row]
+        lines.append(f"row[{index}]: " + " | ".join(cells))
+    return search_prefix + "\n".join(lines)
 
 
 def _envelope(structure: dict) -> dict | None:
@@ -92,11 +162,25 @@ def paragraph_body(kind: str, text: str, structure: dict) -> str | None:
     if kind != "paragraph" or envelope is None:
         return None
     original = original_text_fields(text, structure)
-    header = f"{envelope.get('title') or ''}\n{envelope.get('heading') or ''}"
-    if not original.startswith(header + "\n"):
-        return None
-    body = original[len(header) + 1 :].strip()
-    return body or None
+    title = envelope.get("title") or ""
+    display_title = envelope.get("display_title") or ""
+    candidates: list[str] = []
+    heading_path = envelope.get("heading_path")
+    if isinstance(heading_path, list) and len(heading_path) > 1:
+        bc = " > ".join(str(item) for item in heading_path if item)
+        if display_title and display_title.casefold() not in bc.casefold():
+            candidates.append(f"{display_title} > {bc}")
+        candidates.append(bc)
+    leaf = envelope.get("heading") or ""
+    if display_title and display_title.casefold() not in leaf.casefold():
+        candidates.append(f"{display_title} > {leaf}" if leaf else display_title)
+    candidates.append(leaf)
+    for heading_line in candidates:
+        header = f"{title}\n{heading_line}"
+        if original.startswith(header + "\n"):
+            body = original[len(header) + 1 :].strip()
+            return body or None
+    return None
 
 
 def paragraph_title(structure: dict) -> str:

@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import json
 from dataclasses import replace
+from time import monotonic
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -64,6 +65,7 @@ from qnu.domains.modelops.inference.service import prepare_chat_request
 from qnu.domains.modelops.models import ModelUsageRecord
 from qnu.domains.modelops.reasoning import ReasoningDirective
 from qnu.domains.modelops.usage.service import usage_service
+from qnu.domains.operations.jobs.live_logs import emit_job_log
 from qnu.platform.config import get_settings
 from qnu.platform.database import AsyncSessionFactory
 from qnu.platform.errors import AppException, Conflict
@@ -149,7 +151,41 @@ async def _compile(db: AsyncSession, blob: BlobStore, run: CompilationRun, model
     actor = background_actor(run.requested_by)
     await authorize_collection(db, actor, run.workspace_id, run.collection_id, write=True)
     documents = await _inputs(db, blob, run)
+    total_pages = sum(len(d.get("pages") or ()) for d in documents if isinstance(d, dict))
+    total_blocks = sum(
+        len(p.get("blocks") or ())
+        for d in documents
+        if isinstance(d, dict)
+        for p in (d.get("pages") or ())
+        if isinstance(p, dict)
+    )
+    mode_label = (
+        "source-first (dựng trực tiếp từ nguồn)"
+        if run.source_first
+        else (
+            "biên dịch phân đoạn (workflow v2)"
+            if run.config.get("workflow_version") == "qnu.compiler.workflow/v2"
+            else "AI biên dịch một lượt"
+        )
+    )
+    await emit_job_log(
+        "compiler",
+        run.id,
+        f"Đã nạp {len(documents)} tài liệu đầu vào ({total_pages} trang, {total_blocks} khối) · Chế độ: {mode_label}.",
+        step="load_inputs",
+        meta={
+            "pages_total": total_pages,
+            "blocks": total_blocks,
+            "document_mode": "source_first" if run.source_first else "llm",
+        },
+    )
     if run.source_first:
+        await emit_job_log(
+            "compiler",
+            run.id,
+            "Đang dựng bản thảo trực tiếp từ cấu trúc nguồn đã bóc tách (không gọi LLM)...",
+            step="build_draft",
+        )
         draft = await asyncio.to_thread(build_source_draft, run.topic, documents, run.id)
         draft = await asyncio.to_thread(
             supplement.attach, draft, documents, [], run.input_sha256, {}
@@ -187,9 +223,22 @@ async def _store_final_draft(
     db: AsyncSession, blob: BlobStore, run: CompilationRun, draft: dict
 ) -> None:
     await assert_claim(db, run)
-    await store(db, blob, run, "draft_json", json_bytes(draft))
-    await store(db, blob, run, "markdown", markdown_for(draft).encode("utf-8"))
+    draft_bytes = json_bytes(draft)
+    md_bytes = markdown_for(draft).encode("utf-8")
+    await store(db, blob, run, "draft_json", draft_bytes)
+    await store(db, blob, run, "markdown", md_bytes)
     await commit_owned(db, run)
+    sections_cnt = len(draft.get("sections") or ()) if isinstance(draft, dict) else 0
+    await emit_job_log(
+        "compiler",
+        run.id,
+        f"Đã lưu bản thảo cuối ({sections_cnt} mục) · JSON {len(draft_bytes) / 1024:.1f} KB, Markdown {len(md_bytes) / 1024:.1f} KB.",
+        step="store_draft",
+        meta={
+            "blocks": sections_cnt or None,
+            "byte_size": len(draft_bytes) + len(md_bytes),
+        },
+    )
 
 
 def _stored_reasoning(segment: CompilationSegment) -> tuple[bool, ReasoningDirective | None]:
@@ -904,6 +953,69 @@ async def _write_partial(
     await commit_owned(db, run)
 
 
+TRANSIENT_SEGMENT_ERRORS = frozenset(
+    {
+        "chat_admission_timeout",
+        "chat_admission_unavailable",
+        "chat_provider_unavailable",
+        "chat_provider_rate_limited",
+        "chat_provider_unreachable",
+        "provider_keys_unavailable",
+    }
+)
+SLOT_FAILOVER_SEGMENT_ERRORS = frozenset(
+    {
+        "chat_provider_auth_failed",
+        "chat_response_incomplete",
+        "chat_response_empty",
+    }
+)
+
+
+async def _can_requeue_part(
+    run_id: str, worker_id: str, segment_id: str, exc: AppException, slots: list
+) -> str | None:
+    """Reopen a segment for another slot only when no output bytes or tokens exist."""
+    distinct = {slot.provider_id for slot in slots if slot.provider_id is not None}
+    transient = exc.code in TRANSIENT_SEGMENT_ERRORS
+    failover = exc.code in SLOT_FAILOVER_SEGMENT_ERRORS and len(distinct) > 1
+    if not transient and not failover:
+        return None
+    if getattr(exc, "usage_tokens", None) not in (None, 0):
+        return None
+    async with AsyncSessionFactory() as db:
+        run = await db.get(CompilationRun, run_id, populate_existing=True)
+        segment = await db.get(CompilationSegment, segment_id, populate_existing=True)
+        if run is None or segment is None or run.worker_id != worker_id:
+            return None
+        if segment.usage_tokens is not None or segment.attempt_count >= 3:
+            return None
+        if await segment_artifact(db, segment.id, "raw_response") is not None:
+            return None
+        cleaned_config = {
+            k: v
+            for k, v in (segment.config or {}).items()
+            if k not in {"assigned_provider_id", "assigned_configuration_hash", "assigned_reasoning"}
+        }
+        segment.status = "pending"
+        segment.worker_id = None
+        segment.error_code = None
+        segment.request_started_at = None
+        segment.config = cleaned_config
+        try:
+            await commit_owned(db, run)
+        except ClaimLost:
+            await db.rollback()
+            return None
+    logger.warning(
+        "compilation_part_requeued",
+        run_id=run_id,
+        segment_id=segment_id,
+        code=exc.code,
+    )
+    return "requeue_degrade" if exc.code == "chat_provider_auth_failed" else "requeue"
+
+
 async def _run_part(
     run_id: str,
     worker_id: str,
@@ -924,6 +1036,9 @@ async def _run_part(
             return "missing"
         if segment.status == "completed":
             return "completed"
+        slots = group_slots(run.config)
+        seg_no = getattr(segment, "segment_index", 0) + 1
+        seg_started = monotonic()
         try:
             await _run_segment(
                 db,
@@ -944,7 +1059,26 @@ async def _run_part(
             raise
         except AppException as exc:
             await db.rollback()
+            requeue_status = await _can_requeue_part(run_id, worker_id, segment_id, exc, slots)
+            if requeue_status is not None:
+                await emit_job_log(
+                    "compiler",
+                    run_id,
+                    f"Phân đoạn #{seg_no}/{total} gặp {exc.code} → xếp hàng thử lại.",
+                    level="warn",
+                    step="segment_retry",
+                    meta={"segment_index": seg_no, "total": total, "error_code": exc.code},
+                )
+                return requeue_status
             await _fail_part(run_id, worker_id, segment_id, exc.code)
+            await emit_job_log(
+                "compiler",
+                run_id,
+                f"Phân đoạn #{seg_no}/{total} thất bại ({exc.code}).",
+                level="error",
+                step="segment_error",
+                meta={"segment_index": seg_no, "total": total, "error_code": exc.code},
+            )
             raise
         except Exception as exc:
             await db.rollback()
@@ -954,7 +1088,33 @@ async def _run_part(
                 segment_id=segment_id,
                 error_type=type(exc).__name__,
             )
+            await emit_job_log(
+                "compiler",
+                run_id,
+                f"Phân đoạn #{seg_no}/{total} gặp lỗi ngoại lệ ({type(exc).__name__}).",
+                level="error",
+                step="segment_error",
+                meta={"segment_index": seg_no, "total": total, "exception": type(exc).__name__},
+            )
             raise
+        seg_elapsed = round(monotonic() - seg_started, 1)
+        tok = segment.usage_tokens
+        tok_txt = f" · {tok:,} tok".replace(",", ".") if tok else ""
+        await emit_job_log(
+            "compiler",
+            run_id,
+            f"Phân đoạn #{seg_no}/{total}: {segment.status} ({seg_elapsed}s{tok_txt}).",
+            level="info" if segment.status == "completed" else "warn",
+            step="segment",
+            meta={
+                "segment_index": seg_no,
+                "total": total,
+                "status": segment.status,
+                "elapsed_s": seg_elapsed,
+                "usage_tokens": tok,
+                "error_code": segment.error_code,
+            },
+        )
         return segment.status
 
 
@@ -1055,6 +1215,13 @@ async def _compile_segmented(
             parts=len(pending),
             concurrency=sum(slot.limit for slot in slots),
             models=len(slots),
+        )
+        await emit_job_log(
+            "compiler",
+            run.id,
+            f"Bắt đầu biên dịch {len(pending)}/{len(segments)} phân đoạn ({len(slots)} model, đồng thời x{sum(slot.limit for slot in slots)})...",
+            step="segments_start",
+            meta={"total": len(segments), "checked": len(segments) - len(pending)},
         )
         failures = await _run_parts(db, blob, run, documents, model, pending, total=len(segments))
         # No part is in flight here: the scheduler waited for every worker it started.

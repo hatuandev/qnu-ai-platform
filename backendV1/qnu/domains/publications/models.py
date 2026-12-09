@@ -30,7 +30,7 @@ class AssistantPublication(Base):
         UniqueConstraint("assistant_id", name="uq_assistant_publication_assistant"),
         UniqueConstraint("slug", name="uq_assistant_publication_slug"),
         CheckConstraint(
-            "revision >= 1 AND max_turns_per_session BETWEEN 1 AND 100"
+            "revision >= 1 AND (max_turns_per_session IS NULL OR max_turns_per_session BETWEEN 1 AND 100)"
             " AND (daily_token_budget IS NULL OR daily_token_budget >= 1000)",
             name="ck_assistant_publication_config",
         ),
@@ -53,7 +53,7 @@ class AssistantPublication(Base):
     allowed_embed_origins: Mapped[list] = mapped_column(
         JSONB, nullable=False, default=list, server_default="[]"
     )
-    max_turns_per_session: Mapped[int] = mapped_column(nullable=False, default=15)
+    max_turns_per_session: Mapped[int | None] = mapped_column(nullable=True, default=None)
     daily_token_budget: Mapped[int | None] = mapped_column(nullable=True)
     enabled: Mapped[bool] = mapped_column(nullable=False, default=False)
     revision: Mapped[int] = mapped_column(nullable=False, default=1)

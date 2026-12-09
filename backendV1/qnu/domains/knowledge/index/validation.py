@@ -26,7 +26,7 @@ async def validate_results(
     result: SearchResponse,
     document_ids: list[str] | None,
 ) -> str:
-    await resolve_workspace_access(db, actor, workspace_id, for_update=True)
+    await resolve_workspace_access(db, actor, workspace_id, for_share=True)
     await authorize(db, actor, workspace_id, collection_id)
     run = await db.scalar(
         select(IndexRun)

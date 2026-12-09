@@ -37,6 +37,24 @@ from qnu.workers.tasks.preparation import preparation_job, preparation_reconcile
 settings = get_settings()
 
 
+FAST_LANE_TASK_FUNCTIONS: list = [
+    preparation_job,
+    func(compile_run, timeout=settings.WORKER_MODEL_JOB_TIMEOUT_SECONDS),
+    index_sync,
+    source_purge_job,
+    ocr_reconcile_queued,
+    spelling_reconcile,
+    compilation_reconcile,
+    compiler_review_reconcile,
+    preparation_reconcile,
+    index_reconcile,
+    index_maintenance,
+    operations_reconcile,
+    evidence_backup_job,
+    evidence_backup_delete,
+]
+
+
 class WorkerSettings:
     """Consumes only ``QUEUE_NAME`` of backendV1."""
 
@@ -65,11 +83,11 @@ class WorkerSettings:
     # v1 queue, so it can never touch a legacy job; the flag is the documented kill switch.
     cron_jobs: list = (
         [
-            cron(ocr_reconcile_queued, minute=set(range(0, 60, 5))),
-            cron(spelling_reconcile, minute=set(range(0, 60, 5))),
-            cron(compilation_reconcile, minute=set(range(0, 60, 5))),
+            cron(ocr_reconcile_queued, minute=set(range(0, 60, 2)), run_at_startup=True),
+            cron(spelling_reconcile, minute=set(range(0, 60, 2)), run_at_startup=True),
+            cron(compilation_reconcile, minute=set(range(0, 60, 2)), run_at_startup=True),
             cron(compiler_review_reconcile, minute=set(range(0, 60, 5))),
-            cron(preparation_reconcile, minute=set(range(0, 60, 5))),
+            cron(preparation_reconcile, minute=set(range(0, 60, 2)), run_at_startup=True),
             cron(index_reconcile, minute=set(range(0, 60, 5))),
             cron(index_maintenance, minute=set(range(60)), run_at_startup=True),
             cron(operations_reconcile, minute=set(range(0, 60, 5))),
@@ -81,7 +99,7 @@ class WorkerSettings:
     on_shutdown = shutdown
     queue_name = settings.QUEUE_NAME
     redis_settings = RedisSettings.from_dsn(settings.REDIS_URL)
-    max_jobs = 5
+    max_jobs = 8
     job_timeout = 1800
     # Retry is decided by the run row (bounded attempts, never for an uncertain call),
     # not by the queue, so a failure is never retried twice at two layers.

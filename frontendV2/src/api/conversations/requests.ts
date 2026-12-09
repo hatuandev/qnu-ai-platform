@@ -3,7 +3,11 @@
  * Mirrors `backendV1/qnu/domains/conversations/router.py`.
  */
 
-import type { BlobResponse } from "../client";
+import {
+  ApiProblemError,
+  type BlobResponse,
+  type ProblemDetail,
+} from "../client";
 import { v1Client } from "../v1-client";
 import { conversationPaths } from "./endpoints";
 import type {
@@ -60,6 +64,82 @@ export async function sendConversationTurn(
     body,
     { idempotencyKey, signal: options?.signal, timeoutMs: null },
   );
+}
+
+export async function sendConversationTurnStream(
+  workspaceId: string,
+  conversationId: string,
+  body: {
+    question: string;
+    expected_turn_no: number;
+    model?: string;
+    provider_id?: string;
+  },
+  idempotencyKey: string,
+  options?: {
+    signal?: AbortSignal;
+    onStage?: (stage: string) => void;
+    onDelta?: (text: string) => void;
+    onReset?: (stage: string) => void;
+  },
+): Promise<ConversationTurn> {
+  let completedTurn: ConversationTurn | null = null;
+  let streamError: ApiProblemError | null = null;
+
+  await v1Client.streamPost(
+    conversationPaths.turnsStream(workspaceId, conversationId),
+    body,
+    {
+      idempotencyKey,
+      signal: options?.signal,
+      onEvent: (event, data) => {
+        const record =
+          data && typeof data === "object" && !Array.isArray(data)
+            ? (data as Record<string, unknown>)
+            : null;
+        if (event === "stage" && record && typeof record.stage === "string") {
+          options?.onStage?.(record.stage);
+        } else if (
+          event === "delta" &&
+          record &&
+          typeof record.text === "string"
+        ) {
+          options?.onDelta?.(record.text);
+        } else if (event === "reset") {
+          const nextStage =
+            record && typeof record.stage === "string"
+              ? record.stage
+              : "appeal";
+          options?.onReset?.(nextStage);
+        } else if (event === "done" && record) {
+          completedTurn = data as ConversationTurn;
+        } else if (event === "error" && record) {
+          const problem = record as ProblemDetail;
+          const status =
+            typeof problem.status === "number" ? problem.status : 500;
+          streamError = new ApiProblemError({
+            status,
+            message:
+              problem.detail ?? problem.title ?? "Không thể hoàn tất lượt hỏi.",
+            code: problem.code ?? `http_${status}`,
+            problem,
+          });
+        }
+      },
+    },
+  );
+
+  if (streamError) {
+    throw streamError;
+  }
+  if (!completedTurn) {
+    throw new ApiProblemError({
+      status: 0,
+      message: "Luồng phản hồi kết thúc trước khi nhận kết quả hoàn chỉnh.",
+      code: "stream_incomplete",
+    });
+  }
+  return completedTurn;
 }
 
 export async function listConversationTurns(

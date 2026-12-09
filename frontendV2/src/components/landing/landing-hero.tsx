@@ -57,7 +57,7 @@ export function LandingHero({
           />
         </div>
 
-        <div className="landing-rise landing-delay-2 mt-3 flex items-center gap-2 text-[11px] text-muted-foreground">
+        <div className="landing-rise landing-delay-2 mt-3 flex items-center gap-2 text-xs text-muted-foreground">
           <ShieldCheck className="size-3.5 text-primary" />
           <span>Khi thiếu căn cứ, trợ lý nói rõ thay vì suy đoán.</span>
         </div>

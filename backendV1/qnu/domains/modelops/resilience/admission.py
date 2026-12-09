@@ -1,4 +1,4 @@
-"""Redis-backed chat admission shared by workers, workspaces and model aliases.
+"""Redis-backed admission shared by workers, workspaces and model aliases.
 
 One lease covers a managed request (including credential retries). No DB session
 is held here. A cancelled/uncertain call keeps its lease until the bounded TTL;
@@ -11,8 +11,8 @@ import asyncio
 import hashlib
 import time
 import uuid
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager, suppress
 from urllib.parse import urlsplit
 
 from qnu.domains.modelops.resilience.heartbeat import maintain_lease
@@ -23,6 +23,10 @@ from qnu.platform.logging import get_logger
 from qnu.ports.chat_model import ChatRequest, ChatResponseError
 
 logger = get_logger(__name__)
+
+# Module-level dict keyed by (running_loop_id, normalized_resource_key).
+# Plain dict avoids WeakValueDictionary GC races and prevents cross-loop RuntimeError in pytest.
+_OCR_LOCAL_SEMAPHORES: dict[tuple[int, str], tuple[int, asyncio.Semaphore]] = {}
 
 ACQUIRE = """
 local t = redis.call('TIME')
@@ -36,12 +40,22 @@ return 1
 """
 
 
-def resource_key(endpoint: str, model: str) -> str:
+def _normalized_endpoint(endpoint: str) -> str:
     url = urlsplit(endpoint)
     port = url.port or (443 if url.scheme.lower() == "https" else 80)
-    identity = f"{url.scheme.lower()}://{url.hostname}:{port}{url.path.rstrip('/')}\0{model}"
+    return f"{url.scheme.lower()}://{url.hostname}:{port}{url.path.rstrip('/')}"
+
+
+def resource_key(endpoint: str, model: str) -> str:
+    identity = f"{_normalized_endpoint(endpoint)}\0{model}"
     digest = hashlib.sha256(identity.encode()).hexdigest()
     return namespaced(f"modelops:chat-admission:{digest}")
+
+
+def ocr_resource_key(endpoint: str, provider: str = "ocr") -> str:
+    identity = f"{_normalized_endpoint(endpoint)}\0{provider}"
+    digest = hashlib.sha256(identity.encode()).hexdigest()
+    return namespaced(f"modelops:ocr-admission:{digest}")
 
 
 RENEW = """
@@ -61,6 +75,55 @@ def _not_dispatched(code: str, detail: str, status: int) -> ChatResponseError:
     return ChatResponseError(AppException(detail, code=code, status_code=status), b"", 0)
 
 
+def _local_ocr_semaphore(key: str, max_concurrency: int) -> asyncio.Semaphore:
+    loop_id = id(asyncio.get_running_loop())
+    bucket = (loop_id, key)
+    limit = max(1, max_concurrency)
+    entry = _OCR_LOCAL_SEMAPHORES.get(bucket)
+    if entry is None or entry[0] != limit:
+        sem = asyncio.Semaphore(limit)
+        _OCR_LOCAL_SEMAPHORES[bucket] = (limit, sem)
+        return sem
+    return entry[1]
+
+
+async def _acquire_redis_slot(
+    client,
+    key: str,
+    limit: int,
+    ttl_ms: int,
+    token: str,
+    deadline: float,
+    *,
+    on_timeout: Callable[[], Exception],
+    on_unavailable: Callable[[Exception], Exception],
+) -> None:
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise on_timeout()
+        try:
+            async with asyncio.timeout(min(5, remaining)):
+                accepted = await client.eval(ACQUIRE, 1, key, limit, ttl_ms, token)
+        except Exception as exc:
+            raise on_unavailable(exc) from exc
+        if accepted:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            await asyncio.sleep(min(0.25, remaining))
+
+
+async def _release_redis_slot(client, key: str, token: str, warning_event: str) -> None:
+    try:
+        async with asyncio.timeout(5):
+            await asyncio.shield(client.zrem(key, token))
+    except Exception:
+        # Keep the TTL lease if Redis is unavailable; never lose measured
+        # provider output because a capacity-slot cleanup failed.
+        logger.warning(warning_event)
+
+
 @asynccontextmanager
 async def chat_slot(request: ChatRequest) -> AsyncIterator[None]:
     settings = get_settings()
@@ -75,26 +138,20 @@ async def chat_slot(request: ChatRequest) -> AsyncIterator[None]:
     limit = max(settings.MODEL_CHAT_CONCURRENCY, getattr(request, "admission_limit", None) or 0)
     ttl_ms = max(1, int((request.timeout_seconds + 30) * 1000))
     deadline = time.monotonic() + settings.MODEL_CHAT_QUEUE_TIMEOUT_SECONDS
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise _not_dispatched(
-                "chat_admission_timeout", "Model đang bận; chưa gửi yêu cầu đến provider.", 429
-            )
-        try:
-            async with asyncio.timeout(min(5, remaining)):
-                accepted = await client.eval(
-                    ACQUIRE, 1, key, limit, ttl_ms, token
-                )
-        except Exception as exc:
-            raise _not_dispatched(
-                "chat_admission_unavailable", "Không kiểm tra được giới hạn model.", 503
-            ) from exc
-        if accepted:
-            break
-        remaining = deadline - time.monotonic()
-        if remaining > 0:
-            await asyncio.sleep(min(0.25, remaining))
+    await _acquire_redis_slot(
+        client,
+        key,
+        limit,
+        ttl_ms,
+        token,
+        deadline,
+        on_timeout=lambda: _not_dispatched(
+            "chat_admission_timeout", "Model đang bận; chưa gửi yêu cầu đến provider.", 429
+        ),
+        on_unavailable=lambda _exc: _not_dispatched(
+            "chat_admission_unavailable", "Không kiểm tra được giới hạn model.", 503
+        ),
+    )
     release = True
     try:
         if getattr(request, "wait_for_completion", False):
@@ -115,10 +172,95 @@ async def chat_slot(request: ChatRequest) -> AsyncIterator[None]:
     finally:
         if release:
             # Token membership is the ownership fence; cannot remove another call.
+            await _release_redis_slot(client, key, token, "chat_admission_release_failed")
+
+
+@asynccontextmanager
+async def ocr_slot(
+    resource: str,
+    *,
+    max_concurrency: int = 1,
+    cooldown_seconds: float = 0.0,
+    lock_timeout: float = 3600.0,
+    lease_seconds: float = 120.0,
+    distributed: bool = True,
+) -> AsyncIterator[None]:
+    """Serialize or bound OCR provider calls per endpoint across tasks and processes.
+
+    Holds both the per-loop module semaphore and (when available) the Redis ZSET lease
+    through the post-job cooldown so the upstream OCR worker can reclaim memory cleanly.
+    """
+    limit = max(1, max_concurrency)
+    timeout = max(0.01, lock_timeout)
+    deadline = time.monotonic() + timeout
+    local_sem = _local_ocr_semaphore(resource, limit)
+    try:
+        async with asyncio.timeout(max(0.01, deadline - time.monotonic())):
+            await local_sem.acquire()
+    except TimeoutError as exc:
+        raise AppException(
+            "Hàng đợi OCR đang bận; hết thời gian chờ tới lượt.",
+            code="ocr_admission_timeout",
+            status_code=429,
+        ) from exc
+
+    client = None
+    token = uuid.uuid4().hex
+    # Keep the Redis lease short while maintain_lease renews it every ~30s, so a
+    # crashed/restarted worker never leaves a 30-minute ghost lock behind.
+    heartbeat_seconds = min(max(1.0, float(lease_seconds)), 90.0)
+    ttl_ms = max(2000, int((heartbeat_seconds + cooldown_seconds + 30) * 1000))
+    redis_acquired = False
+    entered = False
+    try:
+        if distributed:
             try:
-                async with asyncio.timeout(5):
-                    await asyncio.shield(client.zrem(key, token))
-            except Exception:
-                # Keep the TTL lease if Redis is unavailable; never lose measured
-                # provider output because a capacity-slot cleanup failed.
-                logger.warning("chat_admission_release_failed")
+                candidate = get_redis()
+
+                def _timeout_err() -> AppException:
+                    return AppException(
+                        "Hàng đợi OCR đang bận; hết thời gian chờ tới lượt.",
+                        code="ocr_admission_timeout",
+                        status_code=429,
+                    )
+
+                await _acquire_redis_slot(
+                    candidate,
+                    resource,
+                    limit,
+                    ttl_ms,
+                    token,
+                    deadline,
+                    on_timeout=_timeout_err,
+                    on_unavailable=lambda exc: exc,
+                )
+                client = candidate
+                redis_acquired = True
+            except AppException:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "ocr_admission_redis_fallback",
+                    resource=resource,
+                    error=type(exc).__name__,
+                )
+
+        if redis_acquired and client is not None:
+            async def renew():
+                return bool(await client.eval(RENEW, 1, resource, ttl_ms, token))
+
+            async with maintain_lease(renew, max(0.5, heartbeat_seconds / 3)):
+                entered = True
+                yield
+        else:
+            entered = True
+            yield
+    finally:
+        try:
+            if entered and cooldown_seconds > 0:
+                with suppress(asyncio.CancelledError):
+                    await asyncio.sleep(cooldown_seconds)
+        finally:
+            if redis_acquired and client is not None:
+                await _release_redis_slot(client, resource, token, "ocr_admission_release_failed")
+            local_sem.release()

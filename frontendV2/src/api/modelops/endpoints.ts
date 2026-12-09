@@ -13,6 +13,12 @@ export const modelopsPaths = {
     `/modelops/connections/${encodeURIComponent(id)}/keys/${encodeURIComponent(keyId)}`,
   connectionSyncCapacity: (id: string) =>
     `/modelops/connections/${encodeURIComponent(id)}/sync-capacity`,
+  connectionUsage: (id: string) =>
+    `/modelops/connections/${encodeURIComponent(id)}/usage`,
+  connectionKeysResetCooldown: (id: string) =>
+    `/modelops/connections/${encodeURIComponent(id)}/keys/reset-cooldown`,
+  connectionKeyResetCooldown: (id: string, keyId: string) =>
+    `/modelops/connections/${encodeURIComponent(id)}/keys/${encodeURIComponent(keyId)}/reset-cooldown`,
 
   executions: (providerId: string) =>
     `/modelops/providers/${encodeURIComponent(providerId)}/executions`,
@@ -26,6 +32,8 @@ export const modelopsPaths = {
   discover: (providerId: string) =>
     `/modelops/providers/${providerId}/discover`,
   probe: (providerId: string) => `/modelops/providers/${providerId}/probe`,
+  playground: (providerId: string) =>
+    `/modelops/providers/${encodeURIComponent(providerId)}/playground`,
   reasoning: (providerId: string) =>
     `/modelops/providers/${providerId}/reasoning`,
   keys: (providerId: string) => `/modelops/providers/${providerId}/keys`,
@@ -36,7 +44,10 @@ export const modelopsPaths = {
   keyEvents: (providerId: string) =>
     `/modelops/providers/${providerId}/key-events`,
   defaults: "/modelops/defaults",
+  configExport: "/modelops/config/export",
+  configImport: "/modelops/config/import",
   events: "/modelops/events",
+  usageSummary: "/modelops/usage/summary",
   catalog: "/modelops/catalog",
   providersSummary: "/modelops/providers-summary",
 } as const;

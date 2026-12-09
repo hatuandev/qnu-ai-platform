@@ -94,13 +94,13 @@ export function AssistantCollectionPicker({
         className="w-[var(--radix-popover-trigger-width)] min-w-72 p-0"
       >
         <div className="flex items-center justify-between border-b border-border/60 px-3 py-2">
-          <span className="text-[11px] font-medium text-muted-foreground">
+          <span className="text-xs font-medium text-muted-foreground">
             Đã chọn {selectedIds.length}/{MAX_COLLECTIONS} kho
           </span>
         </div>
         <div className="max-h-64 overflow-y-auto p-1">
           {collections.length === 0 ? (
-            <p className="px-2 py-3 text-[11px] text-muted-foreground">
+            <p className="px-2 py-3 text-xs text-muted-foreground">
               Chưa có kho tri thức nào trong đơn vị.
             </p>
           ) : (
@@ -129,7 +129,7 @@ export function AssistantCollectionPicker({
                     <span className="truncate text-xs font-medium text-foreground">
                       {collection.name}
                     </span>
-                    <span className="text-[11px] text-muted-foreground">
+                    <span className="text-xs text-muted-foreground">
                       {collection.source_count} nguồn
                     </span>
                   </span>
@@ -138,7 +138,7 @@ export function AssistantCollectionPicker({
                       variant={
                         READINESS_MAP[collectionReadiness.status].variant
                       }
-                      className="h-5 shrink-0 px-1.5 text-[10px] font-normal"
+                      className="h-5 shrink-0 px-1.5 text-xs font-normal"
                     >
                       {READINESS_MAP[collectionReadiness.status].label}
                     </Badge>

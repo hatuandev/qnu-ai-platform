@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -66,13 +68,17 @@ async def _resolve_turn_provider_id(
     workspace_id: str,
     req: TurnRequest,
     default_provider_id: str | None,
+    *,
+    allowed_provider_ids: list[str] | None = None,
 ) -> tuple[str | None, str | None]:
     """Resolve optional per-turn model override through ModelOps.
 
     Returns ``(effective_provider_id, requested_selector)`` where
     ``requested_selector`` is non-None only when the caller explicitly chose a
-    non-default model.
+    non-default model. Enforces the assistant's live ``visible_chat_provider_ids``
+    when provided.
     """
+    allowed_set = set(allowed_provider_ids) if allowed_provider_ids is not None else None
     req_model = req.model
     req_provider_id = req.provider_id
     if req_model and req_model.lower() in DEFAULT_MODEL_SELECTORS:
@@ -80,7 +86,24 @@ async def _resolve_turn_provider_id(
     if req_provider_id and req_provider_id.lower() in DEFAULT_MODEL_SELECTORS:
         req_provider_id = None
     if req_model is None and req_provider_id is None:
+        if allowed_set is not None and allowed_provider_ids:
+            if default_provider_id and default_provider_id in allowed_set:
+                return default_provider_id, None
+            if default_provider_id is None:
+                sys_default = await catalog_service.system_default_for(db, "chat")
+                if sys_default and sys_default in allowed_set:
+                    return None, None
+            return allowed_provider_ids[0], None
         return default_provider_id, None
+
+    def _assert_assistant_visible(resolved_provider_id: str) -> None:
+        if allowed_set is not None and resolved_provider_id not in allowed_set:
+            raise AppException(
+                "Mô hình AI đã chọn không còn được bật cho trợ lý này.",
+                code="conversation_model_unavailable",
+                status_code=422,
+                title="Mô hình không khả dụng",
+            )
 
     visible = await catalog_service.visible_providers(db, actor, workspace_id)
 
@@ -114,6 +137,7 @@ async def _resolve_turn_provider_id(
                 "Mô hình AI không khớp với bản ghi provider đã chọn.",
                 code="model_mismatch",
             )
+        _assert_assistant_visible(provider.id)
         return provider.id, req_model
 
     if req_model is not None:
@@ -129,6 +153,7 @@ async def _resolve_turn_provider_id(
             matched = next((item for item in visible if item.id == req_model), None)
         target_id = matched.id if matched is not None else req_model
         provider = await provider_service.require_capability(db, target_id, "chat")
+        _assert_assistant_visible(provider.id)
         return provider.id, req_model
 
     # Only req_provider_id was specified.
@@ -136,14 +161,21 @@ async def _resolve_turn_provider_id(
     matched = next((item for item in visible if item.id == req_provider_id), None)
     target_id = matched.id if matched is not None else req_provider_id
     provider = await provider_service.require_capability(db, target_id, "chat")
+    _assert_assistant_visible(provider.id)
     return provider.id, provider.model_name or req_provider_id
 
 
-async def _live_export_formats(db: AsyncSession, conversation) -> list[ExportFormat]:
+async def _live_assistant(db: AsyncSession, conversation) -> Assistant | None:
+    if not hasattr(db, "scalar"):
+        return None
+    return await db.scalar(select(Assistant).where(Assistant.id == conversation.assistant_id))
+
+
+async def _live_export_formats(
+    db: AsyncSession, conversation, live_assistant: Assistant | None = None
+) -> list[ExportFormat]:
     """Read live Assistant export toggles so mid-conversation toggle changes apply immediately."""
-    assistant = await db.scalar(
-        select(Assistant).where(Assistant.id == conversation.assistant_id)
-    )
+    assistant = live_assistant if live_assistant is not None else await _live_assistant(db, conversation)
     if assistant is not None:
         return enabled_export_formats({"rag_policy": assistant.rag_policy})
     return enabled_export_formats(conversation.assistant_snapshot)
@@ -195,6 +227,8 @@ async def _direct_llm_turn(
     turn: ConversationTurn,
     chat: ChatModel,
     provider_id: str | None,
+    *,
+    on_event: Callable[[dict], Awaitable[None]] | None = None,
 ) -> DirectReply:
     config = conversation.assistant_snapshot
     count = config.get("history_turns", 3)
@@ -263,6 +297,8 @@ async def _direct_llm_turn(
         key_prefix: str,
         version_tag: str,
         call_messages: list[ChatMessage] | None = None,
+        *,
+        is_retry: bool = False,
     ):
         active_messages = call_messages if call_messages is not None else messages
         usage = await usage_service.reserve(
@@ -281,8 +317,20 @@ async def _direct_llm_turn(
             budget.total_reserved_tokens,
             runtime.provider_id,
         )
+        req_to_send = bind_usage(request, usage.id)
+        if on_event is not None:
+            if is_retry:
+                await on_event({"type": "reset", "stage": "generation"})
+            else:
+                await on_event({"type": "stage", "stage": "generation"})
+
+            async def _stream_direct_token(piece: str) -> None:
+                if piece:
+                    await on_event({"type": "delta", "text": piece})
+
+            req_to_send = replace(req_to_send, on_token=_stream_direct_token)
         try:
-            completion = await chat.complete(active_messages, bind_usage(request, usage.id))
+            completion = await chat.complete(active_messages, req_to_send)
         except ChatResponseError as exc:
             await usage_service.settle(db, usage.id, total_tokens=exc.usage_tokens, failed=True)
             raise
@@ -330,6 +378,7 @@ async def _direct_llm_turn(
             "direct_chat_retry:",
             "direct_chat_retry/v1",
             call_messages=retry_messages,
+            is_retry=True,
         )
         if total_tokens is not None or retry_chat.total_tokens is not None:
             total_tokens = (total_tokens or 0) + (retry_chat.total_tokens or 0)
@@ -397,6 +446,7 @@ async def send(
     key: str,
     *,
     reranker: Reranker | None = None,
+    on_event: Callable[[dict], Awaitable[None]] | None = None,
 ) -> TurnResponse:
     conversation, turn, created = await reserve_turn(
         db, actor, workspace_id, conversation_id, req, key
@@ -425,10 +475,30 @@ async def send(
         async def check():
             await checkpoint(db, actor, turn)
 
+        live_assistant = await _live_assistant(db, conversation)
+        live_visible_ids = (
+            live_assistant.visible_chat_provider_ids
+            if live_assistant is not None
+            else AssistantRagPolicy.model_validate(
+                config.get("rag_policy", {})
+            ).visible_chat_provider_ids
+        )
+        live_default_provider_id = (
+            live_assistant.chat_provider_id
+            if live_assistant is not None
+            else config.get("chat_provider_id")
+        )
         effective_provider_id, requested_model = await _resolve_turn_provider_id(
-            db, actor, workspace_id, req, config.get("chat_provider_id")
+            db,
+            actor,
+            workspace_id,
+            req,
+            live_default_provider_id,
+            allowed_provider_ids=live_visible_ids,
         )
 
+        spec_retrieval = None
+        spec_retrieval_query: str | None = None
         if not collection_ids:
             # Persona-direct assistants (no knowledge collection) converse naturally
             # with full turn history in _direct_llm_turn — skip the RAG query-rewrite
@@ -437,16 +507,85 @@ async def send(
             provider_id = effective_provider_id
             turn.resolved_question = turn.question
         else:
-            reply, provider_id = await resolve_turn(
-                db,
-                actor,
-                conversation,
-                turn,
-                chat,
-                provider_id_override=effective_provider_id,
+            from qnu.domains.conversations.prefilter import classify_turn
+            from qnu.domains.knowledge.index.hybrid import _has_vietnamese_diacritics
+            from qnu.domains.knowledge.index.schemas import SearchRequest
+            from qnu.domains.rag.answer.retrieval import search as index_search
+            from qnu.platform.database import AsyncSessionFactory
+
+            spec_hint = (
+                classify_turn(turn.question, has_history=False)
+                if turn.turn_no == 1
+                else {"verdict": "ambiguous"}
             )
+            can_speculate = (
+                turn.turn_no == 1
+                and spec_hint.get("verdict") == "knowledge"
+                and not turn.metadata_filter
+                and _has_vietnamese_diacritics(turn.question)
+            )
+            if can_speculate:
+                spec_policy = AssistantRagPolicy.model_validate(config.get("rag_policy", {}))
+
+                async def _run_speculative_search():
+                    spec_db = AsyncSessionFactory()
+                    try:
+                        return await index_search(
+                            spec_db,
+                            blob,
+                            embedding,
+                            vectors,
+                            actor,
+                            workspace_id,
+                            collection_ids,
+                            SearchRequest(
+                                query=turn.question,
+                                top_k=config["top_k"],
+                                document_ids=conversation.document_ids,
+                                mode=spec_policy.retrieval_mode,
+                                candidate_k=spec_policy.candidate_k,
+                                rerank_provider_id=spec_policy.rerank_provider_id,
+                                metadata_filter={},
+                                scope_resolution=spec_policy.scope_resolution,
+                                rrf_k=spec_policy.rrf_k,
+                            ),
+                            reranker=reranker,
+                            verify=False,
+                        )
+                    except Exception:
+                        return None
+                    finally:
+                        try:
+                            await asyncio.shield(spec_db.close())
+                        except Exception:
+                            pass
+
+                if on_event is not None:
+                    await on_event({"type": "stage", "stage": "retrieval"})
+                (reply, provider_id), spec_retrieval = await asyncio.gather(
+                    resolve_turn(
+                        db,
+                        actor,
+                        conversation,
+                        turn,
+                        chat,
+                        provider_id_override=effective_provider_id,
+                    ),
+                    _run_speculative_search(),
+                )
+                if spec_retrieval is not None:
+                    spec_retrieval_query = turn.question
+            else:
+                reply, provider_id = await resolve_turn(
+                    db,
+                    actor,
+                    conversation,
+                    turn,
+                    chat,
+                    provider_id_override=effective_provider_id,
+                )
         if reply is None:
-            live_formats = await _live_export_formats(db, conversation)
+            live_formats = await _live_export_formats(db, conversation, live_assistant)
             early_disabled_fmt = disabled_requested_format(turn.question, live_formats)
             if early_disabled_fmt is not None:
                 result = DirectReply(
@@ -464,6 +603,7 @@ async def send(
                     turn,
                     chat,
                     provider_id=provider_id,
+                    on_event=on_event,
                 )
             else:
                 export_formats = live_formats
@@ -497,6 +637,18 @@ async def send(
                     + export_policy_prompt_addon(export_formats)
                     + active_draft_prompt_context(latest_draft)
                 )
+                completed_prior = [t for t in prior_turns if t.status == "completed"]
+                prior_history = [
+                    {
+                        "question": t.question,
+                        "answer": (
+                            (t.result or {}).get("answer")
+                            or (t.result or {}).get("message")
+                            or ""
+                        ).strip()[:1200],
+                    }
+                    for t in completed_prior[-6:]
+                ]
                 result = await answer(
                     db,
                     blob,
@@ -512,6 +664,7 @@ async def send(
                         document_ids=conversation.document_ids,
                         provider_id=provider_id,
                         max_output_tokens=config["max_output_tokens"],
+                        history=prior_history or None,
                         conversation_memory=conv_mem,
                         **policy,
                     ),
@@ -524,6 +677,10 @@ async def send(
                     reranker=reranker,
                     compose_insufficient_message=True,
                     collection_ids=collection_ids,
+                    is_follow_up=bool(completed_prior),
+                    on_event=on_event,
+                    precomputed_retrieval=spec_retrieval,
+                    precomputed_retrieval_query=spec_retrieval_query,
                 )
                 raw_rag_text = (
                     "\n".join(s.text for s in result.statements)

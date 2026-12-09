@@ -6,9 +6,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from qnu.api.dependencies import get_actor, get_blob_store, get_db, get_job_queue
 from qnu.domains.identity.actor import AuthActor
 from qnu.domains.knowledge.policies.access import READ_ROLES
+from qnu.domains.ocr.ids import new_id
 from qnu.domains.ocr.models import OcrProcessingRun
 from qnu.domains.ocr.review import detection, dispositions, service
 from qnu.domains.ocr.review.schemas import (
+    CancelReviewRequest,
     DetectionResponse,
     DetectRequest,
     RerunReviewRequest,
@@ -161,6 +163,22 @@ async def detect_text(
 
 
 @router.post(
+    "/checks/cancel",
+    response_model=RerunReviewResponse,
+)
+async def cancel_checks(
+    body: CancelReviewRequest,
+    run: OcrProcessingRun = Depends(scoped_run),
+    db: AsyncSession = Depends(get_db),
+    actor: AuthActor = Depends(get_actor),
+):
+    await service.authorize(db, actor, run, write=True)
+    await service.version_row(db, run.id, body.version)
+    await detection.cancel_running_checks(db, actor, run, body.version)
+    return RerunReviewResponse(run_id=run.id, version=body.version, status="cancelled")
+
+
+@router.post(
     "/checks/rerun",
     response_model=RerunReviewResponse,
     status_code=status.HTTP_202_ACCEPTED,
@@ -176,11 +194,26 @@ async def rerun_checks(
     await service.version_row(db, run.id, body.version)
     checks = await detection.list_checks(db, run, body.version)
     if any(check.status == "running" for check in checks):
-        return RerunReviewResponse(run_id=run.id, version=body.version, status="running")
+        if not body.cancel_running:
+            return RerunReviewResponse(run_id=run.id, version=body.version, status="running")
+        await detection.cancel_running_checks(db, actor, run, body.version)
+        checks = await detection.list_checks(db, run, body.version)
     existing = [check for check in checks if check.scope == "full"][:1]
-    if existing:
+    if existing and not body.force:
         current = existing[0]
-        if current.status in {"running", "completed", "cancelled"} or not body.retry:
+        total_count = getattr(current, "total_evidence_count", None)
+        checked_ids = getattr(current, "checked_evidence_ids", None) or []
+        incomplete = (
+            current.status == "completed"
+            and isinstance(total_count, int)
+            and total_count > 0
+            and len(set(checked_ids)) < total_count
+        )
+        if (
+            current.status == "running"
+            or (current.status == "completed" and not incomplete)
+            or not body.retry
+        ):
             return RerunReviewResponse(run_id=run.id, version=body.version, status=current.status)
     if job_queue is None:
         raise AppException(
@@ -189,19 +222,34 @@ async def rerun_checks(
             status_code=503,
         )
     retry_of = existing[0].id if existing else None
+    selected_existing = [check for check in checks if check.scope == "selected"][:1]
     job_id = f"qnu:v1:spelling:{run.id}:{body.version}"
-    if retry_of:
-        job_id += f":retry:{retry_of}"
-    try:
-        await job_queue.enqueue(
-            "spelling_check_job",
+    if body.force:
+        job_id += f":force:{new_id('re')}"
+    elif retry_of:
+        job_id += f":retry:{retry_of}:{new_id('re')}"
+    elif selected_existing:
+        job_id += f":full:{selected_existing[0].id}"
+    enqueue_args: tuple[object, ...]
+    if body.force:
+        enqueue_args = (run.id, body.version, False, False, 1, None, None, True)
+    elif retry_of and (getattr(existing[0], "pass_number", 1) or 1) > 1:
+        target = existing[0]
+        enqueue_args = (
             run.id,
             body.version,
-            retry_of is not None,
             True,
-            1,
-            None,
-            None,
+            False,
+            target.pass_number,
+            getattr(target, "parent_run_id", None),
+            getattr(target, "batch_group_id", None),
+        )
+    else:
+        enqueue_args = (run.id, body.version, retry_of is not None)
+    try:
+        enqueued = await job_queue.enqueue(
+            "spelling_check_job",
+            *enqueue_args,
             job_id=job_id,
         )
     except Exception as exc:
@@ -210,6 +258,12 @@ async def rerun_checks(
             code="spelling_rerun_failed",
             status_code=503,
         ) from exc
+    if enqueued is False:
+        raise AppException(
+            "Yêu cầu soát chính tả đang chờ xử lý trong hàng đợi.",
+            code="spelling_already_queued",
+            status_code=409,
+        )
     return RerunReviewResponse(run_id=run.id, version=body.version, status="queued")
 
 

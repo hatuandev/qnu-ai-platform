@@ -222,3 +222,41 @@ def test_table_row_event_intake_drops_other_intake_and_keeps_unknown():
     values = {cell["value"] for table in narrowed["tables"] for cell in table["cells"]}
     assert values == {"30/7", "ghi chú"}
     assert narrowed["selection"]["requested_intakes"] == ["Đợt 2"]
+
+
+@pytest.mark.parametrize("query", ["Đối tượng tuyển sinh năm 2026?", "Chỉ tiêu 2026"])
+def test_single_issued_year_with_multi_year_data_does_not_trigger_409(query):
+    units = corpus(
+        {"issued_year": 2026, "data_year": 2024},
+        {"issued_year": 2026, "data_year": 2025},
+        {"issued_year": 2026, "data_year": 2026},
+    )
+    _, filters, _ = resolve(query, MetadataFilter(), units)
+    assert filters == [MetadataFilter(issued_year=2026)]
+
+
+@pytest.mark.parametrize(
+    ("query", "expected_year"),
+    [
+        ("Theo Quyết định 3226/QĐ-ĐHQN năm 2026 sửa đổi nội dung nào?", 2026),
+        ("Quy chế đào tạo trình độ đại học ban hành năm 2026 quy định gì?", 2026),
+        ("Quy chế ĐTĐH 2026 quy định cảnh báo học tập thế nào?", 2026),
+        ("Quyết định số 9999/QĐ-ĐHQN ban hành năm 2028 quy định gì?", 2028),
+    ],
+)
+def test_natural_vietnamese_document_year_resolves_to_issued_year(query: str, expected_year: int):
+    units = corpus(
+        {"issued_year": 2025},
+        {"issued_year": 2026, "data_year": 2026},
+    )
+    _, filters, _ = resolve(query, MetadataFilter(), units)
+    assert filters == [MetadataFilter(issued_year=expected_year)]
+
+
+def test_blank_punctuation_program_placeholders_do_not_trigger_scope_clarification():
+    units = corpus(
+        {"program": ".....", "issued_year": 2025},
+        {"program": ".........", "issued_year": 2025},
+    )
+    _, filters, _ = resolve("Quy định liêm chính học thuật gồm những gì?", MetadataFilter(), units)
+    assert filters == [MetadataFilter()]

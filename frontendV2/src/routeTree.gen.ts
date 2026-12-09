@@ -24,6 +24,12 @@ import { Route as AssistantsAssistantIdRouteImport } from './routes/assistants.$
 import { Route as ChatbotSlugRouteImport } from './routes/chatbot.$slug'
 import { Route as KnowledgeIndexRouteImport } from './routes/knowledge.index'
 import { Route as KnowledgeSourceIdRouteImport } from './routes/knowledge.$sourceId'
+import { Route as ModelopsIndexRouteImport } from './routes/modelops.index'
+import { Route as ModelopsConnectionIdRouteImport } from './routes/modelops.$connectionId'
+import { Route as ModelopsEmbeddingRouteImport } from './routes/modelops.embedding'
+import { Route as ModelopsOcrRouteImport } from './routes/modelops.ocr'
+import { Route as ModelopsRerankerRouteImport } from './routes/modelops.reranker'
+import { Route as ModelopsUsageRouteImport } from './routes/modelops.usage'
 import { Route as KnowledgeSourceIdReviewRouteImport } from './routes/knowledge.$sourceId_.review'
 
 const IndexRoute = IndexRouteImport.update({
@@ -101,6 +107,36 @@ const KnowledgeSourceIdRoute = KnowledgeSourceIdRouteImport.update({
   path: '/$sourceId',
   getParentRoute: () => KnowledgeRoute,
 } as any)
+const ModelopsIndexRoute = ModelopsIndexRouteImport.update({
+  id: '/',
+  path: '/',
+  getParentRoute: () => ModelopsRoute,
+} as any)
+const ModelopsConnectionIdRoute = ModelopsConnectionIdRouteImport.update({
+  id: '/$connectionId',
+  path: '/$connectionId',
+  getParentRoute: () => ModelopsRoute,
+} as any)
+const ModelopsEmbeddingRoute = ModelopsEmbeddingRouteImport.update({
+  id: '/embedding',
+  path: '/embedding',
+  getParentRoute: () => ModelopsRoute,
+} as any)
+const ModelopsOcrRoute = ModelopsOcrRouteImport.update({
+  id: '/ocr',
+  path: '/ocr',
+  getParentRoute: () => ModelopsRoute,
+} as any)
+const ModelopsRerankerRoute = ModelopsRerankerRouteImport.update({
+  id: '/reranker',
+  path: '/reranker',
+  getParentRoute: () => ModelopsRoute,
+} as any)
+const ModelopsUsageRoute = ModelopsUsageRouteImport.update({
+  id: '/usage',
+  path: '/usage',
+  getParentRoute: () => ModelopsRoute,
+} as any)
 const KnowledgeSourceIdReviewRoute = KnowledgeSourceIdReviewRouteImport.update({
   id: '/$sourceId_/review',
   path: '/$sourceId/review',
@@ -113,7 +149,7 @@ export interface FileRoutesByFullPath {
   '/chat': typeof ChatRoute
   '/dashboard': typeof DashboardRoute
   '/knowledge': typeof KnowledgeRouteWithChildren
-  '/modelops': typeof ModelopsRoute
+  '/modelops': typeof ModelopsRouteWithChildren
   '/operations': typeof OperationsRoute
   '/settings': typeof SettingsRoute
   '/signin-oidc': typeof SigninOidcRoute
@@ -121,15 +157,20 @@ export interface FileRoutesByFullPath {
   '/assistants/$assistantId': typeof AssistantsAssistantIdRoute
   '/chatbot/$slug': typeof ChatbotSlugRoute
   '/knowledge/$sourceId': typeof KnowledgeSourceIdRoute
+  '/modelops/$connectionId': typeof ModelopsConnectionIdRoute
+  '/modelops/embedding': typeof ModelopsEmbeddingRoute
+  '/modelops/ocr': typeof ModelopsOcrRoute
+  '/modelops/reranker': typeof ModelopsRerankerRoute
+  '/modelops/usage': typeof ModelopsUsageRoute
   '/assistants/': typeof AssistantsIndexRoute
   '/knowledge/': typeof KnowledgeIndexRoute
+  '/modelops/': typeof ModelopsIndexRoute
   '/knowledge/$sourceId/review': typeof KnowledgeSourceIdReviewRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/chat': typeof ChatRoute
   '/dashboard': typeof DashboardRoute
-  '/modelops': typeof ModelopsRoute
   '/operations': typeof OperationsRoute
   '/settings': typeof SettingsRoute
   '/signin-oidc': typeof SigninOidcRoute
@@ -137,8 +178,14 @@ export interface FileRoutesByTo {
   '/assistants/$assistantId': typeof AssistantsAssistantIdRoute
   '/chatbot/$slug': typeof ChatbotSlugRoute
   '/knowledge/$sourceId': typeof KnowledgeSourceIdRoute
+  '/modelops/$connectionId': typeof ModelopsConnectionIdRoute
+  '/modelops/embedding': typeof ModelopsEmbeddingRoute
+  '/modelops/ocr': typeof ModelopsOcrRoute
+  '/modelops/reranker': typeof ModelopsRerankerRoute
+  '/modelops/usage': typeof ModelopsUsageRoute
   '/assistants': typeof AssistantsIndexRoute
   '/knowledge': typeof KnowledgeIndexRoute
+  '/modelops': typeof ModelopsIndexRoute
   '/knowledge/$sourceId/review': typeof KnowledgeSourceIdReviewRoute
 }
 export interface FileRoutesById {
@@ -148,7 +195,7 @@ export interface FileRoutesById {
   '/chat': typeof ChatRoute
   '/dashboard': typeof DashboardRoute
   '/knowledge': typeof KnowledgeRouteWithChildren
-  '/modelops': typeof ModelopsRoute
+  '/modelops': typeof ModelopsRouteWithChildren
   '/operations': typeof OperationsRoute
   '/settings': typeof SettingsRoute
   '/signin-oidc': typeof SigninOidcRoute
@@ -156,8 +203,14 @@ export interface FileRoutesById {
   '/assistants/$assistantId': typeof AssistantsAssistantIdRoute
   '/chatbot/$slug': typeof ChatbotSlugRoute
   '/knowledge/$sourceId': typeof KnowledgeSourceIdRoute
+  '/modelops/$connectionId': typeof ModelopsConnectionIdRoute
+  '/modelops/embedding': typeof ModelopsEmbeddingRoute
+  '/modelops/ocr': typeof ModelopsOcrRoute
+  '/modelops/reranker': typeof ModelopsRerankerRoute
+  '/modelops/usage': typeof ModelopsUsageRoute
   '/assistants/': typeof AssistantsIndexRoute
   '/knowledge/': typeof KnowledgeIndexRoute
+  '/modelops/': typeof ModelopsIndexRoute
   '/knowledge/$sourceId_/review': typeof KnowledgeSourceIdReviewRoute
 }
 export interface FileRouteTypes {
@@ -176,15 +229,20 @@ export interface FileRouteTypes {
     | '/assistants/$assistantId'
     | '/chatbot/$slug'
     | '/knowledge/$sourceId'
+    | '/modelops/$connectionId'
+    | '/modelops/embedding'
+    | '/modelops/ocr'
+    | '/modelops/reranker'
+    | '/modelops/usage'
     | '/assistants/'
     | '/knowledge/'
+    | '/modelops/'
     | '/knowledge/$sourceId/review'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
     | '/chat'
     | '/dashboard'
-    | '/modelops'
     | '/operations'
     | '/settings'
     | '/signin-oidc'
@@ -192,8 +250,14 @@ export interface FileRouteTypes {
     | '/assistants/$assistantId'
     | '/chatbot/$slug'
     | '/knowledge/$sourceId'
+    | '/modelops/$connectionId'
+    | '/modelops/embedding'
+    | '/modelops/ocr'
+    | '/modelops/reranker'
+    | '/modelops/usage'
     | '/assistants'
     | '/knowledge'
+    | '/modelops'
     | '/knowledge/$sourceId/review'
   id:
     | '__root__'
@@ -210,8 +274,14 @@ export interface FileRouteTypes {
     | '/assistants/$assistantId'
     | '/chatbot/$slug'
     | '/knowledge/$sourceId'
+    | '/modelops/$connectionId'
+    | '/modelops/embedding'
+    | '/modelops/ocr'
+    | '/modelops/reranker'
+    | '/modelops/usage'
     | '/assistants/'
     | '/knowledge/'
+    | '/modelops/'
     | '/knowledge/$sourceId_/review'
   fileRoutesById: FileRoutesById
 }
@@ -221,7 +291,7 @@ export interface RootRouteChildren {
   ChatRoute: typeof ChatRoute
   DashboardRoute: typeof DashboardRoute
   KnowledgeRoute: typeof KnowledgeRouteWithChildren
-  ModelopsRoute: typeof ModelopsRoute
+  ModelopsRoute: typeof ModelopsRouteWithChildren
   OperationsRoute: typeof OperationsRoute
   SettingsRoute: typeof SettingsRoute
   SigninOidcRoute: typeof SigninOidcRoute
@@ -336,6 +406,48 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof KnowledgeSourceIdRouteImport
       parentRoute: typeof KnowledgeRoute
     }
+    '/modelops/': {
+      id: '/modelops/'
+      path: '/'
+      fullPath: '/modelops/'
+      preLoaderRoute: typeof ModelopsIndexRouteImport
+      parentRoute: typeof ModelopsRoute
+    }
+    '/modelops/$connectionId': {
+      id: '/modelops/$connectionId'
+      path: '/$connectionId'
+      fullPath: '/modelops/$connectionId'
+      preLoaderRoute: typeof ModelopsConnectionIdRouteImport
+      parentRoute: typeof ModelopsRoute
+    }
+    '/modelops/embedding': {
+      id: '/modelops/embedding'
+      path: '/embedding'
+      fullPath: '/modelops/embedding'
+      preLoaderRoute: typeof ModelopsEmbeddingRouteImport
+      parentRoute: typeof ModelopsRoute
+    }
+    '/modelops/ocr': {
+      id: '/modelops/ocr'
+      path: '/ocr'
+      fullPath: '/modelops/ocr'
+      preLoaderRoute: typeof ModelopsOcrRouteImport
+      parentRoute: typeof ModelopsRoute
+    }
+    '/modelops/reranker': {
+      id: '/modelops/reranker'
+      path: '/reranker'
+      fullPath: '/modelops/reranker'
+      preLoaderRoute: typeof ModelopsRerankerRouteImport
+      parentRoute: typeof ModelopsRoute
+    }
+    '/modelops/usage': {
+      id: '/modelops/usage'
+      path: '/usage'
+      fullPath: '/modelops/usage'
+      preLoaderRoute: typeof ModelopsUsageRouteImport
+      parentRoute: typeof ModelopsRoute
+    }
     '/knowledge/$sourceId_/review': {
       id: '/knowledge/$sourceId_/review'
       path: '/$sourceId/review'
@@ -376,13 +488,35 @@ const KnowledgeRouteWithChildren = KnowledgeRoute._addFileChildren(
   KnowledgeRouteChildren,
 )
 
+interface ModelopsRouteChildren {
+  ModelopsConnectionIdRoute: typeof ModelopsConnectionIdRoute
+  ModelopsEmbeddingRoute: typeof ModelopsEmbeddingRoute
+  ModelopsOcrRoute: typeof ModelopsOcrRoute
+  ModelopsRerankerRoute: typeof ModelopsRerankerRoute
+  ModelopsUsageRoute: typeof ModelopsUsageRoute
+  ModelopsIndexRoute: typeof ModelopsIndexRoute
+}
+
+const ModelopsRouteChildren: ModelopsRouteChildren = {
+  ModelopsConnectionIdRoute: ModelopsConnectionIdRoute,
+  ModelopsEmbeddingRoute: ModelopsEmbeddingRoute,
+  ModelopsOcrRoute: ModelopsOcrRoute,
+  ModelopsRerankerRoute: ModelopsRerankerRoute,
+  ModelopsUsageRoute: ModelopsUsageRoute,
+  ModelopsIndexRoute: ModelopsIndexRoute,
+}
+
+const ModelopsRouteWithChildren = ModelopsRoute._addFileChildren(
+  ModelopsRouteChildren,
+)
+
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   AssistantsRoute: AssistantsRouteWithChildren,
   ChatRoute: ChatRoute,
   DashboardRoute: DashboardRoute,
   KnowledgeRoute: KnowledgeRouteWithChildren,
-  ModelopsRoute: ModelopsRoute,
+  ModelopsRoute: ModelopsRouteWithChildren,
   OperationsRoute: OperationsRoute,
   SettingsRoute: SettingsRoute,
   SigninOidcRoute: SigninOidcRoute,

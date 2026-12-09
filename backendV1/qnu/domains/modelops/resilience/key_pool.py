@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from qnu.domains.modelops.catalog.service import catalog_service
 from qnu.domains.modelops.keys.scope import credential_owner, key_scope
 from qnu.domains.modelops.models import ModelOpsEvent, ModelUsageRecord, Provider, ProviderKey
+from qnu.domains.modelops.resilience.quota import record_cycle_usage
 from qnu.domains.modelops.resilience.schemas import ResiliencePolicy
 from qnu.domains.modelops.resilience.service import LEASES_KEY, effective_policy
 from qnu.platform.crypto import decrypt
@@ -28,6 +29,29 @@ def eligible(now: datetime):
         or_(ProviderKey.cooldown_until.is_(None), ProviderKey.cooldown_until <= now),
         or_(ProviderKey.lease_until.is_(None), ProviderKey.lease_until <= now),
     )
+
+
+def key_selection_order(key_pool_enabled: bool) -> tuple:
+    """Smart key ordering: priority tier -> healthiest first -> LRU round-robin -> id."""
+    if key_pool_enabled:
+        return (
+            ProviderKey.priority,
+            ProviderKey.consecutive_failures,
+            ProviderKey.updated_at,
+            ProviderKey.id,
+        )
+    return (ProviderKey.priority, ProviderKey.created_at, ProviderKey.id)
+
+
+def compute_cooldown_seconds(
+    base_seconds: int,
+    consecutive_failures: int,
+    retry_after_seconds: int | None = None,
+) -> int:
+    """Exponential backoff on repeated failures (1x, 2x, 4x, capped at 8x and 24h)."""
+    multiplier = min(2 ** max(consecutive_failures - 1, 0), 8)
+    backed_off = min(base_seconds * multiplier, 86400)
+    return max(backed_off, min(retry_after_seconds or 0, 86400))
 
 
 @dataclass(frozen=True)
@@ -86,9 +110,9 @@ async def acquire(
             "reserved",
         ):
             raise Conflict("Reservation không khớp lượt gọi.", code="provider_reservation_mismatch")
-    policy, now = effective_policy(provider), datetime.now(UTC)
+    policy, now = effective_policy(provider, owner), datetime.now(UTC)
     stmt = select(ProviderKey).where(
-        key_scope(provider),
+        key_scope(provider, owner_id=owner.id),
         ProviderKey.status == "active",
         ProviderKey.id.not_in(excluded),
     )
@@ -96,11 +120,7 @@ async def acquire(
         stmt = stmt.where(*eligible(now))
     key = (
         await db.scalars(
-            stmt.order_by(
-                ProviderKey.priority,
-                ProviderKey.updated_at if policy.key_pool_enabled else ProviderKey.created_at,
-                ProviderKey.id,
-            )
+            stmt.order_by(*key_selection_order(policy.key_pool_enabled))
             .limit(1)
             .with_for_update()
         )
@@ -116,6 +136,7 @@ async def acquire(
     if policy.key_pool_enabled:
         token = uuid.uuid4().hex
         key.lease_until = now + timedelta(seconds=timeout + 10)
+        key.updated_at = now
         leases = {
             kid: data
             for kid, data in (owner.extra_config or {}).get(LEASES_KEY, {}).items()
@@ -168,19 +189,40 @@ async def finish(
         key = await db.get(ProviderKey, lease.key_id, with_for_update=True)
         del leases[lease.key_id]
         owner.extra_config = {**(owner.extra_config or {}), LEASES_KEY: leases}
-        key.lease_until = None
-        if key.status == "active":
-            if success:
-                key.consecutive_failures, key.cooldown_until = 0, None
-            elif failure is not None and failure.retryable_key:
-                key.consecutive_failures += 1
-                seconds = (
-                    lease.policy.auth_cooldown_seconds
-                    if failure.upstream_status == 401
-                    else lease.policy.rate_cooldown_seconds
+        if key is not None:
+            key.lease_until = None
+            if key.status == "active":
+                now = datetime.now(UTC)
+                if success:
+                    key.consecutive_failures, key.cooldown_until = 0, None
+                elif failure is not None and failure.retryable_key:
+                    key.consecutive_failures += 1
+                    base_seconds = (
+                        lease.policy.auth_cooldown_seconds
+                        if failure.upstream_status in (401, 403)
+                        else lease.policy.rate_cooldown_seconds
+                    )
+                    seconds = compute_cooldown_seconds(
+                        base_seconds,
+                        key.consecutive_failures,
+                        failure.retry_after_seconds,
+                    )
+                    key.cooldown_until = now + timedelta(seconds=seconds)
+                quota_cooldown_until, _reason = record_cycle_usage(
+                    owner,
+                    key.id,
+                    lease.policy,
+                    tokens=total_tokens,
+                    success=success,
+                    failure=failure,
+                    code=code,
+                    consecutive_failures=key.consecutive_failures,
+                    now=now,
                 )
-                seconds = max(seconds, min(failure.retry_after_seconds or 0, 86400))
-                key.cooldown_until = datetime.now(UTC) + timedelta(seconds=seconds)
+                if quota_cooldown_until is not None and (
+                    key.cooldown_until is None or quota_cooldown_until > key.cooldown_until
+                ):
+                    key.cooldown_until = quota_cooldown_until
     db.add(
         ModelOpsEvent(
             id="moe_" + uuid.uuid4().hex[:16],

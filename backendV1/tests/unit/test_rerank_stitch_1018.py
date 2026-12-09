@@ -93,3 +93,34 @@ def test_windows_stay_bounded_by_parts_and_bytes():
 def test_version_marks_the_new_rerank_reading():
     assert PRESENTATION_VERSION == "qnu.evidence-reading/v3"
     assert rerank_text(enriched("paragraph", "một mảnh câu,")).endswith("một mảnh câu,")
+
+
+def test_paragraph_body_drops_title_and_full_heading_path_breadcrumb():
+    title = "Cẩm nang tuyển sinh 2025"
+    heading_path = ["TUYỂN SINH ĐẠI HỌC 2025", "SƯ PHẠM KHOA HỌC TỰ NHIÊN", "ĐỐI TÁC CHIẾN LƯỢC"]
+    breadcrumb = " > ".join(heading_path)
+    envelope = json.dumps(
+        {
+            "version": "qnu.search-context/v1",
+            "title": title,
+            "heading": "ĐỐI TÁC CHIẾN LƯỢC",
+            "heading_path": heading_path,
+            "units": [],
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    original = f"{title}\n{breadcrumb}\nSở Giáo dục và Đào tạo các tỉnh."
+    structure = {
+        "search_context": {
+            "version": "qnu.search-context/v1",
+            "original_text": original,
+            "original_sha256": hashlib.sha256(original.encode()).hexdigest(),
+            "prefix": envelope + "\n",
+            "glossary": [],
+        }
+    }
+    assert (
+        paragraph_body("paragraph", envelope + "\n" + original, structure)
+        == "Sở Giáo dục và Đào tạo các tỉnh."
+    )

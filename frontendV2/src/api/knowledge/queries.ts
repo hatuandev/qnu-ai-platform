@@ -3,6 +3,7 @@
  */
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { matchesSourceFilters } from "@/lib/knowledge-status";
 import type { PageParams } from "../workspaces/types";
 import {
   createCollection,
@@ -12,6 +13,7 @@ import {
   getFolder,
   getSource,
   getSourceSummary,
+  listAllSources,
   listCollections,
   listFolders,
   listRevisions,
@@ -75,6 +77,8 @@ export const knowledgeKeys = {
       Boolean(params?.allFolders),
       params?.page ?? 1,
       params?.pageSize ?? 20,
+      params?.statusFilter ?? "all",
+      params?.spellingFilter ?? "all",
     ] as const,
 
   source: (workspaceId: string, collectionId: string, sourceId: string) =>
@@ -333,18 +337,57 @@ export function useSourcesQuery(
   workspaceId?: string | null,
   collectionId?: string | null,
   params?: SourceListParams,
+  options?: { awaitingPoll?: boolean },
 ) {
   return useQuery({
     queryKey:
       workspaceId && collectionId
         ? knowledgeKeys.sources(workspaceId, collectionId, params)
         : [...knowledgeKeys.all, "sources", "empty"],
-    queryFn: ({ signal }) => {
+    queryFn: async ({ signal }) => {
       if (!workspaceId || !collectionId)
         throw new Error("workspaceId and collectionId are required");
+      const hasClientFilter =
+        (params?.statusFilter && params.statusFilter !== "all") ||
+        (params?.spellingFilter && params.spellingFilter !== "all");
+      if (hasClientFilter) {
+        const page = params?.page ?? 1;
+        const pageSize = params?.pageSize ?? 20;
+        const items = (
+          await listAllSources(workspaceId, collectionId, params, { signal })
+        ).filter((item) =>
+          matchesSourceFilters(item, {
+            statusFilter: params?.statusFilter,
+            spellingFilter: params?.spellingFilter,
+          }),
+        );
+        return {
+          items: items.slice((page - 1) * pageSize, page * pageSize),
+          meta: { page, page_size: pageSize, total: items.length },
+        };
+      }
       return listSources(workspaceId, collectionId, params, { signal });
     },
     enabled: Boolean(workspaceId && collectionId),
+    refetchInterval: (query) => {
+      if (options?.awaitingPoll) return 1500;
+      const isActive =
+        (!params?.statusFilter || params.statusFilter === "all") &&
+        (!params?.spellingFilter || params.spellingFilter === "all") &&
+        query.state.data?.items.some(
+          (item) =>
+            item.review?.spelling === "running" ||
+            ((item.review?.spelling === "waiting" ||
+              item.review?.spelling === "partial") &&
+              Boolean(item.processing?.finished_at) &&
+              Date.now() - Date.parse(item.processing?.finished_at ?? "") <
+                10 * 60_000) ||
+            ["queued", "waiting_ocr", "compiling"].includes(
+              item.review?.preparation_status ?? "",
+            ),
+        );
+      return isActive ? 5000 : false;
+    },
   });
 }
 
@@ -423,15 +466,21 @@ export function useUploadSourceMutation(
     mutationFn: ({
       formData,
       idempotencyKey,
+      signal,
     }: {
       formData: FormData;
       idempotencyKey?: string;
+      signal?: AbortSignal;
+      skipInvalidate?: boolean;
     }) => {
       if (!workspaceId || !collectionId)
         throw new Error("workspaceId and collectionId are required");
-      return uploadSource(workspaceId, collectionId, formData, idempotencyKey);
+      return uploadSource(workspaceId, collectionId, formData, idempotencyKey, {
+        signal,
+      });
     },
-    onSuccess: () => {
+    onSuccess: (_data, variables) => {
+      if (variables.skipInvalidate) return;
       if (workspaceId && collectionId) {
         void queryClient.invalidateQueries({
           queryKey: [

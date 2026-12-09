@@ -5,18 +5,37 @@ from __future__ import annotations
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from qnu.domains.modelops.capacity.schemas import ModelTokenLimits, OperationalBudget
 from qnu.domains.modelops.reasoning import ReasoningPolicy
 
-ProviderType = Literal["openai_compatible", "gemini", "local", "ollama", "llamacpp", "mineru"]
+ProviderType = Literal[
+    "openai_compatible", "gemini", "local", "ollama", "llamacpp", "mineru", "mistral"
+]
 Capability = Literal["chat", "embedding", "rerank", "ocr"]
 
 
 def _strip(value: object) -> object:
     return value.strip() if isinstance(value, str) else value
+
+
+def _strip_optional(value: object) -> object:
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return cleaned or None
+    return value
+
+
+def _validate_http_url(value: str) -> str:
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError("base_url không được chứa khoảng trắng hoặc ký tự điều khiển.")
+    parsed = urlsplit(value)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise ValueError("base_url phải là URL http:// hoặc https:// hợp lệ có tên miền/IP.")
+    return value
 
 
 class ProviderCreateRequest(BaseModel):
@@ -25,6 +44,7 @@ class ProviderCreateRequest(BaseModel):
     provider_type: ProviderType
     base_url: str = Field(..., min_length=8, max_length=1024)
     model_name: str = Field(..., min_length=1, max_length=200)
+    display_name: str | None = Field(None, max_length=120)
     capabilities: list[Capability] = Field(..., min_length=1)
     priority: int = Field(5, ge=1, le=10)
     timeout_seconds: int = Field(30, ge=1, le=600)
@@ -35,6 +55,16 @@ class ProviderCreateRequest(BaseModel):
     @classmethod
     def normalize_text(cls, value: object) -> object:
         return _strip(value)
+
+    @field_validator("display_name", mode="before")
+    @classmethod
+    def normalize_display_name(cls, value: object) -> object:
+        return _strip_optional(value)
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_base_url(cls, value: str) -> str:
+        return _validate_http_url(value)
 
     @field_validator("capabilities")
     @classmethod
@@ -50,6 +80,7 @@ class ProviderUpdateRequest(BaseModel):
     name: str | None = Field(None, min_length=2, max_length=255)
     base_url: str | None = Field(None, min_length=8, max_length=1024)
     model_name: str | None = Field(None, min_length=1, max_length=200)
+    display_name: str | None = Field(None, max_length=120)
     capabilities: list[Capability] | None = Field(None, min_length=1)
     is_active: bool | None = None
     priority: int | None = Field(None, ge=1, le=10)
@@ -61,6 +92,16 @@ class ProviderUpdateRequest(BaseModel):
     @classmethod
     def normalize_text(cls, value: object) -> object:
         return _strip(value)
+
+    @field_validator("display_name", mode="before")
+    @classmethod
+    def normalize_display_name(cls, value: object) -> object:
+        return _strip_optional(value)
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_base_url(cls, value: str | None) -> str | None:
+        return _validate_http_url(value) if value is not None else None
 
     @field_validator("capabilities")
     @classmethod
@@ -78,6 +119,7 @@ class ProviderResponse(BaseModel):
     provider_type: str
     base_url: str
     model_name: str
+    display_name: str | None = None
     capabilities: list[str]
     is_active: bool
     priority: int
@@ -91,6 +133,7 @@ class ProviderResponse(BaseModel):
     )
     embedding_dimension: int | None = None
     embedding_dimension_status: Literal["unknown", "configured", "stale"] = "unknown"
+    ocr_prompt_sha256: str | None = None
     reasoning: dict[str, Any] | None = None
     reasoning_status: Literal["not_configured", "server_default", "unverified", "active"] = (
         "not_configured"
@@ -168,6 +211,7 @@ class DefaultsUpdateRequest(BaseModel):
     rerank_model: str | None = Field(None, max_length=200)
     ocr_provider_id: str | None = Field(None, max_length=64)
     ocr_model: str | None = Field(None, max_length=200)
+    chat_visible_provider_ids: list[str] | None = Field(None, max_length=100)
 
 
 class DefaultsResponse(BaseModel):
@@ -179,6 +223,7 @@ class DefaultsResponse(BaseModel):
     rerank_model: str | None = None
     ocr_provider_id: str | None = None
     ocr_model: str | None = None
+    chat_visible_provider_ids: list[str] | None = None
     updated_by: str | None = None
     updated_at: datetime | None = None
     extra: dict[str, Any] = Field(default_factory=dict)
@@ -188,9 +233,11 @@ class CatalogItem(BaseModel):
     id: str
     name: str
     model_name: str
+    display_name: str | None = None
     provider_type: str | None = None
     capabilities: list[str]
     default_capabilities: list[str] = Field(default_factory=list)
+    chat_visible: bool = True
     token_limits: ModelTokenLimits | None = None
     capacity_status: Literal["unknown", "configured", "stale"] = "unknown"
     capacity_basis: Literal["operator_configured", "server_reported"] | None = None
@@ -244,12 +291,38 @@ class ModelOpsEventResponse(BaseModel):
     created_at: datetime
 
 
+class ModelUsageSummaryItem(BaseModel):
+    provider_id: str
+    model_name: str
+    display_name: str | None = None
+    connection_name: str | None = None
+    capability: str
+    total_tokens: int
+    request_count: int
+    completed_count: int
+    failed_count: int
+    unknown_count: int
+    last_used_at: datetime | None = None
+
+
+class ModelUsageSummaryResponse(BaseModel):
+    days: int | None = None
+    total_tokens: int
+    total_requests: int
+    completed_requests: int
+    failed_requests: int
+    unknown_requests: int
+    active_models_count: int
+    items: list[ModelUsageSummaryItem]
+
+
 class ProviderSummaryItem(ProviderResponse):
     id: str
     name: str
     provider_type: str
     base_url: str
     model_name: str
+    display_name: str | None = None
     capabilities: list[str]
     is_active: bool
     priority: int

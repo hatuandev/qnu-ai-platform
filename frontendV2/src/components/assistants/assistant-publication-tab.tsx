@@ -50,6 +50,7 @@ type PublicationFormState = {
   starterPrompts: string;
   allowedEmbedOrigins: string;
   maxTurns: string;
+  unlimitedTurns: boolean;
   dailyBudget: string;
   unlimitedBudget: boolean;
   enabled: boolean;
@@ -79,7 +80,11 @@ function initialState(
     welcome: publication.welcome_message,
     starterPrompts: publication.starter_prompts.join("\n"),
     allowedEmbedOrigins: (publication.allowed_embed_origins || []).join("\n"),
-    maxTurns: String(publication.max_turns_per_session || 15),
+    maxTurns:
+      publication.max_turns_per_session === null
+        ? ""
+        : String(publication.max_turns_per_session),
+    unlimitedTurns: publication.max_turns_per_session === null,
     dailyBudget:
       publication.daily_token_budget === null
         ? ""
@@ -148,9 +153,14 @@ function validateForm(form: PublicationFormState): string | null {
   if (prompts.some((prompt) => prompt.length > PROMPT_MAX_CHARS)) {
     return `Mỗi câu hỏi gợi ý tối đa ${PROMPT_MAX_CHARS} ký tự.`;
   }
-  const maxTurns = Number(form.maxTurns);
-  if (!Number.isInteger(maxTurns) || maxTurns < 1 || maxTurns > 100) {
-    return "Số lượt tối đa mỗi phiên phải là số nguyên từ 1 đến 100.";
+  if (!form.unlimitedTurns) {
+    if (!form.maxTurns.trim()) {
+      return "Nhập số lượt hỏi mỗi phiên hoặc chọn Không giới hạn.";
+    }
+    const maxTurns = Number(form.maxTurns);
+    if (!Number.isInteger(maxTurns) || maxTurns < 1 || maxTurns > 100) {
+      return "Số lượt tối đa mỗi phiên phải là số nguyên từ 1 đến 100, hoặc chọn Không giới hạn.";
+    }
   }
   if (!form.unlimitedBudget) {
     if (!form.dailyBudget.trim()) {
@@ -321,28 +331,28 @@ function StatsContent({ stats }: { stats: PublicationStats }) {
     <>
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
         <div className="rounded-md bg-muted/30 px-3 py-2.5">
-          <p className="text-[11px] text-muted-foreground">Lượt hỏi</p>
+          <p className="text-xs text-muted-foreground">Lượt hỏi</p>
           <p className="text-lg font-semibold tabular-nums">
             {formatNumber(totals.turns)}
           </p>
         </div>
         <div className="rounded-md bg-muted/30 px-3 py-2.5">
-          <p className="text-[11px] text-muted-foreground">Phiên trò chuyện</p>
+          <p className="text-xs text-muted-foreground">Phiên trò chuyện</p>
           <p className="text-lg font-semibold tabular-nums">
             {formatNumber(totals.sessions)}
           </p>
         </div>
         <div className="rounded-md bg-muted/30 px-3 py-2.5">
-          <p className="text-[11px] text-muted-foreground">Thiếu căn cứ</p>
+          <p className="text-xs text-muted-foreground">Thiếu căn cứ</p>
           <p className="text-lg font-semibold tabular-nums">
             {formatNumber(totals.insufficient_turns)}
           </p>
-          <p className="text-[10px] text-muted-foreground">
+          <p className="text-xs text-muted-foreground">
             {insufficientPercent}% tổng lượt hỏi
           </p>
         </div>
         <div className="rounded-md bg-muted/30 px-3 py-2.5">
-          <p className="text-[11px] text-muted-foreground">Lượt lỗi</p>
+          <p className="text-xs text-muted-foreground">Lượt lỗi</p>
           <p className="text-lg font-semibold tabular-nums">
             {formatNumber(totals.error_turns)}
           </p>
@@ -370,7 +380,7 @@ function StatsContent({ stats }: { stats: PublicationStats }) {
           />
         ) : null}
         {isBudgetExhausted ? (
-          <p className="text-[11px] text-destructive">
+          <p className="text-xs text-destructive">
             Đã chạm trần token hôm nay; khách nhận lời nhắn tạm ngưng cho đến
             khi sang ngày mới.
           </p>
@@ -403,7 +413,7 @@ function StatsContent({ stats }: { stats: PublicationStats }) {
             </div>
           ))}
         </div>
-        <div className="flex justify-between text-[11px] text-muted-foreground">
+        <div className="flex justify-between text-xs text-muted-foreground">
           <span>{firstDay ? shortDay(firstDay.day) : ""}</span>
           <span>{lastDay ? shortDay(lastDay.day) : ""}</span>
         </div>
@@ -425,7 +435,7 @@ function StatsContent({ stats }: { stats: PublicationStats }) {
                 </p>
                 <Badge
                   variant="secondary"
-                  className="h-5 shrink-0 px-1.5 text-[10px] font-normal"
+                  className="h-5 shrink-0 px-1.5 text-xs font-normal"
                 >
                   ×{formatNumber(item.times_asked)}
                 </Badge>
@@ -433,7 +443,7 @@ function StatsContent({ stats }: { stats: PublicationStats }) {
             ))}
           </ul>
         ) : (
-          <p className="text-[11px] leading-relaxed text-muted-foreground">
+          <p className="text-xs leading-relaxed text-muted-foreground">
             Chưa ghi nhận câu hỏi nào bị thiếu căn cứ trong khoảng thời gian
             này. Khi khách hỏi ngoài phạm vi tài liệu, câu hỏi sẽ xuất hiện ở
             đây để đơn vị bổ sung nội dung.
@@ -566,7 +576,9 @@ export function AssistantPublicationTab({
         welcome_message: form.welcome,
         starter_prompts: parsePrompts(form.starterPrompts),
         allowed_embed_origins: parseOrigins(form.allowedEmbedOrigins),
-        max_turns_per_session: Number(form.maxTurns),
+        max_turns_per_session: form.unlimitedTurns
+          ? null
+          : Number(form.maxTurns),
         daily_token_budget: form.unlimitedBudget
           ? null
           : Number(form.dailyBudget),
@@ -676,7 +688,7 @@ export function AssistantPublicationTab({
                     ? "warning"
                     : "secondary"
               }
-              className="h-5 px-2 text-[11px] font-normal"
+              className="h-5 px-2 text-xs font-normal"
             >
               {isLive
                 ? "Đang công khai"
@@ -695,7 +707,7 @@ export function AssistantPublicationTab({
               >
                 Cho phép truy cập công khai
               </Label>
-              <p className="text-[11px] text-muted-foreground">
+              <p className="text-xs text-muted-foreground">
                 Chỉ bật được khi trợ lý sẵn sàng phục vụ. Hệ thống tự tạm ẩn
                 liên kết khi kho tri thức mất chỉ mục hoặc nguồn bị thu hồi.
               </p>
@@ -703,7 +715,7 @@ export function AssistantPublicationTab({
             <div className="flex shrink-0 items-center gap-2">
               <Badge
                 variant={readinessBadge.variant}
-                className="h-5 px-1.5 text-[10px] font-normal"
+                className="h-5 px-1.5 text-xs font-normal"
               >
                 {readinessBadge.label}
               </Badge>
@@ -794,21 +806,46 @@ export function AssistantPublicationTab({
 
           <div className="grid gap-4 sm:grid-cols-2">
             <Field>
-              <FieldLabel className="text-xs font-medium">
-                Số lượt hỏi mỗi phiên
-              </FieldLabel>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <FieldLabel className="text-xs font-medium">
+                  Số lượt hỏi mỗi phiên
+                </FieldLabel>
+                <div className="flex items-center gap-1.5">
+                  <Label
+                    htmlFor="publication-unlimited-turns"
+                    className="cursor-pointer text-xs font-normal text-muted-foreground"
+                  >
+                    Không giới hạn
+                  </Label>
+                  <Switch
+                    id="publication-unlimited-turns"
+                    checked={form.unlimitedTurns}
+                    onCheckedChange={(checked) =>
+                      patch(
+                        checked
+                          ? { unlimitedTurns: true, maxTurns: "" }
+                          : {
+                              unlimitedTurns: false,
+                              maxTurns: form.maxTurns || "15",
+                            },
+                      )
+                    }
+                    disabled={saveMutation.isPending}
+                  />
+                </div>
+              </div>
               <Input
                 type="number"
                 min={1}
                 max={100}
                 value={form.maxTurns}
                 onChange={(event) => patch({ maxTurns: event.target.value })}
+                placeholder={form.unlimitedTurns ? "Không giới hạn" : "VD: 15"}
                 className="h-9 bg-background text-xs"
-                disabled={saveMutation.isPending}
+                disabled={saveMutation.isPending || form.unlimitedTurns}
               />
               <FieldDescription>
-                Mỗi khách được hỏi tối đa số lượt này trong một phiên trò
-                chuyện.
+                Bật Không giới hạn để người dùng hỏi thoải mái trong phiên.
               </FieldDescription>
             </Field>
 
@@ -820,7 +857,7 @@ export function AssistantPublicationTab({
                 <div className="flex items-center gap-1.5">
                   <Label
                     htmlFor="publication-unlimited-budget"
-                    className="cursor-pointer text-[11px] font-normal text-muted-foreground"
+                    className="cursor-pointer text-xs font-normal text-muted-foreground"
                   >
                     Không giới hạn
                   </Label>
@@ -904,7 +941,7 @@ export function AssistantPublicationTab({
             </div>
           </div>
           {baseline.data.configured && baseline.data.updated_at ? (
-            <p className="text-[11px] text-muted-foreground">
+            <p className="text-xs text-muted-foreground">
               Phiên bản {baseline.revision} · cập nhật{" "}
               {updatedAtFormatter.format(new Date(baseline.data.updated_at))}
               {baseline.data.updated_by
@@ -912,12 +949,12 @@ export function AssistantPublicationTab({
                 : ""}
             </p>
           ) : (
-            <p className="text-[11px] text-muted-foreground">
+            <p className="text-xs text-muted-foreground">
               Kênh công khai chưa được thiết lập cho trợ lý này.
             </p>
           )}
           {isDirty ? (
-            <p className="text-[11px] text-warning">
+            <p className="text-xs text-warning">
               Có thay đổi chưa lưu; liên kết phía trên phản ánh bản đã lưu gần
               nhất.
             </p>
@@ -973,11 +1010,11 @@ export function AssistantPublicationTab({
               value={embedSnippet}
               placeholder="Lưu cấu hình để nhận mã nhúng"
               rows={3}
-              className="resize-none bg-muted/30 font-mono text-[11px] leading-relaxed"
+              className="resize-none bg-muted/30 font-mono text-xs leading-relaxed"
               aria-label="Mã nhúng iframe"
             />
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="text-[11px] text-muted-foreground">
+              <p className="text-xs text-muted-foreground">
                 {isLive
                   ? "Mã nhúng hoạt động ngay khi kênh đang công khai; có thể chỉnh height cho vừa khung website."
                   : "Mã nhúng chỉ hiển thị trò chuyện khi kênh công khai đang bật."}
@@ -1027,7 +1064,7 @@ export function AssistantPublicationTab({
                 ? `Đã lưu · phiên bản ${baseline.revision}`
                 : "Chưa thiết lập kênh công khai"}
           </p>
-          <p className="text-[11px] text-muted-foreground">
+          <p className="text-xs text-muted-foreground">
             Khách ẩn danh không thấy mã đơn vị, kho hay tài liệu nội bộ.
           </p>
         </div>

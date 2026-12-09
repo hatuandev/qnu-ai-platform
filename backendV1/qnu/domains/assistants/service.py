@@ -21,12 +21,17 @@ from qnu.domains.conversations.models import Conversation, ConversationTurn
 from qnu.domains.identity.actor import AuthActor
 from qnu.domains.knowledge.compilation.models import utcnow
 from qnu.domains.knowledge.index.models import IndexInput, IndexRun, IndexSync
-from qnu.domains.knowledge.index.snapshots import current_snapshot, publication_identity
+from qnu.domains.knowledge.index.snapshots import (
+    current_snapshot,
+    publication_identity,
+    published_identities_db,
+)
 from qnu.domains.knowledge.policies.access import load_collection
 from qnu.domains.knowledge.publication.evidence import digest
 from qnu.domains.lifecycle.effects import cancel_related_jobs
 from qnu.domains.lifecycle.guards import require_available, visible
 from qnu.domains.lifecycle.models import ResourceState
+from qnu.domains.lifecycle.purge_graph import _chunked
 from qnu.domains.modelops.inference.service import prepare_chat_request
 from qnu.domains.modelops.public_api import assert_provider_allowed
 from qnu.domains.ocr.ids import new_id
@@ -206,19 +211,18 @@ async def save_assistant(
         existing = await get_assistant(db, actor, workspace_id, assistant_id, write=True)
         if "max_output_tokens" not in req.model_fields_set:
             req = req.model_copy(update={"max_output_tokens": existing.max_output_tokens})
-        if (
-            "rag_policy" in req.model_fields_set
-            and "guardrail_policy" not in req.rag_policy.model_fields_set
-        ):
-            # Older FE clients cannot accidentally reset a guardrail they do not expose.
+        if "rag_policy" in req.model_fields_set:
             stored = AssistantRagPolicy.model_validate(existing.rag_policy)
-            req = req.model_copy(
-                update={
-                    "rag_policy": req.rag_policy.model_copy(
-                        update={"guardrail_policy": stored.guardrail_policy}
-                    )
-                }
-            )
+            preserved: dict[str, object] = {}
+            if "guardrail_policy" not in req.rag_policy.model_fields_set:
+                # Older FE clients cannot accidentally reset a guardrail they do not expose.
+                preserved["guardrail_policy"] = stored.guardrail_policy
+            if "visible_chat_provider_ids" not in req.rag_policy.model_fields_set:
+                preserved["visible_chat_provider_ids"] = stored.visible_chat_provider_ids
+            if preserved:
+                req = req.model_copy(
+                    update={"rag_policy": req.rag_policy.model_copy(update=preserved)}
+                )
         if "rag_policy" not in req.model_fields_set:
             # Older FE clients cannot accidentally reset a policy they do not expose.
             try:
@@ -232,6 +236,8 @@ async def save_assistant(
                     status_code=422,
                 ) from exc
     await assert_provider_allowed(db, actor, workspace_id, "chat", req.chat_provider_id)
+    for visible_pid in req.rag_policy.visible_chat_provider_ids or []:
+        await assert_provider_allowed(db, actor, workspace_id, "chat", visible_pid)
     if req.rag_policy.retrieval_mode == "hybrid_rerank":
         try:
             await assert_provider_allowed(
@@ -343,14 +349,16 @@ async def delete_assistant(
             )
         ).all()
     )
-    turns_deleted = (
-        await db.execute(
-            delete(ConversationTurn).where(
-                ConversationTurn.workspace_id == workspace_id,
-                ConversationTurn.conversation_id.in_(conversation_ids),
+    turns_deleted = 0
+    for batch_ids in _chunked(conversation_ids):
+        turns_deleted += (
+            await db.execute(
+                delete(ConversationTurn).where(
+                    ConversationTurn.workspace_id == workspace_id,
+                    ConversationTurn.conversation_id.in_(batch_ids),
+                )
             )
-        )
-    ).rowcount
+        ).rowcount
     reviews_deleted = (
         await db.execute(
             delete(AnswerReview).where(
@@ -369,13 +377,14 @@ async def delete_assistant(
     ).rowcount
     # Lifecycle rows carry no foreign key; remove them explicitly so a restore
     # cannot resurrect a state for an identifier that no longer exists.
-    await db.execute(
-        delete(ResourceState).where(
-            ResourceState.workspace_id == workspace_id,
-            ResourceState.kind == "conversation",
-            ResourceState.resource_id.in_(conversation_ids),
+    for batch_ids in _chunked(conversation_ids):
+        await db.execute(
+            delete(ResourceState).where(
+                ResourceState.workspace_id == workspace_id,
+                ResourceState.kind == "conversation",
+                ResourceState.resource_id.in_(batch_ids),
+            )
         )
-    )
     await db.execute(
         delete(ResourceState).where(
             ResourceState.workspace_id == workspace_id,
@@ -412,12 +421,17 @@ async def _collection_readiness(
     db: AsyncSession, blob: BlobStore, actor: AuthActor, workspace_id: str, collection_id: str
 ) -> AssistantCollectionReadiness:
     collection = await load_collection(db, workspace_id, collection_id)
-    published = []
-    try:
-        published = await current_snapshot(db, blob, actor, workspace_id, collection_id)
-    except AppException as exc:
-        if exc.code != "index_no_published_documents":
-            raise
+    verified_by_doc, needs_full = await published_identities_db(db, workspace_id, collection_id)
+    identities: list[dict] = []
+    if not needs_full:
+        identities = [verified_by_doc[doc_id] for doc_id in sorted(verified_by_doc)]
+    else:
+        try:
+            published = await current_snapshot(db, blob, actor, workspace_id, collection_id)
+            identities = [publication_identity(item) for item in published]
+        except AppException as exc:
+            if exc.code != "index_no_published_documents":
+                raise
     active = await db.scalar(
         select(IndexRun).where(
             IndexRun.workspace_id == workspace_id,
@@ -428,7 +442,7 @@ async def _collection_readiness(
     )
     served = 0
     matches = False
-    if active is not None and published:
+    if active is not None and identities:
         bindings = {
             tuple(row)
             for row in (
@@ -443,7 +457,6 @@ async def _collection_readiness(
                 )
             ).all()
         }
-        identities = [publication_identity(item) for item in published]
         served = sum(
             1
             for item in identities
@@ -460,7 +473,7 @@ async def _collection_readiness(
     sync = await db.get(IndexSync, collection_id)
     sync_status = sync.status if sync is not None else "not_requested"
     sync_error = sync.error_code if sync is not None else None
-    published_count = len(published)
+    published_count = len(identities)
 
     if published_count == 0:
         status = "empty"

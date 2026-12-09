@@ -36,6 +36,10 @@ async def current_discovery(
     return latest
 
 
+def _matches_model_id(discovered_id: str, model_name: str) -> bool:
+    return discovered_id == model_name or discovered_id.removeprefix("models/") == model_name.removeprefix("models/")
+
+
 async def cached_metadata(
     db: AsyncSession, actor: AuthActor, parent: Provider, model_name: str
 ) -> tuple[DiagnosticCheck, DiscoveredModel] | None:
@@ -44,12 +48,12 @@ async def cached_metadata(
     latest = next((check for check in checks if check.kind == "discovery"), None)
     if latest is None or latest.outcome != "ok" or latest.configuration_status != "current":
         return None
-    row = next((item for item in latest.model_metadata if item.id == model_name), None)
+    row = next((item for item in latest.model_metadata if _matches_model_id(item.id, model_name)), None)
     return (latest, row) if row else None
 
 
 def metadata_for(check: DiagnosticCheck, model_name: str) -> DiscoveredModel:
-    row = next((item for item in check.model_metadata if item.id == model_name), None)
+    row = next((item for item in check.model_metadata if _matches_model_id(item.id, model_name)), None)
     if row is None:
         raise Conflict(
             "Model không có trong kết quả lấy danh sách.", code="discovery_model_missing"

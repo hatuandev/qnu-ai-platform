@@ -80,6 +80,7 @@ async def _derivations(
     collection_id: str,
     revision_id: str,
     limit: int,
+    readiness_by_document: dict[str, IndexReadiness] | None = None,
 ) -> tuple[list[SourceDerivation], bool]:
     rows = (
         await db.execute(
@@ -129,7 +130,8 @@ async def _derivations(
         ).all()
         text_by_id = {row.id: row for row in text_rows}
 
-    readiness_by_document: dict[str, IndexReadiness] = {}
+    if readiness_by_document is None:
+        readiness_by_document = {}
     for version, document in versions_by_run.values():
         if version.status != "published" or document.id in readiness_by_document:
             continue
@@ -230,8 +232,16 @@ async def read_summary(
         .limit(1)
     )
     latest_text = await _latest_text_versions(db, [run.id for run in runs])
+    readiness_by_document: dict[str, IndexReadiness] = {}
     derivations, derivations_truncated = await _derivations(
-        db, blob, actor, workspace.id, collection_id, revision.id, derivations_limit
+        db,
+        blob,
+        actor,
+        workspace.id,
+        collection_id,
+        revision.id,
+        derivations_limit,
+        readiness_by_document=readiness_by_document,
     )
     role = await caller_workspace_role(db, actor, workspace.id)
     serving, actions, preparation = await _serving_and_actions(
@@ -243,6 +253,7 @@ async def read_summary(
         source,
         role,
         revision.revision_no if active_run_id is not None else None,
+        readiness_by_document=readiness_by_document,
     )
 
     return SourceSummaryResponse(
@@ -321,6 +332,7 @@ async def _serving_and_actions(
     source,
     role: str,
     extracting_revision_no: int | None,
+    readiness_by_document: dict[str, IndexReadiness] | None = None,
 ) -> tuple[SourceServingState, SourceActionPermissions, SourcePreparationSummary | None]:
     served = await _published_version(
         db, workspace_id, collection_id, source.id, source.serving_revision_no
@@ -330,8 +342,15 @@ async def _serving_and_actions(
     served_document_id = served[1] if served is not None else None
     if served is not None:
         version = await db.get(CompiledVersion, served[0])
-        readiness = await document_readiness(
-            db, blob, actor, workspace_id, collection_id, served[1]
+        cached_readiness = (
+            readiness_by_document.get(served[1]) if readiness_by_document is not None else None
+        )
+        readiness = (
+            cached_readiness
+            if cached_readiness is not None
+            else await document_readiness(
+                db, blob, actor, workspace_id, collection_id, served[1]
+            )
         )
         # A publication pointer alone never claims serving: the active manifest
         # must contain this exact version state and bundle.

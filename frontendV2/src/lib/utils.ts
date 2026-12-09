@@ -12,7 +12,10 @@ export function cn(...inputs: ClassValue[]) {
 export function sanitizeDisplayText(text: string | null | undefined): string {
   if (!text) return "";
   return text
-    .replace(/\s*\((?:col|ast|ws|doc|idx|src|rev|prv|usr|act)_[a-zA-Z0-9_-]+\)/gi, "")
+    .replace(
+      /\s*\((?:col|ast|ws|doc|idx|src|rev|prv|usr|act)_[a-zA-Z0-9_-]+\)/gi,
+      "",
+    )
     .replace(/\s*\([0-9a-f]{6,}\)/gi, "")
     .replace(/\s*\([a-f0-9]{7,}\)/gi, "")
     .trim();

@@ -6,14 +6,23 @@ export function PageHeader({
   title,
   description,
   actions,
+  size = "default",
   className,
+  titleClassName,
 }: {
   eyebrow?: string;
   title: React.ReactNode;
   description?: React.ReactNode;
   actions?: React.ReactNode;
+  size?: "default" | "compact";
   className?: string;
+  titleClassName?: string;
 }) {
+  const defaultTitleClass =
+    size === "compact"
+      ? "font-semibold text-[15px] leading-snug tracking-tight sm:text-[17px] line-clamp-2 sm:line-clamp-1"
+      : "type-page-title";
+
   return (
     <div
       className={cn(
@@ -22,10 +31,12 @@ export function PageHeader({
       )}
     >
       <div className="min-w-0">
-        <div className="type-metadata mb-2 font-semibold uppercase tracking-[0.12em] text-muted-foreground">
+        <div className="type-metadata mb-1.5 font-semibold uppercase tracking-[0.12em] text-muted-foreground">
           {eyebrow ?? "Quản trị"}
         </div>
-        <h1 className="type-page-title m-0">{title}</h1>
+        <h1 className={cn("m-0", titleClassName ?? defaultTitleClass)}>
+          {title}
+        </h1>
         {description ? (
           <p className="mt-1.5 max-w-2xl text-[length:var(--font-size-body)] leading-6 text-muted-foreground">
             {description}

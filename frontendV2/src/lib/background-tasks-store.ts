@@ -58,6 +58,27 @@ type BackgroundTasksState = {
   setExpanded: (expanded: boolean) => void;
 };
 
+const ACTIVE_TASK_STATUSES = new Set<BackgroundTaskStatus>([
+  "queued",
+  "waiting_ocr",
+  "compiling",
+]);
+const MAX_FINISHED_HISTORY = 20;
+
+function pruneTasks(tasks: BackgroundTask[]): BackgroundTask[] {
+  let finishedKept = 0;
+  return tasks.filter((task) => {
+    if (ACTIVE_TASK_STATUSES.has(task.status)) {
+      return true;
+    }
+    if (finishedKept < MAX_FINISHED_HISTORY) {
+      finishedKept += 1;
+      return true;
+    }
+    return false;
+  });
+}
+
 export const useBackgroundTasksStore = create<BackgroundTasksState>()(
   persist(
     (set) => ({
@@ -91,39 +112,59 @@ export const useBackgroundTasksStore = create<BackgroundTasksState>()(
             isDismissed: false,
           };
           return {
-            tasks: [newTask, ...state.tasks.slice(0, 19)], // keep last 20
+            tasks: pruneTasks([newTask, ...state.tasks]),
             isExpanded: true,
           };
         }),
 
       updateTaskStatus: (id, update) =>
-        set((state) => ({
-          tasks: state.tasks.map((t) =>
-            t.id === id
-              ? {
-                  ...t,
-                  status: update.status ?? t.status,
-                  step: update.step ?? t.step,
-                  errorCode:
-                    update.errorCode !== undefined
-                      ? update.errorCode
-                      : t.errorCode,
-                  startedAt:
-                    update.startedAt !== undefined
-                      ? update.startedAt
-                      : t.startedAt,
-                  finishedAt:
-                    update.finishedAt !== undefined
-                      ? update.finishedAt
-                      : t.finishedAt,
-                  durationMs:
-                    update.durationMs !== undefined
-                      ? update.durationMs
-                      : t.durationMs,
-                }
-              : t,
-          ),
-        })),
+        set((state) => {
+          const existing = state.tasks.find((t) => t.id === id);
+          if (!existing) return state;
+          const nextStatus = update.status ?? existing.status;
+          const nextStep = update.step ?? existing.step;
+          const nextErrorCode =
+            update.errorCode !== undefined
+              ? update.errorCode
+              : existing.errorCode;
+          const nextStartedAt =
+            update.startedAt !== undefined
+              ? update.startedAt
+              : existing.startedAt;
+          const nextFinishedAt =
+            update.finishedAt !== undefined
+              ? update.finishedAt
+              : existing.finishedAt;
+          const nextDurationMs =
+            update.durationMs !== undefined
+              ? update.durationMs
+              : existing.durationMs;
+          if (
+            existing.status === nextStatus &&
+            existing.step === nextStep &&
+            existing.errorCode === nextErrorCode &&
+            existing.startedAt === nextStartedAt &&
+            existing.finishedAt === nextFinishedAt &&
+            existing.durationMs === nextDurationMs
+          ) {
+            return state;
+          }
+          return {
+            tasks: state.tasks.map((t) =>
+              t.id === id
+                ? {
+                    ...t,
+                    status: nextStatus,
+                    step: nextStep,
+                    errorCode: nextErrorCode,
+                    startedAt: nextStartedAt,
+                    finishedAt: nextFinishedAt,
+                    durationMs: nextDurationMs,
+                  }
+                : t,
+            ),
+          };
+        }),
 
       dismissTask: (id) =>
         set((state) => ({
@@ -148,8 +189,8 @@ export const useBackgroundTasksStore = create<BackgroundTasksState>()(
     {
       name: "qnu_background_tasks_v2",
       partialize: (state) => ({
-        // Only persist non-sensitive tracking references (IDs & titles)
-        tasks: state.tasks.slice(0, 10),
+        // Keep all active tasks across reloads and bound finished history
+        tasks: pruneTasks(state.tasks),
       }),
     },
   ),

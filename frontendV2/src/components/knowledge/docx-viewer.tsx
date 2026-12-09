@@ -187,13 +187,13 @@ export function DocxViewer({
       `}</style>
 
       {/* Top Controls Toolbar */}
-      <div className="h-9 border-b border-border/60 px-3 bg-muted/40 flex items-center justify-between text-xs shrink-0">
-        <div className="flex items-center gap-1.5 text-muted-foreground font-medium">
-          <span className="text-foreground">Tệp gốc · DOCX</span>
+      <div className="h-9 border-b border-border/60 px-3 bg-muted/40 flex items-center justify-between gap-2 text-xs shrink-0">
+        <div className="flex items-center gap-1.5 text-muted-foreground font-medium min-w-0">
+          <span className="text-foreground truncate">Tệp gốc · DOCX</span>
         </div>
 
         {/* Zoom & Action Controls */}
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1.5 shrink-0">
           <Button
             variant="ghost"
             size="sm"
@@ -210,7 +210,7 @@ export function DocxViewer({
             type="button"
             onClick={handleResetFit}
             className={cn(
-              "text-[11px] font-medium px-2 py-0.5 rounded transition-colors cursor-pointer",
+              "text-xs font-medium px-2 py-0.5 rounded transition-colors cursor-pointer",
               zoomMode === "fit"
                 ? "bg-primary/10 text-primary font-semibold"
                 : "text-muted-foreground hover:text-foreground hover:bg-muted",
@@ -253,7 +253,7 @@ export function DocxViewer({
               <a
                 href={blobUrl}
                 download={fileName || "tai_lieu.docx"}
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] text-muted-foreground hover:text-primary transition-colors rounded hover:bg-muted"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 text-xs text-muted-foreground hover:text-primary transition-colors rounded hover:bg-muted"
                 title="Tải tệp gốc về máy"
               >
                 <Download className="size-3" />

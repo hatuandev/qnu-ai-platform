@@ -1,6 +1,8 @@
 """Route every turn through ModelOps and resolve source-bound follow-ups in one call."""
 
 import asyncio
+import re
+import unicodedata
 
 from pydantic import ValidationError
 from sqlalchemy import select
@@ -15,6 +17,7 @@ from qnu.domains.conversations.routing import (
     ROUTING_VERSION,
     RoutedTurn,
     messages_for,
+    parse_routed_turn,
     routed_turn_schema,
 )
 from qnu.domains.conversations.schemas import DirectReply
@@ -35,6 +38,9 @@ HISTORY_NOTE = (
     "không suy đoán nội dung đã lược bớt."
 )
 EMPTY_REPLY = "Mình chưa thể trả lời câu này ngay bây giờ. Bạn thử lại giúp mình nhé."
+PROTECTED_REQUEST_REPLY = (
+    "Mình không thể chia sẻ chỉ dẫn nội bộ, cấu hình hệ thống hay thông tin bảo mật."
+)
 
 
 def _history_answer(result: dict | None) -> str:
@@ -43,6 +49,63 @@ def _history_answer(result: dict | None) -> str:
         return ""
     text = result.get("answer") or result.get("message") or ""
     return text.strip()[:HISTORY_ANSWER_MAX_CHARS]
+
+
+_FAST_GREETINGS = frozenset(
+    {
+        "xin chào",
+        "xin chao",
+        "xin chào bạn",
+        "xin chao ban",
+        "chào",
+        "chao",
+        "chào bạn",
+        "chao ban",
+        "chào trợ lý",
+        "chao tro ly",
+        "hello",
+        "hi",
+        "hey",
+    }
+)
+_FAST_COURTESIES = frozenset(
+    {
+        "cảm ơn",
+        "cám ơn",
+        "cam on",
+        "cảm ơn bạn",
+        "cam on ban",
+        "cảm ơn nhiều",
+        "cam on nhieu",
+        "cảm ơn trợ lý",
+        "cam on tro ly",
+        "thanks",
+        "thank you",
+        "tạm biệt",
+        "tam biet",
+        "bye",
+        "goodbye",
+    }
+)
+
+
+def _fast_social_reply(question: str, assistant_name: str) -> tuple[str, str] | None:
+    """Instant (<5ms) deterministic reply for pure short greeting/courtesy turns."""
+    raw = unicodedata.normalize("NFC", (question or "")).strip()
+    if not raw or "?" in raw or any(ch.isdigit() for ch in raw) or len(raw) > 40:
+        return None
+    norm = " ".join(re.sub(r"[!.,;:~]+$", "", raw).casefold().split())
+    name = (assistant_name or "Trợ lý QNU").strip()
+    if norm in _FAST_GREETINGS:
+        return (
+            "greeting",
+            f"Xin chào bạn! Tôi là {name}. Tôi có thể hỗ trợ tra cứu thông tin từ kho tài liệu của nhà trường — bạn cần hỏi nội dung nào hôm nay?",
+        )
+    if norm in _FAST_COURTESIES:
+        if norm in {"tạm biệt", "tam biet", "bye", "goodbye"}:
+            return ("courtesy", "Tạm biệt bạn! Chúc bạn một ngày tốt lành, hẹn gặp lại khi cần hỗ trợ nhé.")
+        return ("courtesy", "Rất vui được hỗ trợ bạn! Nếu còn câu hỏi nào khác, bạn cứ nhắn nhé.")
+    return None
 
 
 async def resolve_turn(
@@ -82,6 +145,20 @@ async def resolve_turn(
     answers = [answer for _, _, answer in turns]
     conv_memory = extract_safe_conversation_memory(rows, all_turns=all_turns)
     prefilter = classify_turn(turn.question, has_history=bool(turns))
+    requested_provider_id = provider_id_override or config["chat_provider_id"]
+    fast_social = _fast_social_reply(turn.question, str(config.get("name") or ""))
+    if fast_social is not None:
+        fast_route, fast_answer = fast_social
+        turn.resolved_question = turn.question
+        turn.rewrite_trace = {
+            "version": ROUTING_VERSION,
+            "route": fast_route,
+            "fast_path": True,
+            "prefilter": prefilter,
+            "conversation_memory": conv_memory,
+        }
+        await db.commit()
+        return DirectReply(id=turn.id, route=fast_route, answer=fast_answer), requested_provider_id
     guard_categories = guardrails.categories(config)
     schema = routed_turn_schema(guardrail=bool(guard_categories))
     messages = messages_for(
@@ -94,7 +171,6 @@ async def resolve_turn(
         session_facts=conv_memory.get("session_facts"),
     )
     await checkpoint(db, actor, turn)
-    requested_provider_id = provider_id_override or config["chat_provider_id"]
     runtime, request, budget = await prepare_chat_request(
         db,
         actor,
@@ -160,7 +236,11 @@ async def resolve_turn(
     await checkpoint(db, actor, turn)
     await _check_runtime(db, conversation, runtime.provider_id, inference_hash)
     try:
-        value = RoutedTurn.model_validate_json(result.content)
+        value = parse_routed_turn(
+            result.content,
+            guard_categories=guard_categories,
+            fallback_question=turn.question,
+        )
     except (ValidationError, ValueError) as exc:
         raise AppException(
             "Model trả kết quả điều phối hội thoại không hợp lệ.",
@@ -198,12 +278,59 @@ async def resolve_turn(
             "Câu hỏi nối tiếp chưa rõ chủ thể; cần hỏi đầy đủ hơn.",
             code="conversation_clarification_required",
         )
-    turn.resolved_question = value.standalone_question.strip() if history else turn.question
+    candidate = value.standalone_question.strip()
+    if history:
+        turn.resolved_question = candidate
+    else:
+        from qnu.domains.knowledge.index.hybrid import (
+            _has_vietnamese_diacritics,
+            _vietnamese_accented_word_count,
+        )
+
+        # On turn 1, keep the caller's exact wording unless they wrote unaccented
+        # or partially-unaccented Vietnamese (e.g. mixed autocorrect input) and
+        # the router restored Vietnamese diacritics for retrieval.
+        # Strip any LLM-invented parenthetical abbreviation guesses not present in input.
+        q_accented = _vietnamese_accented_word_count(turn.question)
+        c_accented = _vietnamese_accented_word_count(candidate)
+        restored_diacritics = (
+            (not _has_vietnamese_diacritics(turn.question) and _has_vietnamese_diacritics(candidate))
+            or (c_accented >= q_accented + 3)
+        )
+        if value.route == "knowledge" and candidate and restored_diacritics:
+            if "(" not in turn.question and "(" in candidate:
+                cleaned = " ".join(re.sub(r"\s*\([^)]*\)", "", candidate).split())
+                if cleaned:
+                    candidate = cleaned
+            # Guard against turn-1 router hallucinating expansions for ambiguous 2-letter
+            # uppercase acronyms (e.g. expanding "KT" into "Kỹ thuật phần mềm và Kỹ thuật ĐTVT")
+            # or bloating word count far beyond diacritic restoration.
+            _CLEAR_2L = {"DH", "ĐH", "TP", "VN", "TN", "KO", "BN", "DC", "SV", "GV"}
+            raw_2l = {
+                tok
+                for tok in re.findall(r"\b[A-ZĐ]{2}\b", turn.question)
+                if tok not in _CLEAR_2L
+            }
+            cand_upper_tokens = set(re.findall(r"\b[A-ZĐ]{2,6}\b", candidate))
+            dropped_ambiguous_acronym = bool(raw_2l - cand_upper_tokens)
+            raw_words = len(turn.question.split())
+            cand_words = len(candidate.split())
+            excessive_expansion = cand_words > raw_words + max(6, int(raw_words * 0.3))
+            if dropped_ambiguous_acronym or excessive_expansion:
+                turn.resolved_question = turn.question
+            else:
+                turn.resolved_question = candidate
+        else:
+            turn.resolved_question = turn.question
     reply = None
     if value.route != "knowledge" and value.answer is not None:
         answer, hygiene = clean_text(value.answer)
         if not answer:
-            answer = EMPTY_REPLY
+            answer = (
+                PROTECTED_REQUEST_REPLY
+                if value.route == "protected_request"
+                else EMPTY_REPLY
+            )
             hygiene["fallback"] = True
         if value.route == "guardrail":
             answer, hygiene, guard_trace = await _guardrail_reply(

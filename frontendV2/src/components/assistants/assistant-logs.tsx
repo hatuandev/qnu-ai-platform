@@ -120,9 +120,7 @@ function TurnMeta({ turn }: { turn: ConversationTurn }) {
   const duration = formatDuration(turn);
   if (duration) parts.push(duration);
   if (parts.length === 0) return null;
-  return (
-    <p className="text-[11px] text-muted-foreground">{parts.join(" · ")}</p>
-  );
+  return <p className="text-xs text-muted-foreground">{parts.join(" · ")}</p>;
 }
 
 function PromoteToBenchmarkButton({
@@ -168,7 +166,7 @@ function PromoteToBenchmarkButton({
     return (
       <Badge
         variant="outline"
-        className="h-6 gap-1 px-2 text-[10px] font-normal text-primary border-primary/30 bg-primary/5"
+        className="h-6 gap-1 px-2 text-xs font-normal text-primary border-primary/30 bg-primary/5"
         title="Đã lưu trong bộ đề kiểm thử"
       >
         <Check className="size-3 text-primary" />
@@ -183,7 +181,7 @@ function PromoteToBenchmarkButton({
       variant={isProblematic ? "outline" : "ghost"}
       size="sm"
       className={cn(
-        "h-6 gap-1 px-2 text-[10px] cursor-pointer",
+        "h-6 gap-1 px-2 text-xs cursor-pointer",
         isProblematic
           ? "border-primary/30 text-primary hover:bg-primary/10 shadow-2xs font-medium"
           : "text-muted-foreground hover:text-foreground",
@@ -228,14 +226,14 @@ function TurnLogEntry({
     <div className="rounded-lg border border-border/60">
       <div className="flex items-start justify-between gap-3 border-b border-border/50 px-3 py-2">
         <div className="flex min-w-0 items-start gap-2">
-          <span className="mt-0.5 shrink-0 font-mono text-[11px] text-muted-foreground">
+          <span className="mt-0.5 shrink-0 font-mono text-xs text-muted-foreground">
             #{turn.turn_no}
           </span>
           <div className="min-w-0">
             <p className="text-xs font-medium leading-relaxed text-foreground">
               {turn.question}
             </p>
-            <p className="mt-0.5 text-[11px] text-muted-foreground">
+            <p className="mt-0.5 text-xs text-muted-foreground">
               {formatDateTime(turn.created_at)}
             </p>
           </div>
@@ -244,7 +242,7 @@ function TurnLogEntry({
           {turn.feedback?.rating === "dislike" ? (
             <Badge
               variant="destructive"
-              className="h-4 px-1.5 text-[10px] font-normal gap-1"
+              className="h-5 px-1.5 text-xs font-normal gap-1"
               title={turn.feedback.reason ?? "Cần cải thiện"}
             >
               <ThumbsDown className="size-2.5" />
@@ -253,7 +251,7 @@ function TurnLogEntry({
           ) : turn.feedback?.rating === "like" ? (
             <Badge
               variant="success"
-              className="h-4 px-1.5 text-[10px] font-normal gap-1"
+              className="h-5 px-1.5 text-xs font-normal gap-1"
             >
               <ThumbsUp className="size-2.5" />
               <span>Hữu ích</span>
@@ -261,7 +259,7 @@ function TurnLogEntry({
           ) : null}
           <Badge
             variant={status.variant}
-            className="h-4 px-1.5 text-[10px] font-normal"
+            className="h-5 px-1.5 text-xs font-normal"
           >
             {status.label}
           </Badge>
@@ -321,7 +319,7 @@ function ConversationTurns({
         <Button
           variant="outline"
           size="sm"
-          className="h-7 shrink-0 gap-1.5 text-[11px]"
+          className="h-7 shrink-0 gap-1.5 text-xs"
           onClick={() => void refetch()}
         >
           <RefreshCw className="size-3.5" />
@@ -399,14 +397,14 @@ function ConversationLogCard({
               <span className="block truncate text-sm font-medium text-foreground">
                 {conversation.title}
               </span>
-              <span className="block text-[11px] text-muted-foreground">
+              <span className="block text-xs text-muted-foreground">
                 {conversation.last_turn_no} lượt hỏi · Cập nhật{" "}
                 {formatDateTime(conversation.updated_at)}
               </span>
             </span>
             <Badge
               variant={isArchived ? "secondary" : "outline"}
-              className="h-4 shrink-0 px-1.5 text-[10px] font-normal text-muted-foreground"
+              className="h-5 shrink-0 px-1.5 text-xs font-normal text-muted-foreground"
             >
               {isArchived ? "Đã lưu trữ" : "Đang mở"}
             </Badge>
@@ -510,7 +508,7 @@ export function AssistantLogs({
         <Button
           variant="ghost"
           size="sm"
-          className="h-7 self-start gap-1.5 px-2 text-[11px] text-muted-foreground"
+          className="h-7 self-start gap-1.5 px-2 text-xs text-muted-foreground"
           onClick={() => void refetch()}
           disabled={isFetching}
         >

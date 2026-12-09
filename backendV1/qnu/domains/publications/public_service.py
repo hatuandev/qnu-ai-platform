@@ -16,6 +16,8 @@ import secrets
 import time
 import unicodedata
 import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
@@ -70,6 +72,10 @@ from qnu.domains.publications.models import (
     AssistantPublicationQuestion,
     AssistantPublicationStat,
 )
+from qnu.domains.publications.ops_logging import (
+    finish_public_turn_log,
+    start_public_turn_log,
+)
 from qnu.domains.publications.schemas import (
     PublicChatbotInfo,
     PublicChatbotListResponse,
@@ -97,8 +103,6 @@ from qnu.ports.reranker import Reranker
 from qnu.ports.vector_store import VectorStore
 
 UNAVAILABLE_TEXT = "Trợ lý đang tạm ngưng phục vụ. Vui lòng quay lại sau."
-SESSIONS_PER_HOUR = 12
-TURNS_PER_HOUR = 60
 INFO_CACHE_SECONDS = 30
 # Short-lived readiness reuse so a busy public bot does not re-audit the whole
 # collection on every turn; the answer pipeline still re-checks the snapshot.
@@ -184,7 +188,7 @@ def _day_key(publication_id: str, day: date | None = None) -> str:
 
 
 def _question_hash(text: str) -> str:
-    normalized = " ".join(text.casefold().split())
+    normalized = " ".join(unicodedata.normalize("NFC", text or "").casefold().split())
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
@@ -259,6 +263,8 @@ async def _record_unanswered(db: AsyncSession, publication_id: str, question: st
 
 
 async def _rate_limit(bucket: str, limit: int) -> None:
+    if limit <= 0:
+        return
     client = get_redis()
     key = namespaced(f"pubchat:rate:{bucket}")
     count = await client.incr(key)
@@ -279,9 +285,12 @@ local session = cjson.decode(raw)
 if session.publication_id ~= ARGV[1] then return cjson.encode({status='expired'}) end
 local used = tonumber(session.turns or 0)
 local max_turns = tonumber(ARGV[2])
-if used >= max_turns then return cjson.encode({status='limit'}) end
+if max_turns > 0 and used >= max_turns then return cjson.encode({status='limit'}) end
 session.turns = used + 1
 redis.call('SET', KEYS[1], cjson.encode(session), 'EX', tonumber(ARGV[3]))
+if max_turns <= 0 then
+    return cjson.encode({status='ok', unlimited=true})
+end
 return cjson.encode({status='ok', remaining=max_turns - used - 1})
 """
 
@@ -298,15 +307,22 @@ return 1
 """
 
 
-async def _reserve_turn(session_id: str, publication_id: str, max_turns: int, ttl: int) -> int:
-    """Atomically claim one turn before any model cost; return turns remaining.
+async def _reserve_turn(
+    session_id: str, publication_id: str, max_turns: int | None, ttl: int
+) -> int | None:
+    """Atomically claim one turn before any model cost; return turns remaining or None if unlimited.
 
     Check-and-increment runs inside Redis so parallel turns on the same session
     cannot both pass the cap. A failed answer refunds the claim so server errors
     stay free for the visitor.
     """
     raw = await get_redis().eval(
-        _RESERVE_TURN_LUA, 1, namespaced(_session_key(session_id)), publication_id, max_turns, ttl
+        _RESERVE_TURN_LUA,
+        1,
+        namespaced(_session_key(session_id)),
+        publication_id,
+        max_turns or 0,
+        ttl,
     )
     result = json.loads(raw)
     if result["status"] == "expired":
@@ -321,6 +337,8 @@ async def _reserve_turn(session_id: str, publication_id: str, max_turns: int, tt
             code="public_chat_session_limit",
             status_code=429,
         )
+    if result.get("unlimited"):
+        return None
     return int(result["remaining"])
 
 
@@ -371,7 +389,10 @@ async def _readiness(db: AsyncSession, blob: BlobStore, row: AssistantPublicatio
     return report.status
 
 
-def _public_model_label(model_name: str) -> str:
+def _public_model_label(model_name: str, display_name: str | None = None) -> str:
+    custom = (display_name or "").strip()
+    if custom:
+        return custom
     text = (model_name or "").strip()
     if "/" in text:
         short = text.rsplit("/", 1)[-1].strip()
@@ -381,11 +402,21 @@ def _public_model_label(model_name: str) -> str:
 
 
 async def list_public_chat_models(
-    db: AsyncSession, assistant_chat_provider_id: str | None
+    db: AsyncSession,
+    assistant_chat_provider_id: str | None,
+    visible_chat_provider_ids: list[str] | None = None,
 ) -> tuple[list[PublicModelOption], str | None, dict[str, str]]:
     """Return active chat models safe for public display (no provider IDs or endpoints)."""
     providers = await provider_service.list(db, active_only=True)
-    chat_providers = [p for p in providers if "chat" in (p.capabilities or []) and p.model_name]
+    all_chat_providers = [p for p in providers if "chat" in (p.capabilities or []) and p.model_name]
+
+    if visible_chat_provider_ids is not None:
+        order_index = {pid: idx for idx, pid in enumerate(visible_chat_provider_ids)}
+        filtered = [p for p in all_chat_providers if p.id in order_index]
+        filtered.sort(key=lambda p: order_index[p.id])
+        chat_providers = filtered or all_chat_providers
+    else:
+        chat_providers = all_chat_providers
 
     default_provider_id = assistant_chat_provider_id or await catalog_service.system_default_for(
         db, "chat"
@@ -393,17 +424,26 @@ async def list_public_chat_models(
     default_model_name = next(
         (p.model_name for p in chat_providers if p.id == default_provider_id), None
     )
+    if default_model_name is None and visible_chat_provider_ids is not None and chat_providers:
+        default_model_name = chat_providers[0].model_name
 
     model_to_provider: dict[str, str] = {}
+    model_to_display_name: dict[str, str | None] = {}
     for p in chat_providers:
+        custom_name = (getattr(p, "extra_config", None) or {}).get("display_name")
         if p.id == default_provider_id:
             model_to_provider[p.model_name] = p.id
+            model_to_display_name[p.model_name] = custom_name
         else:
-            model_to_provider.setdefault(p.model_name, p.id)
+            if p.model_name not in model_to_provider:
+                model_to_provider[p.model_name] = p.id
+                model_to_display_name[p.model_name] = custom_name
+            elif not model_to_display_name.get(p.model_name) and custom_name:
+                model_to_display_name[p.model_name] = custom_name
     options = [
         PublicModelOption(
             model_name=name,
-            label=_public_model_label(name),
+            label=_public_model_label(name, model_to_display_name.get(name)),
             is_default=name == default_model_name,
         )
         for name in model_to_provider
@@ -417,10 +457,24 @@ async def resolve_public_chat_provider(
     requested_model_name: str | None,
 ) -> tuple[str | None, str | None]:
     """Validate an optional visitor-selected model against active chat providers."""
+    visible_ids = getattr(assistant, "visible_chat_provider_ids", None)
     _, default_model_name, model_to_provider = await list_public_chat_models(
-        db, assistant.chat_provider_id
+        db, assistant.chat_provider_id, visible_ids
     )
     if not requested_model_name:
+        if visible_ids is None and assistant.chat_provider_id is None:
+            return None, default_model_name
+        if assistant.chat_provider_id is None:
+            sys_default = await catalog_service.system_default_for(db, "chat")
+            if sys_default and sys_default in model_to_provider.values():
+                return None, default_model_name
+            if default_model_name and default_model_name in model_to_provider:
+                return model_to_provider[default_model_name], default_model_name
+            return None, default_model_name
+        if assistant.chat_provider_id in model_to_provider.values():
+            return assistant.chat_provider_id, default_model_name
+        if default_model_name and default_model_name in model_to_provider:
+            return model_to_provider[default_model_name], default_model_name
         return assistant.chat_provider_id, default_model_name
     matched_provider_id = model_to_provider.get(requested_model_name)
     if matched_provider_id is None:
@@ -441,10 +495,15 @@ async def info(db: AsyncSession, blob: BlobStore, slug: str) -> PublicChatbotInf
         )
     )
     ast_rev = assistant.revision if assistant is not None else 0
-    cache_key = f"pubchat:info:v3:{row.id}:{row.revision}:{ast_rev}:{int(active)}"
+    cache_key = f"pubchat:info:v4:{row.id}:{row.revision}:{ast_rev}:{int(active)}"
     cached = await get_json(cache_key)
     assistant_provider_id = assistant.chat_provider_id if assistant is not None else None
-    models, default_model_name, _ = await list_public_chat_models(db, assistant_provider_id)
+    visible_ids = (
+        getattr(assistant, "visible_chat_provider_ids", None) if assistant is not None else None
+    )
+    models, default_model_name, _ = await list_public_chat_models(
+        db, assistant_provider_id, visible_ids
+    )
     if cached is not None:
         return PublicChatbotInfo.model_validate(
             {**cached, "models": models, "default_model_name": default_model_name}
@@ -550,8 +609,11 @@ async def create_session(
     row, active = await _publication(db, slug)
     if not active:
         raise Conflict(UNAVAILABLE_TEXT, code="public_chatbot_unavailable")
-    await _rate_limit(f"sessions:{requester}:{row.id}", SESSIONS_PER_HOUR)
-    ttl = get_settings().PUBLIC_CHATBOT_SESSION_TTL_SECONDS
+    settings = get_settings()
+    await _rate_limit(
+        f"sessions:{requester}:{row.id}", settings.PUBLIC_CHATBOT_SESSIONS_PER_HOUR
+    )
+    ttl = settings.PUBLIC_CHATBOT_SESSION_TTL_SECONDS
     session_id = secrets.token_urlsafe(24)
     await set_json(
         _session_key(session_id),
@@ -752,7 +814,7 @@ async def export_public_draft(
 
 def _public_reply(
     result: AnswerResponse,
-    remaining: int,
+    remaining: int | None,
     *,
     model_name: str | None = None,
     document_draft: PublicDocumentDraft | None = None,
@@ -800,6 +862,8 @@ async def turn(
     slug: str,
     req: PublicTurnRequest,
     requester: str,
+    *,
+    on_event: Callable[[dict], Awaitable[None]] | None = None,
 ) -> PublicTurnResponse:
     if req.website and req.website.strip():
         raise AppException(
@@ -810,7 +874,8 @@ async def turn(
     row, active = await _publication(db, slug)
     if not active:
         raise Conflict(UNAVAILABLE_TEXT, code="public_chatbot_unavailable")
-    ttl = get_settings().PUBLIC_CHATBOT_SESSION_TTL_SECONDS
+    settings = get_settings()
+    ttl = settings.PUBLIC_CHATBOT_SESSION_TTL_SECONDS
     session = await get_json(_session_key(req.session_id))
     if not session or session.get("publication_id") != row.id:
         raise AppException(
@@ -819,7 +884,7 @@ async def turn(
             status_code=410,
         )
     prior_turns = int(session.get("turns", 0))
-    if prior_turns >= row.max_turns_per_session:
+    if row.max_turns_per_session is not None and prior_turns >= row.max_turns_per_session:
         raise AppException(
             "Phiên đã đạt giới hạn số câu hỏi. Hãy bắt đầu phiên mới.",
             code="public_chat_session_limit",
@@ -835,13 +900,17 @@ async def turn(
     publication_id = row.id
     day = business_day()
     budget = DailyBudget(namespaced(_day_key(publication_id, day)), row.daily_token_budget)
-    await _rate_limit(f"turns:{requester}:{publication_id}", TURNS_PER_HOUR)
+    await _rate_limit(f"turns:{requester}:{publication_id}", settings.PUBLIC_CHATBOT_TURNS_PER_HOUR)
     await budget.check()
     if await _readiness(db, blob, row) != "ready":
         raise Conflict(UNAVAILABLE_TEXT, code="public_chatbot_unavailable")
     # Claim the turn atomically before spending model tokens; concurrent turns on
     # the same session serialize here instead of both passing the cap.
     remaining = await _reserve_turn(req.session_id, publication_id, row.max_turns_per_session, ttl)
+    ops_turn_id: str | None = None
+    ops_started_at = time.perf_counter()
+    selected_provider_id: str | None = None
+    selected_model_name: str | None = None
     try:
         actor = public_chatbot_actor()
         assistant: Assistant = await get_assistant(db, actor, row.workspace_id, row.assistant_id)
@@ -860,6 +929,16 @@ async def turn(
         )
         # Release any read transaction snapshot/locks before long-running LLM inference.
         await db.commit()
+        ops_turn_id = await start_public_turn_log(
+            db,
+            publication=row,
+            assistant=assistant,
+            collection_ids=collection_ids,
+            session_id=req.session_id,
+            question=req.question,
+            provider_id=selected_provider_id,
+            model_name=selected_model_name,
+        )
         disabled_fmt = disabled_requested_format(req.question, export_formats)
         if disabled_fmt is not None:
             refusal_text = disabled_format_refusal_message(disabled_fmt)
@@ -871,6 +950,18 @@ async def turn(
                 insufficient_turns=0,
                 tokens=0,
                 day=day,
+            )
+            await finish_public_turn_log(
+                db,
+                ops_turn_id,
+                turn_status="completed",
+                answer_status="answered",
+                answer_text=refusal_text,
+                total_tokens=0,
+                elapsed_s=time.perf_counter() - ops_started_at,
+                provider_id=selected_provider_id,
+                model_name=selected_model_name,
+                route="export_disabled",
             )
             await db.commit()
             return PublicTurnResponse(
@@ -954,7 +1045,9 @@ async def turn(
                     max_output_tokens=assistant.max_output_tokens,
                 )
 
-                async def _run_public_completion(call_messages: list[ChatMessage] | None = None):
+                async def _run_public_completion(
+                    call_messages: list[ChatMessage] | None = None, *, is_retry: bool = False
+                ):
                     active_messages = call_messages if call_messages is not None else messages
                     usage = await usage_service.reserve(
                         db,
@@ -977,8 +1070,20 @@ async def turn(
                     except BaseException:
                         await usage_service.settle(db, usage.id, total_tokens=0, failed=True)
                         raise
+                    req_to_send = bind_usage(chat_req, usage.id)
+                    if on_event is not None:
+                        if is_retry:
+                            await on_event({"type": "reset", "stage": "generation"})
+                        else:
+                            await on_event({"type": "stage", "stage": "generation"})
+
+                        async def _stream_pub_token(piece: str) -> None:
+                            if piece:
+                                await on_event({"type": "delta", "text": piece})
+
+                        req_to_send = replace(req_to_send, on_token=_stream_pub_token)
                     try:
-                        res = await chat.complete(active_messages, bind_usage(chat_req, usage.id))
+                        res = await chat.complete(active_messages, req_to_send)
                     except ChatResponseError as exc:
                         await usage_service.settle(
                             db, usage.id, total_tokens=exc.usage_tokens, failed=True
@@ -1028,7 +1133,9 @@ async def turn(
                         if incomplete_pub_preamble
                         else messages
                     )
-                    retry_res = await _run_public_completion(call_messages=retry_pub_messages)
+                    retry_res = await _run_public_completion(
+                        call_messages=retry_pub_messages, is_retry=True
+                    )
                     retry_ans = _parse_pub_reply(retry_res.content)
                     if retry_ans.strip():
                         pub_ans = retry_ans
@@ -1074,6 +1181,18 @@ async def turn(
                 tokens=budget.observed_tokens,
                 day=day,
             )
+            await finish_public_turn_log(
+                db,
+                ops_turn_id,
+                turn_status="completed",
+                answer_status="answered",
+                answer_text=pub_ans,
+                total_tokens=budget.observed_tokens,
+                elapsed_s=time.perf_counter() - ops_started_at,
+                provider_id=selected_provider_id,
+                model_name=selected_model_name,
+                route="smalltalk" if social_only else "direct_chat",
+            )
             await db.commit()
             return PublicTurnResponse(
                 status="answered",
@@ -1116,14 +1235,26 @@ async def turn(
                 collection_ids=collection_ids,
                 public_channel=True,
                 is_follow_up=prior_turns > 0,
+                on_event=on_event,
             )
-    except (Exception, asyncio.CancelledError):
+    except (Exception, asyncio.CancelledError) as exc:
         try:
             await _refund_turn(req.session_id, publication_id, ttl)
         except Exception:
             logger.warning("public_chat_session_refund_failed", publication_id=publication_id)
         try:
             await db.rollback()
+            err_code = exc.code if isinstance(exc, AppException) else "public_chat_turn_failed"
+            await finish_public_turn_log(
+                db,
+                ops_turn_id,
+                turn_status="uncertain" if isinstance(exc, asyncio.CancelledError) else "failed",
+                total_tokens=budget.observed_tokens or None,
+                elapsed_s=time.perf_counter() - ops_started_at,
+                provider_id=selected_provider_id,
+                model_name=selected_model_name,
+                error_code=err_code,
+            )
             await _bump_stats(
                 db, publication_id, error_turns=1, tokens=budget.observed_tokens, day=day
             )
@@ -1173,6 +1304,20 @@ async def turn(
     )
     if insufficient:
         await _record_unanswered(db, row.id, req.question)
+    await finish_public_turn_log(
+        db,
+        ops_turn_id,
+        turn_status="completed",
+        answer_status=result.status,
+        answer_text=answer_override if answer_override is not None else result.answer,
+        message=result.message,
+        sources=[s.model_dump(mode="json") for s in (result.sources or [])],
+        total_tokens=budget.observed_tokens,
+        elapsed_s=time.perf_counter() - ops_started_at,
+        provider_id=selected_provider_id,
+        model_name=selected_model_name,
+        route="rag",
+    )
     await db.commit()
     reply_payload = _public_reply(
         result,

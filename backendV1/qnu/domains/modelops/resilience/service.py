@@ -66,13 +66,34 @@ def read_policy(provider: Provider) -> PolicyResponse:
         )
     return PolicyResponse(
         provider_id=provider.id,
-        status="configured" if saved["identity"] == identity(provider) else "stale",
+        status="configured" if saved.get("identity") == identity(provider) else "stale",
         policy=ResiliencePolicy.model_validate(saved["policy"]),
     )
 
 
-def effective_policy(provider: Provider) -> ResiliencePolicy:
+def effective_policy(provider: Provider, owner: Provider | None = None) -> ResiliencePolicy:
     current = read_policy(provider)
+    parent = read_policy(owner) if owner is not None and owner.id != provider.id else None
+    if current.status == "configured":
+        policy = current.policy
+        if (
+            parent is not None
+            and parent.status == "configured"
+            and policy.daily_reset_schedule == "none"
+            and parent.policy.daily_reset_schedule != "none"
+        ):
+            return policy.model_copy(
+                update={
+                    "daily_reset_schedule": parent.policy.daily_reset_schedule,
+                    "daily_token_limit": parent.policy.daily_token_limit,
+                    "daily_request_limit": parent.policy.daily_request_limit,
+                    "warning_threshold_percent": parent.policy.warning_threshold_percent,
+                    "daily_exhausted_after_429s": parent.policy.daily_exhausted_after_429s,
+                }
+            )
+        return policy
+    if parent is not None and parent.status == "configured":
+        return parent.policy
     return current.policy if current.status != "stale" else ResiliencePolicy()
 
 

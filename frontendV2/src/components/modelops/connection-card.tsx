@@ -56,22 +56,22 @@ export function ConnectionCard({
       <CardHeader className="p-4 pb-3 flex flex-row items-start justify-between space-y-0 gap-3 border-b border-border/50 bg-muted/15">
         <div className="space-y-1 min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
-            <span className="font-semibold text-sm text-foreground truncate">
+            <span className="font-semibold text-base text-foreground truncate">
               {connection.name}
             </span>
             <Badge
               variant="outline"
-              className="text-[10px] h-4.5 px-1.5 font-normal"
+              className="text-xs h-4.5 px-1.5 font-normal"
             >
               {familyMeta.label}
             </Badge>
             {connection.is_active ? (
-              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+              <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-600 dark:text-emerald-400">
                 <span className="size-1.5 rounded-full bg-emerald-500 animate-pulse" />
                 Hoạt động
               </span>
             ) : (
-              <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+              <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
                 <span className="size-1.5 rounded-full bg-muted-foreground/50" />
                 Tắt
               </span>
@@ -163,7 +163,7 @@ export function ConnectionCard({
           </div>
 
           {/* Test Status Indicator */}
-          <div className="flex items-center gap-1.5 text-[11px]">
+          <div className="flex items-center gap-1.5 text-xs">
             {connection.last_probe_status === "success" ? (
               <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-medium">
                 <CheckCircle2 className="size-3.5" />
@@ -183,14 +183,14 @@ export function ConnectionCard({
         {/* Registered Models List */}
         <div className="space-y-1.5">
           <div className="flex items-center justify-between">
-            <span className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider">
+            <span className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
               Mô hình trực thuộc ({models.length})
             </span>
             <Button
               type="button"
               variant="ghost"
               size="sm"
-              className="h-5 px-1.5 text-[11px] gap-1 text-primary hover:text-primary hover:bg-primary/10"
+              className="h-5 px-1.5 text-xs gap-1 text-primary hover:text-primary hover:bg-primary/10"
               onClick={() => onAddModel(connection)}
             >
               <Plus className="size-3" />
@@ -229,7 +229,7 @@ export function ConnectionCard({
                           <Badge
                             key={cap}
                             variant="outline"
-                            className={`text-[9px] h-3.5 px-1 font-normal ${meta?.badgeColor ?? ""}`}
+                            className={`text-xs h-3.5 px-1 font-normal ${meta?.badgeColor ?? ""}`}
                           >
                             {cap.toUpperCase()}
                           </Badge>
@@ -240,7 +240,7 @@ export function ConnectionCard({
 
                   <div className="flex items-center gap-1 shrink-0">
                     {model.token_limits?.context_window_tokens && (
-                      <span className="text-[10px] text-muted-foreground font-mono">
+                      <span className="text-xs text-muted-foreground font-mono">
                         {Math.round(
                           model.token_limits.context_window_tokens / 1000,
                         )}

@@ -45,6 +45,7 @@ export function useAssistantQuery(
       return getAssistant(workspaceId, assistantId, { signal });
     },
     enabled: Boolean(workspaceId && assistantId),
+    refetchOnWindowFocus: true,
   });
 }
 
@@ -58,6 +59,7 @@ export function useAssistantsQuery(workspaceId?: string | null) {
       return listAssistants(workspaceId, { limit: 100 }, { signal });
     },
     enabled: Boolean(workspaceId),
+    refetchOnWindowFocus: true,
   });
 }
 
@@ -122,6 +124,9 @@ export function useUpdateAssistantMutation(workspaceId?: string | null) {
         });
         void queryClient.invalidateQueries({
           queryKey: assistantKeys.readiness(workspaceId, assistant.id),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["v1", "publications"],
         });
       }
     },

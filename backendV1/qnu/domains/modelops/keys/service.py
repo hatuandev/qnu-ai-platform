@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from qnu.domains.identity.actor import AuthActor
 from qnu.domains.modelops.access import require_model_admin
-from qnu.domains.modelops.keys.scope import credential_owner, key_scope
+from qnu.domains.modelops.keys.scope import credential_owner, key_scope_for
 from qnu.domains.modelops.models import Provider, ProviderKey, ProviderKeyAudit
 from qnu.domains.modelops.schemas import KeyCreateRequest, KeyRotateRequest
 from qnu.domains.workspaces.access import actor_ref
@@ -23,8 +23,14 @@ def _new_id(prefix: str) -> str:
 
 
 def mask_secret(secret: str) -> str:
-    """Last four characters only; enough to recognise a key, useless to reuse it."""
+    """Last four characters only; preserves Cloudflare account hint within VARCHAR(16)."""
     cleaned = secret.strip()
+    if ":" in cleaned:
+        account_id, token = (part.strip() for part in cleaned.split(":", 1))
+        if account_id and token:
+            acct_hint = f"..{account_id[-4:]}" if len(account_id) > 4 else account_id
+            tok_hint = f"**{token[-4:]}" if len(token) > 4 else "****"
+            return f"{acct_hint}·{tok_hint}"[:16]
     if len(cleaned) <= 4:
         return "****"
     return f"****{cleaned[-4:]}"
@@ -70,9 +76,10 @@ class KeyService:
         provider = await db.get(Provider, provider_id)
         if provider is None:
             raise EntityNotFound("Không tìm thấy nhà cung cấp.", code="provider_not_found")
+        scope = await key_scope_for(db, provider)
         stmt = (
             select(ProviderKey)
-            .where(key_scope(provider))
+            .where(scope)
             .order_by(ProviderKey.created_at.asc())
         )
         return list((await db.execute(stmt)).scalars().all())

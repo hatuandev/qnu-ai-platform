@@ -68,6 +68,12 @@ class ProviderService:
                 code="provider_capability_mismatch",
                 status_code=422,
             )
+        if req.provider_type == "mistral" and set(req.capabilities) != {"ocr"}:
+            raise AppException(
+                "Mistral OCR chỉ hỗ trợ capability OCR.",
+                code="provider_capability_mismatch",
+                status_code=422,
+            )
         assert_allowed_endpoint(req.base_url, allow_private=True)
         existing = (
             (await db.execute(select(Provider.id).where(Provider.name == req.name)))
@@ -93,6 +99,11 @@ class ProviderService:
             set_capacity(provider, req.token_limits, basis=capacity_basis)
         if req.embedding_dimension is not None:
             set_dimension(provider, req.embedding_dimension, basis=capacity_basis)
+        if req.display_name:
+            provider.extra_config = {
+                **(provider.extra_config or {}),
+                "display_name": req.display_name,
+            }
         if capacity_source:
             provider.extra_config = {
                 **(provider.extra_config or {}),
@@ -145,6 +156,16 @@ class ProviderService:
                 code="provider_capability_mismatch",
                 status_code=422,
             )
+        if (
+            provider.provider_type == "mistral"
+            and req.capabilities is not None
+            and set(req.capabilities) != {"ocr"}
+        ):
+            raise AppException(
+                "Mistral OCR chỉ hỗ trợ capability OCR.",
+                code="provider_capability_mismatch",
+                status_code=422,
+            )
         identity = (provider.base_url.rstrip("/"), provider.model_name)
         if provider.is_connection:
             raise Conflict(
@@ -179,6 +200,13 @@ class ProviderService:
             provider.priority = req.priority
         if req.timeout_seconds is not None:
             provider.timeout_seconds = req.timeout_seconds
+        if "display_name" in req.model_fields_set:
+            extra = dict(provider.extra_config or {})
+            if req.display_name:
+                extra["display_name"] = req.display_name
+            else:
+                extra.pop("display_name", None)
+            provider.extra_config = extra
         if identity != (provider.base_url.rstrip("/"), provider.model_name):
             invalidate_capacity(provider)
         if "token_limits" in req.model_fields_set:
@@ -263,6 +291,17 @@ def provider_payload(provider: Provider) -> dict[str, Any]:
     capacity = read_capacity(provider)
     dimension, dimension_status = read_dimension(provider)
     policy = parse_policy((provider.extra_config or {}).get(EXTRA_CONFIG_KEY))
+    ocr_prompt_sha256: str | None = None
+    if (
+        not provider.is_connection
+        and "ocr" in (provider.capabilities or [])
+        and provider.provider_type not in ("mineru", "mistral")
+    ):
+        from qnu.domains.ocr.config import ocr_contract_hash
+
+        ocr_prompt_sha256 = ocr_contract_hash(
+            provider.provider_type, provider.base_url, provider.model_name
+        )
     return {
         "is_connection": provider.is_connection,
         "parent_id": provider.parent_id,
@@ -271,6 +310,7 @@ def provider_payload(provider: Provider) -> dict[str, Any]:
         "provider_type": provider.provider_type,
         "base_url": provider.base_url,
         "model_name": provider.model_name,
+        "display_name": (provider.extra_config or {}).get("display_name") or None,
         "capabilities": list(provider.capabilities or []),
         "is_active": provider.is_active,
         "priority": provider.priority,
@@ -282,11 +322,12 @@ def provider_payload(provider: Provider) -> dict[str, Any]:
             capability: operational_budget(capacity, capability).model_dump(mode="json")
             for capability in (provider.capabilities or [])
         }
-        if provider.provider_type != "mineru"
+        if provider.provider_type not in ("mineru", "mistral")
         else {},
         "field_sources": getattr(capacity, "field_sources", {}) or {},
         "embedding_dimension": dimension,
         "embedding_dimension_status": dimension_status,
+        "ocr_prompt_sha256": ocr_prompt_sha256,
         "reasoning": policy.public_dict() if policy is not None else None,
         "reasoning_status": policy.status if policy is not None else "not_configured",
         "created_at": provider.created_at,

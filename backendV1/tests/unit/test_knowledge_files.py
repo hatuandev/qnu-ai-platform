@@ -28,9 +28,16 @@ def _docx_bytes() -> bytes:
 
 
 def test_sanitize_strips_directories_and_control_characters() -> None:
+    import unicodedata
+
     assert sanitize_file_name("../../etc/passwd") == "passwd"
     assert sanitize_file_name("C:\\tmp\\Quy chế.docx") == "Quy chế.docx"
     assert sanitize_file_name("  báo\u0000cáo\n.pdf  ") == "báocáo.pdf"
+    nfd_name = unicodedata.normalize("NFD", "Quyết định Trường Đại học.pdf")
+    nfc_name = unicodedata.normalize("NFC", "Quyết định Trường Đại học.pdf")
+    assert nfd_name != nfc_name
+    assert sanitize_file_name(nfd_name) == nfc_name
+    assert detect_stored_file(nfd_name, PDF_BYTES, 10_000).file_name == nfc_name
 
 
 def test_sanitize_rejects_empty_and_dot_names() -> None:

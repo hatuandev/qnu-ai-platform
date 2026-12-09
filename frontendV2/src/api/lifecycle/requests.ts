@@ -18,7 +18,10 @@ export async function createLifecyclePreview(
   return v1Client.post<LifecycleActionReceipt>(
     lifecyclePaths.previews(workspaceId),
     data,
-    options,
+    {
+      ...options,
+      timeoutMs: 120_000,
+    },
   );
 }
 
@@ -34,6 +37,7 @@ export async function commitLifecycleAction(
     {
       idempotencyKey,
       signal: options?.signal,
+      timeoutMs: 120_000,
     },
   );
 }
@@ -46,5 +50,22 @@ export async function getLifecycleAction(
   return v1Client.get<LifecycleActionReceipt>(
     lifecyclePaths.action(workspaceId, actionId),
     options,
+  );
+}
+
+export async function listPendingDeletions(
+  workspaceId: string,
+  params?: { kind?: "collection" | "source"; collectionId?: string | null },
+  options?: { signal?: AbortSignal },
+): Promise<LifecycleActionReceipt[]> {
+  return v1Client.get<LifecycleActionReceipt[]>(
+    lifecyclePaths.deletions(workspaceId),
+    {
+      searchParams: {
+        kind: params?.kind,
+        collection_id: params?.collectionId ?? undefined,
+      },
+      signal: options?.signal,
+    },
   );
 }

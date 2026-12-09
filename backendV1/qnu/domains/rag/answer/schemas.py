@@ -14,7 +14,7 @@ class AnswerRequest(RagPolicy):
     model_config = ConfigDict(extra="forbid")
     question: str = Field(min_length=1, max_length=8000)
     top_k: int = Field(5, strict=True, ge=1, le=20)
-    document_ids: list[str] | None = Field(None, min_length=1, max_length=100)
+    document_ids: list[str] | None = Field(None, min_length=1, max_length=500)
     provider_id: str | None = Field(None, min_length=1, max_length=64)
     max_output_tokens: int | None = Field(None, strict=True, gt=0)
     fact_query: dict | None = Field(default=None)
@@ -48,17 +48,31 @@ class AnswerRequest(RagPolicy):
         return SearchRequest.unique_documents(values)
 
 
+MAX_STATEMENT_EVIDENCE_IDS = 200
+MAX_STATEMENTS = 300
+MAX_LOOKUPS = 500
+MAX_ASSESSMENTS = 50
+
+
+_HTML_TAG_RE = re.compile(
+    r"</?(?:a|b|br|code|div|em|font|h[1-6]|hr|i|img|li|ol|p|pre|script|span|strong|style|"
+    r"sub|sup|table|tbody|td|th|thead|tr|u|ul|iframe|object|embed|svg|form|input|button|"
+    r"details|summary)\b[^>]*>|<!--[\s\S]*?-->",
+    re.IGNORECASE,
+)
+
+
 class Statement(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    text: str = Field(strict=True, min_length=1, max_length=12000)
-    evidence_ids: list[str] = Field(min_length=1, max_length=20)
+    text: str = Field(strict=True, min_length=1, max_length=40000)
+    evidence_ids: list[str] = Field(min_length=1, max_length=MAX_STATEMENT_EVIDENCE_IDS)
 
     @field_validator("text")
     @classmethod
     def nonblank(cls, value: str) -> str:
         if not value.strip() or re.search(
-            r"\[[Ee]\d+\]|\[[^\]]*\]\([^)]+\)|<[/!A-Za-z][^>]*>", value
-        ):
+            r"\[[Ee]\d+\]|\[[^\]]*\]\([^)]+\)", value
+        ) or _HTML_TAG_RE.search(value):
             raise ValueError("Statement phải là text thuần; citation do BE gắn.")
         return value
 
@@ -71,10 +85,10 @@ class CellSelection(BaseModel):
 class ModelAnswer(BaseModel):
     model_config = ConfigDict(extra="forbid")
     status: Literal["answered", "insufficient_evidence"]
-    statements: list[Statement] = Field(max_length=20)
-    lookups: list[CellSelection] = Field(default_factory=list, max_length=20)
-    assessment: list[Requirement] = Field(default_factory=list, max_length=20)
-    message: str | None = Field(default=None, max_length=2000)
+    statements: list[Statement] = Field(max_length=MAX_STATEMENTS)
+    lookups: list[CellSelection] = Field(default_factory=list, max_length=MAX_LOOKUPS)
+    assessment: list[Requirement] = Field(default_factory=list, max_length=MAX_ASSESSMENTS)
+    message: str | None = Field(default=None, max_length=12000)
 
     @field_validator("message")
     @classmethod
@@ -82,8 +96,8 @@ class ModelAnswer(BaseModel):
         if value is None:
             return None
         if not value.strip() or re.search(
-            r"\[[Ee]\d+\]|\[[^\]]*\]\([^)]+\)|<[/!A-Za-z][^>]*>", value
-        ):
+            r"\[[Ee]\d+\]|\[[^\]]*\]\([^)]+\)", value
+        ) or _HTML_TAG_RE.search(value):
             raise ValueError("Message phải là text thuần, không citation hay HTML.")
         return value.strip()
 

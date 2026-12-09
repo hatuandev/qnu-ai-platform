@@ -436,7 +436,7 @@ def test_partially_marked_multitier_header_resolves_full_column_path():
     )
     answer = materialize(draft, [data, header], cells)
     assert answer.statements[0].text == (
-        "A\nCông nghệ,\nsố hóa / An toàn thông tin — "
+        "A Công nghệ, số hóa / An toàn thông tin — "
         "2026 / Mức đạt / Tỷ lệ (%): 93,3"
     )
 

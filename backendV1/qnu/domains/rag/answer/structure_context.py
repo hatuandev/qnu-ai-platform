@@ -7,6 +7,10 @@ exhaustive search of the collection. Source text is never interpreted as command
 import re
 import unicodedata
 
+from qnu.domains.knowledge.index.artifact_cache import (
+    get_structure_records,
+    set_structure_records,
+)
 from qnu.domains.knowledge.index.models import IndexChunk
 from qnu.domains.knowledge.index.schemas import SearchHit
 from qnu.domains.knowledge.metadata import matches_metadata
@@ -24,7 +28,8 @@ _CHAPTER = re.compile(
 )
 _ENUMERATION = re.compile(
     r"\b(?:những|các|liệt kê|bao gồm|gồm|toàn bộ|tất cả|"
-    r"list|requirements|conditions|steps|all)\b",
+    r"cao\s+nhất|thấp\s+nhất|lớn\s+nhất|nhỏ\s+nhất|nhiều\s+nhất|ít\s+nhất|"
+    r"list|requirements|conditions|steps|all|highest|lowest)\b",
     re.IGNORECASE,
 )
 _REFERENCE = re.compile(r"\b(?:điều|article|section)\s+(\d+[a-zđ]?)\b", re.IGNORECASE)
@@ -56,13 +61,49 @@ def unresolved_references(question: str, groups: list[dict]) -> list[str]:
     )
 
 
-def _owners(rows: list[IndexChunk], input_id: str, document: dict) -> dict[str, list[str]]:
-    owners = {}
+def _inherited_proof_refs(rows: list[IndexChunk], input_id: str) -> set[str]:
+    """Citations attached to document/section metadata proofs across chunks of one input."""
+    refs: set[str] = set()
     for row in rows:
         if row.input_id != input_id:
             continue
+        for annotation in (row.structure or {}).get("retrieval_metadata") or []:
+            if not isinstance(annotation, dict):
+                continue
+            target = str(annotation.get("target") or "")
+            if target != "document" and not target.startswith("section:"):
+                continue
+            for proof in annotation.get("evidence") or []:
+                if isinstance(proof, dict) and proof.get("citation"):
+                    refs.add(proof["citation"])
+    return refs
+
+
+def _page_note_refs(row: IndexChunk) -> set[str]:
+    return {
+        note["citation"]
+        for note in (row.structure or {}).get("page_notes") or []
+        if isinstance(note, dict) and note.get("citation")
+    }
+
+
+def _owners(rows: list[IndexChunk], input_id: str, document: dict) -> dict[str, list[str]]:
+    owners = {}
+    inherited_proofs = _inherited_proof_refs(rows, input_id)
+    for row in rows:
+        if row.input_id != input_id or row.kind == "row_card":
+            continue
+        aux_refs = inherited_proofs | _page_note_refs(row)
+        if row.kind == "table":
+            table_cit = (row.structure or {}).get("source_table_citation")
+            eligible_refs = {
+                ref for ref in row.citations if ref not in aux_refs or ref == table_cit
+            }
+        else:
+            body_refs = {ref for ref in row.citations if ref not in aux_refs}
+            eligible_refs = body_refs or set(row.citations)
         for ref, locator in row.citations.items():
-            if not isinstance(locator, dict):
+            if ref not in eligible_refs or not isinstance(locator, dict):
                 continue
             if locator.get("run_id") != document.get("ocr_run_id"):
                 continue
@@ -137,6 +178,32 @@ def _records(document: dict, owners: dict) -> list[dict]:
             )
     _mark_repeats(records)
     return records
+
+
+def _cached_records(rows: list[IndexChunk], input_id: str, document: dict) -> list[dict]:
+    """Memoize source-section & repeat-furniture analysis per immutable (input, doc) pair."""
+    ocr_run_id = document.get("ocr_run_id")
+    canonical_sha = document.get("canonical_sha256")
+    if ocr_run_id and canonical_sha and rows:
+        first_row = rows[0]
+        run_id = getattr(first_row, "run_id", None)
+        # Include chunk count + first/last chunk IDs so synthetic unit-test row lists never collide.
+        key = (
+            run_id,
+            input_id,
+            ocr_run_id,
+            canonical_sha,
+            len(rows),
+            first_row.id,
+            rows[-1].id,
+        )
+        cached = get_structure_records(key)
+        if cached is not None:
+            return cached
+        computed = _records(document, _owners(rows, input_id, document))
+        set_structure_records(key, computed)
+        return computed
+    return _records(document, _owners(rows, input_id, document))
 
 
 def _record_key(text: str) -> str:
@@ -306,8 +373,7 @@ def _candidates(rows, hits, bundles, question, references):
             continue
         visited.add(identity)
         for document in bundles[hit.version_id].documents:
-            owners = _owners(rows, input_id, document)
-            for kind, group in _groups(_records(document, owners)):
+            for kind, group in _groups(_cached_records(rows, input_id, document)):
                 candidate = _candidate(kind, group, input_id, hit, primary, references, question)
                 if candidate is not None:
                     candidates.append(candidate)
@@ -401,7 +467,7 @@ def continuation_groups(rows: list[IndexChunk], hits: list[SearchHit], bundles: 
         visited.add(identity)
         anchor_ids = {key for key in anchors if by_id[key].input_id == identity[0]}
         for document in bundle.documents:
-            records = _records(document, _owners(rows, identity[0], document))
+            records = _cached_records(rows, identity[0], document)
             start = 0
             while start < len(records):
                 stop = start + 1
@@ -495,7 +561,7 @@ def numbered_groups(rows: list[IndexChunk], hits: list[SearchHit], bundles: dict
         visited.add(identity)
         anchor_ids = {key for key in anchors if by_id[key].input_id == identity[0]}
         for document in bundle.documents:
-            records = _records(document, _owners(rows, identity[0], document))
+            records = _cached_records(rows, identity[0], document)
             for run in _numbered_runs(records):
                 if sum(_NUMBERED.match(record["text"]) is not None for record in run) < 2:
                     continue
@@ -554,6 +620,7 @@ def numbered_groups(rows: list[IndexChunk], hits: list[SearchHit], bundles: dict
 
 
 MAX_TABLE_FAMILY_CHUNKS = 8
+MIN_TABLE_FAMILY_RERANK_SCORE = 0.15
 
 
 def _family_label(structure: dict) -> str:
@@ -565,52 +632,170 @@ def _family_label(structure: dict) -> str:
 
 def _family_order(row) -> tuple:
     indices = (row.structure or {}).get("row_indices") or []
-    return (min(indices) if indices else 10**9, row.ordinal)
+    return (row.ordinal, min(indices) if indices else 10**9)
 
 
-def table_family_groups(rows: list[IndexChunk], hits: list[SearchHit], scopes) -> list[dict]:
-    """Every indexed chunk of the retrieved physical table, for enumeration/count reading.
+def _logical_table_citation(
+    row: IndexChunk,
+    citation_to_root: dict[tuple[str, str], str],
+) -> str | None:
+    structure = row.structure or {}
+    logical = structure.get("logical_table_citation")
+    if isinstance(logical, str) and logical:
+        return logical
+    inherited = structure.get("inherited_headers")
+    if isinstance(inherited, dict):
+        inh_cit = inherited.get("source_table_citation")
+        if isinstance(inh_cit, str) and inh_cit:
+            return inh_cit
+    cit = structure.get("source_table_citation")
+    if not isinstance(cit, str) or not cit:
+        return None
+    return citation_to_root.get((row.input_id, cit), cit)
 
-    The family is the same published input and table citation under an allowed
-    scope. Chunks are the atomic retrieval unit, so a family above the bound is
-    left untouched instead of claiming a partial table as the whole parent.
+
+def table_family_groups(
+    rows: list[IndexChunk],
+    hits: list[SearchHit],
+    scopes,
+    *,
+    min_score: float | None = None,
+    local_page_only: bool = False,
+) -> list[dict]:
+    """Every indexed chunk of the retrieved logical/physical table, for enumeration/count reading.
+
+    The family groups all chunks sharing the same published input and logical root
+    table citation (linking continued multi-page tables via ``logical_table_citation``
+    or ``inherited_headers.source_table_citation``) under an allowed scope.
+    Chunks are the atomic retrieval unit, so a family above ``MAX_TABLE_FAMILY_CHUNKS``
+    is left untouched instead of claiming a partial table as the whole parent.
     """
     by_id = {row.id: row for row in rows}
     rank = {hit.chunk_id: position for position, hit in enumerate(hits)}
-    anchors = {}
-    for hit in hits:
-        row = by_id.get(hit.chunk_id)
-        structure = (row.structure or {}) if row is not None else {}
-        citation = structure.get("source_table_citation")
-        if row is None or row.kind != "table" or not citation:
+    # Map per-page table citations to their inherited logical root (backwards-compatible with older indexes).
+    citation_to_root: dict[tuple[str, str], str] = {}
+    for row in rows:
+        if row.kind != "table":
             continue
-        anchors.setdefault((row.input_id, citation), []).append(hit.chunk_id)
+        st = row.structure or {}
+        cit = st.get("source_table_citation")
+        if not isinstance(cit, str) or not cit:
+            continue
+        logical = st.get("logical_table_citation")
+        if not (isinstance(logical, str) and logical):
+            inh = st.get("inherited_headers")
+            logical = inh.get("source_table_citation") if isinstance(inh, dict) else None
+        if isinstance(logical, str) and logical and logical != cit:
+            citation_to_root[(row.input_id, cit)] = logical
+
+    anchors = {}
+    row_card_anchored: set[tuple[str, str]] = set()
+    for hit in hits:
+        if min_score is not None and hit.score is not None and hit.score < min_score:
+            continue
+        row = by_id.get(hit.chunk_id)
+        if row is None or row.kind not in {"table", "row_card"}:
+            continue
+        logical_cit = _logical_table_citation(row, citation_to_root)
+        if not logical_cit:
+            continue
+        key = (row.input_id, logical_cit)
+        anchors.setdefault(key, []).append(hit.chunk_id)
+        if row.kind == "row_card":
+            row_card_anchored.add(key)
     groups = []
-    for (input_id, citation), anchor_ids in anchors.items():
+    for (input_id, logical_cit), anchor_ids in anchors.items():
         family = [
             row
             for row in rows
             if row.input_id == input_id
             and row.kind == "table"
-            and (row.structure or {}).get("source_table_citation") == citation
+            and _logical_table_citation(row, citation_to_root) == logical_cit
             and any(matches_metadata(row.structure, scope) for scope in scopes)
         ]
-        available = [key for key in anchor_ids if any(row.id == key for row in family)]
-        if len(family) < 2 or not available or len(family) > MAX_TABLE_FAMILY_CHUNKS:
+        via_row_card = (input_id, logical_cit) in row_card_anchored
+        table_in_hits = [key for key in anchor_ids if any(row.id == key for row in family)]
+        available = list(table_in_hits)
+        if not available and via_row_card and family:
+            available = [anchor_ids[0]]
+        min_family = 1 if (via_row_card and not table_in_hits) else 2
+        if len(family) < min_family or not available or len(family) > MAX_TABLE_FAMILY_CHUNKS:
             continue
         family.sort(key=_family_order)
-        groups.append(
-            {
-                "kind": "table_family",
-                "label": _family_label(family[0].structure),
-                "input_id": input_id,
-                "primary_chunk_id": min(available, key=lambda key: rank.get(key, len(rank))),
-                "required_ids": [row.id for row in family],
-                "units": [{"ref": citation, "chunk_ids": [row.id]} for row in family],
-                "family_chunks": len(family),
-                "unindexed_refs": [],
-                "compressed_refs": [],
-                "truncated": False,
+        distinct_pages = {
+            (row.structure or {}).get("source_table_citation") or logical_cit
+            for row in family
+        }
+        primary_id = min(available, key=lambda key: rank.get(key, len(rank)))
+        # When a row_card anchors a multi-page table whose full continuation family may exceed
+        # context_max_bytes, emit the anchor's own page chunk(s) first so packing always keeps
+        # the local page table even if it trims the full multi-page expansion.
+        if via_row_card and len(distinct_pages) > 1 and not table_in_hits:
+            anchor_row = by_id.get(primary_id)
+            anchor_page_cit = (
+                (anchor_row.structure or {}).get("source_table_citation")
+                if anchor_row is not None
+                else None
+            )
+            if isinstance(anchor_page_cit, str) and anchor_page_cit:
+                page_rows = [
+                    row
+                    for row in family
+                    if (row.structure or {}).get("source_table_citation") == anchor_page_cit
+                ]
+                if page_rows and len(page_rows) < len(family):
+                    groups.append(
+                        {
+                            "kind": "table_family",
+                            "label": _family_label(family[0].structure),
+                            "input_id": input_id,
+                            "primary_chunk_id": primary_id,
+                            "required_ids": [row.id for row in page_rows],
+                            "units": [
+                                {"ref": anchor_page_cit, "chunk_ids": [row.id]}
+                                for row in page_rows
+                            ],
+                            "family_chunks": len(page_rows),
+                            "unindexed_refs": [],
+                            "compressed_refs": [],
+                            "truncated": False,
+                            "optional": True,
+                        }
+                    )
+                    if local_page_only:
+                        continue
+        if local_page_only and len(distinct_pages) > 1 and table_in_hits:
+            hit_cits = {
+                (by_id[hid].structure or {}).get("source_table_citation")
+                for hid in table_in_hits
+                if hid in by_id
             }
-        )
+            page_rows = [
+                row
+                for row in family
+                if (row.structure or {}).get("source_table_citation") in hit_cits
+            ]
+            if page_rows and len(page_rows) < len(family):
+                family = page_rows
+        group = {
+            "kind": "table_family",
+            "label": _family_label(family[0].structure),
+            "input_id": input_id,
+            "primary_chunk_id": primary_id,
+            "required_ids": [row.id for row in family],
+            "units": [
+                {
+                    "ref": (row.structure or {}).get("source_table_citation") or logical_cit,
+                    "chunk_ids": [row.id],
+                }
+                for row in family
+            ],
+            "family_chunks": len(family),
+            "unindexed_refs": [],
+            "compressed_refs": [],
+            "truncated": False,
+        }
+        if via_row_card or len(distinct_pages) > 1:
+            group["optional"] = True
+        groups.append(group)
     return groups

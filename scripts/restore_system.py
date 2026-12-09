@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified PostgreSQL and Qdrant Snapshot Recovery / Restore Tool for QNU AI Platform.
+"""Unified PostgreSQL, MinIO/S3, and Qdrant Snapshot Recovery / Restore Tool for QNU AI Platform.
 
 Complies with AGENTS.md:
 - Strictly verifies backup integrity (manifest, sizes, SHA-256) prior to any restore action.
@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import io
 import json
 import os
@@ -34,8 +35,11 @@ for p in [SCRIPTS_DIR, ROOT, BACKEND_DIR]:
         sys.path.insert(0, str(p))
 
 from backup_system import (
+    _validate_object_key,
+    build_minio_client,
     load_env_defaults,
     qdrant_headers,
+    resolve_minio_config,
     resolve_qdrant_api_key,
     verify_backup,
 )
@@ -273,11 +277,238 @@ async def restore_qdrant_snapshots(
     return results
 
 
+def compute_qdrant_target_hash(qdrant_url: str) -> str:
+    """Match QdrantVectorStore.target_hash: SHA-256 of QDRANT_URL without trailing slash."""
+    return hashlib.sha256(qdrant_url.rstrip("/").encode("utf-8")).hexdigest()
+
+
+def restore_minio_bucket(
+    minio_cfg: dict[str, str],
+    backup_dir: Path,
+    item: dict[str, Any],
+    *,
+    overwrite: bool = False,
+    client: Any | None = None,
+) -> dict[str, Any]:
+    """Restore objects from a MinIO tar backup into the target MinIO/S3 bucket.
+
+    By default skips objects that already exist in the target bucket with identical size
+    and ETag so cross-environment syncs only upload new or changed files.
+    """
+    tar_path = backup_dir / item["path"]
+    if not tar_path.is_file():
+        raise FileNotFoundError(f"Missing MinIO backup archive: {tar_path}")
+
+    meta_by_key: dict[str, dict[str, Any]] = {}
+    manifest_rel = item.get("manifest_path")
+    if manifest_rel:
+        meta_path = backup_dir / manifest_rel
+        if meta_path.is_file():
+            meta_doc = json.loads(meta_path.read_text(encoding="utf-8"))
+            for obj in meta_doc.get("objects") or []:
+                if isinstance(obj, dict) and obj.get("key"):
+                    meta_by_key[str(obj["key"])] = obj
+
+    bucket = minio_cfg["bucket"]
+    s3 = client or build_minio_client(minio_cfg)
+
+    try:
+        s3.head_bucket(Bucket=bucket)
+    except Exception:
+        s3.create_bucket(Bucket=bucket)
+
+    existing: dict[str, tuple[int, str]] = {}
+    if not overwrite:
+        paginator = s3.get_paginator("list_objects_v2")
+        for page in paginator.paginate(Bucket=bucket):
+            for entry in page.get("Contents", []):
+                existing[entry["Key"]] = (
+                    int(entry.get("Size", 0)),
+                    str(entry.get("ETag") or "").strip('"'),
+                )
+
+    uploaded = 0
+    skipped = 0
+    uploaded_bytes = 0
+    processed = 0
+
+    with tarfile.open(tar_path, "r:") as tar:
+        for member in tar:
+            if not member.isfile():
+                continue
+            key = _validate_object_key(member.name)
+            meta = meta_by_key.get(key) or {}
+            expected_etag = str(meta.get("etag") or "").strip('"')
+            content_type = str(meta.get("content_type") or "application/octet-stream")
+
+            processed += 1
+            if (
+                not overwrite
+                and expected_etag
+                and existing.get(key) == (int(member.size), expected_etag)
+            ):
+                skipped += 1
+            else:
+                extracted = tar.extractfile(member)
+                if extracted is None:
+                    continue
+                try:
+                    s3.upload_fileobj(
+                        extracted,
+                        bucket,
+                        key,
+                        ExtraArgs={"ContentType": content_type},
+                    )
+                finally:
+                    extracted.close()
+                uploaded += 1
+                uploaded_bytes += int(member.size)
+
+            if processed % 500 == 0:
+                print(
+                    f"  -> MinIO restore progress: {processed:,} checked "
+                    f"({uploaded:,} uploaded, {skipped:,} unchanged skipped)..."
+                )
+
+    return {
+        "bucket": bucket,
+        "status": "restored",
+        "uploaded_objects": uploaded,
+        "skipped_objects": skipped,
+        "uploaded_bytes": uploaded_bytes,
+    }
+
+
+def _canonical_json_bytes(value: Any) -> bytes:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode(
+        "utf-8"
+    )
+
+
+def _default_blob_store():
+    from qnu.adapters.storage.local import LocalBlobStore
+    from qnu.adapters.storage.s3 import S3BlobStore
+    from qnu.platform.config import get_settings
+
+    settings = get_settings()
+    if settings.STORAGE_DRIVER == "s3":
+        return S3BlobStore(settings)
+    return LocalBlobStore(settings.LOCAL_STORAGE_PATH)
+
+
+async def reconcile_restored_vector_target_hashes(
+    db_dsn: str,
+    qdrant_url: str,
+    restored_collections: list[str],
+    *,
+    blob_store: Any | None = None,
+) -> dict[str, Any]:
+    """Reconcile kb_index_runs.config['vector_target_hash'] AND sealed index manifests
+    for verified restored Qdrant collections.
+    """
+    collections = [c for c in dict.fromkeys(restored_collections) if c]
+    target_hash = compute_qdrant_target_hash(qdrant_url)
+    if not collections:
+        return {"target_hash": target_hash, "updated_runs": 0, "run_ids": []}
+
+    import asyncpg
+
+    raw_dsn = db_dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
+    conn = await asyncpg.connect(raw_dsn)
+    created_blob = False
+    try:
+        has_table = await conn.fetchval("SELECT to_regclass('public.kb_index_runs')")
+        if not has_table:
+            return {"target_hash": target_hash, "updated_runs": 0, "run_ids": []}
+
+        rows = await conn.fetch(
+            """
+            SELECT id, workspace_id, vector_collection, config, manifest_key, manifest_sha256
+            FROM kb_index_runs
+            WHERE vector_collection = ANY($1::text[])
+            """,
+            collections,
+        )
+        updated_ids: list[str] = []
+        for row in rows:
+            run_id = row["id"]
+            workspace_id = row["workspace_id"]
+            raw_cfg = row["config"]
+            cfg = json.loads(raw_cfg) if isinstance(raw_cfg, str) else dict(raw_cfg or {})
+            manifest_key = row["manifest_key"]
+            manifest_sha256 = row["manifest_sha256"]
+
+            new_manifest_key = manifest_key
+            new_manifest_sha256 = manifest_sha256
+            needs_update = cfg.get("vector_target_hash") != target_hash
+
+            if manifest_key and manifest_sha256:
+                if blob_store is None:
+                    blob_store = _default_blob_store()
+                    created_blob = True
+                payload = await blob_store.get_bytes(manifest_key)
+                if hashlib.sha256(payload).hexdigest() != manifest_sha256:
+                    raise ValueError(
+                        f"Index manifest checksum mismatch for run {run_id}; refusing to re-seal."
+                    )
+                manifest = json.loads(payload)
+                manifest_cfg = dict(manifest.get("config") or {})
+                if manifest_cfg.get("vector_target_hash") != target_hash or needs_update:
+                    cfg["vector_target_hash"] = target_hash
+                    manifest_cfg["vector_target_hash"] = target_hash
+                    manifest["config"] = manifest_cfg
+                    new_payload = _canonical_json_bytes(manifest)
+                    new_manifest_sha256 = hashlib.sha256(new_payload).hexdigest()
+                    new_manifest_key = (
+                        f"v1/workspaces/{workspace_id}/index/{run_id}/manifest/"
+                        f"{new_manifest_sha256}.json"
+                    )
+                    await blob_store.put_bytes(
+                        new_manifest_key, new_payload, "application/json"
+                    )
+                    needs_update = True
+            elif needs_update:
+                cfg["vector_target_hash"] = target_hash
+
+            if not needs_update:
+                continue
+
+            await conn.execute(
+                """
+                UPDATE kb_index_runs
+                SET config = $1::jsonb,
+                    manifest_key = $2,
+                    manifest_sha256 = $3
+                WHERE id = $4
+                """,
+                json.dumps(cfg, ensure_ascii=False),
+                new_manifest_key,
+                new_manifest_sha256,
+                run_id,
+            )
+            updated_ids.append(run_id)
+
+        return {
+            "target_hash": target_hash,
+            "updated_runs": len(updated_ids),
+            "run_ids": updated_ids,
+        }
+    finally:
+        await conn.close()
+        if created_blob and blob_store is not None:
+            close = getattr(blob_store, "close", None)
+            if callable(close):
+                res = close()
+                if asyncio.iscoroutine(res):
+                    await res
+
+
 async def run_restore(
     backup_dir: Path,
     target: str = "all",
     verify_only: bool = False,
     confirm_restore: bool = False,
+    minio_overwrite: bool = False,
 ) -> dict[str, Any]:
     """Execute validation and restoration from a verified backup folder."""
     print(f"=== QNU AI Platform · System Recovery [{backup_dir.name}] ===")
@@ -306,6 +537,7 @@ async def run_restore(
         or "http://127.0.0.1:6333"
     )
     qdrant_api_key = resolve_qdrant_api_key(env)
+    minio_cfg = resolve_minio_config(env)
 
     if verify_only:
         print("\n--- Dry Run: Verify-Only Mode ---")
@@ -322,9 +554,12 @@ async def run_restore(
 
     restore_results: dict[str, Any] = {"status": "completed", "targets": {}}
 
-    # Pre-flight Qdrant connectivity check before mutating PostgreSQL when restoring both
+    # Pre-flight connectivity checks before mutating PostgreSQL when restoring all targets
     qdrant_items = [
         i for i in manifest.get("items", []) if i.get("kind") == "qdrant"
+    ]
+    minio_items = [
+        i for i in manifest.get("items", []) if i.get("kind") == "minio"
     ]
     if target == "all" and qdrant_items:
         import httpx
@@ -338,6 +573,15 @@ async def run_restore(
                     f"Qdrant pre-flight check failed ({health_resp.status_code}); "
                     "aborting before PostgreSQL mutation to prevent split-brain state."
                 )
+    if target == "all" and minio_items and minio_cfg["storage_driver"] == "s3":
+        try:
+            s3_probe = build_minio_client(minio_cfg)
+            await asyncio.to_thread(s3_probe.list_buckets)
+        except Exception as exc:
+            raise RuntimeError(
+                f"MinIO/S3 pre-flight check failed ({exc}); "
+                "aborting before PostgreSQL mutation to prevent split-brain state."
+            ) from exc
 
     # 2. PostgreSQL Restore
     pg_restored = False
@@ -370,9 +614,42 @@ async def run_restore(
             restore_results["targets"]["postgres"] = res
             pg_restored = True
 
-    # 3. Qdrant Restore
+    # 3. MinIO / S3 Restore (runs before Qdrant reconciliation so sealed manifests exist on target S3)
+    if target in {"all", "minio"}:
+        print("\n--- 3. Restoring MinIO / S3 Bucket ---")
+        if not minio_items:
+            print("  No MinIO backup entries found in manifest.")
+        elif minio_cfg["storage_driver"] != "s3":
+            if target == "minio":
+                raise RuntimeError(
+                    f"STORAGE_DRIVER is '{minio_cfg['storage_driver']}', not 's3'; "
+                    "cannot run --target minio."
+                )
+            print(
+                f"  [INFO] STORAGE_DRIVER={minio_cfg['storage_driver']}; skipping MinIO/S3 restore."
+            )
+        else:
+            minio_results: list[dict[str, Any]] = []
+            for m_item in minio_items:
+                res_m = await asyncio.to_thread(
+                    restore_minio_bucket,
+                    minio_cfg,
+                    backup_dir,
+                    m_item,
+                    overwrite=minio_overwrite,
+                )
+                minio_results.append(res_m)
+                print(
+                    f"[OK] MinIO restored ({res_m['bucket']}): "
+                    f"{res_m['uploaded_objects']:,} uploaded "
+                    f"({res_m['uploaded_bytes'] / 1024 / 1024:.1f} MB), "
+                    f"{res_m['skipped_objects']:,} unchanged skipped."
+                )
+            restore_results["targets"]["minio"] = minio_results
+
+    # 4. Qdrant Restore
     if target in {"all", "qdrant"}:
-        print("\n--- 3. Restoring Qdrant Vector Collections ---")
+        print("\n--- 4. Restoring Qdrant Vector Collections ---")
         if not qdrant_items:
             print("  No Qdrant backup entries found in manifest.")
         else:
@@ -390,13 +667,37 @@ async def run_restore(
             restore_results["targets"]["qdrant"] = res_q
             print(f"[OK] Qdrant restored: {len(res_q)} collections.")
 
+            restored_cols = [
+                str(r["collection"])
+                for r in res_q
+                if r.get("status") == "restored" and r.get("collection")
+            ]
+            if restored_cols:
+                try:
+                    reconciled = await reconcile_restored_vector_target_hashes(
+                        db_dsn, qdrant_url, restored_cols
+                    )
+                    restore_results["targets"]["vector_target_hash_reconcile"] = reconciled
+                    if reconciled["updated_runs"]:
+                        print(
+                            f"[OK] Reconciled vector_target_hash for "
+                            f"{reconciled['updated_runs']} index run(s) to target Qdrant URL."
+                        )
+                except Exception as exc:
+                    if target == "all":
+                        raise
+                    print(
+                        f"  [WARN] Skipped vector_target_hash reconciliation "
+                        f"(PostgreSQL unavailable): {exc}"
+                    )
+
     print("\n=== RESTORATION COMPLETED SUCCESSFULLY ===")
     return restore_results
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Unified PostgreSQL and Qdrant Restore Tool for QNU AI Platform"
+        description="Unified PostgreSQL, MinIO/S3, and Qdrant Restore Tool for QNU AI Platform"
     )
     parser.add_argument(
         "backup_dir",
@@ -405,7 +706,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--target",
-        choices=["all", "postgres", "qdrant"],
+        choices=["all", "postgres", "qdrant", "minio"],
         default="all",
         help="Subsystem to restore (default: all)",
     )
@@ -419,6 +720,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Mandatory confirmation flag to perform destructive restore",
     )
+    parser.add_argument(
+        "--minio-overwrite",
+        action="store_true",
+        help="Force overwrite existing MinIO objects even when size and ETag already match",
+    )
 
     args = parser.parse_args(argv)
 
@@ -429,6 +735,7 @@ def main(argv: list[str] | None = None) -> int:
                 target=args.target,
                 verify_only=args.verify_only,
                 confirm_restore=args.confirm_restore,
+                minio_overwrite=args.minio_overwrite,
             )
         )
         return 0

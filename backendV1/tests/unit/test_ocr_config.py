@@ -17,7 +17,7 @@ from qnu.platform.errors import AppException
 
 BASE = ProcessingConfig(
     dpi=144,
-    max_pages=300,
+    max_pages=1000,
     max_page_bytes=8 * 1024 * 1024,
     max_output_tokens=8192,
     prompt_version="nemotron-parse/v1",

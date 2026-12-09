@@ -24,6 +24,7 @@ import json
 import uuid
 from dataclasses import dataclass
 from datetime import timedelta
+from time import monotonic
 
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -52,19 +53,30 @@ from qnu.domains.ocr.artifacts.validate import validate_document
 from qnu.domains.ocr.budget import page_request_budget
 from qnu.domains.ocr.config import (
     LEGACY_MARKDOWN_VERSION,
-    OCR_PROMPT,
     SUPPORTED_PROCESSING_EXTENSIONS,
     ProcessingConfig,
     config_from_run,
     ocr_contract_hash,
+    ocr_prompt_for,
 )
 from qnu.domains.ocr.errors import is_uncertain
 from qnu.domains.ocr.ids import new_id
 from qnu.domains.ocr.layout import parse_page
 from qnu.domains.ocr.lease import LeaseLost, assert_claim, commit_owned, heartbeat
 from qnu.domains.ocr.models import OcrProcessingRun, OcrRunArtifact, OcrRunPage, utcnow
+from qnu.domains.ocr.page_analysis import (
+    SPARSE_ROTATED_MAX_CHECK_CHARS,
+    classify_empty_page,
+    is_better_rotated_candidate,
+    is_sparse_rotated_page,
+    non_figure_char_count,
+    rotate_png_bytes,
+    text_quality_score,
+    unrotate_layout,
+)
 from qnu.domains.ocr.telemetry import observe_stage
 from qnu.domains.ocr.warnings import normalize_failures
+from qnu.domains.operations.jobs.live_logs import emit_job_log
 from qnu.domains.workspaces.access import resolve_workspace_access
 from qnu.platform.config import get_settings
 from qnu.platform.errors import AppException, DependencyUnavailable
@@ -78,6 +90,22 @@ from qnu.ports.provider_execution import ProviderExecution
 logger = get_logger(__name__)
 
 RETRYABLE_CODES = frozenset({"storage_unavailable", "queue_unavailable", "dependency_unavailable"})
+FALLBACKABLE_OCR_CODES = frozenset(
+    {
+        "ocr_provider_unreachable",
+        "ocr_provider_unavailable",
+        "ocr_provider_timeout",
+        "ocr_provider_rate_limited",
+        "ocr_provider_auth_failed",
+        "ocr_provider_rejected",
+        "ocr_credentials_missing",
+        "ocr_credentials_unreadable",
+        "provider_keys_unavailable",
+        "model_capacity_required",
+        "model_input_budget_unknown",
+        "model_token_limits_stale",
+    }
+)
 ARTIFACT_CONTENT_TYPES = {
     "provider_document": "application/zip",
     "native_page": "application/json",
@@ -121,11 +149,17 @@ def job_id_for(run_id: str, attempt: int) -> str:
     return f"qnu:v1:ocr:{run_id}:{attempt}"
 
 
-def _raw_text(payload: bytes) -> str:
+def _raw_text(payload: bytes, model_name: str = "") -> str:
     """Read back the stored provider text; a damaged artifact is never silently skipped."""
     try:
         data = json.loads(payload)
-        content = data["choices"][0]["message"]["content"]
+        if isinstance(data, dict) and "choices" not in data and isinstance(data.get("result"), dict):
+            from qnu.adapters.providers.nemotron import extract_cloudflare_moondream_text
+
+            return extract_cloudflare_moondream_text(data)
+        from qnu.adapters.providers.nemotron import extract_openai_ocr_text
+
+        content = extract_openai_ocr_text(data, model_name)
     except (ValueError, KeyError, IndexError, TypeError) as exc:
         raise AppException(
             "Raw response đã lưu không đọc được.", code="raw_response_invalid", status_code=502
@@ -438,7 +472,8 @@ async def _execute_claimed(
             run.provider_id != runtime.provider_id
             or not pinned
             or pinned.get("configuration_hash") != runtime.configuration_hash
-            or (run.config or {}).get("prompt_sha256") != ocr_contract_hash(runtime.provider_type)
+            or (run.config or {}).get("prompt_sha256")
+            != ocr_contract_hash(runtime.provider_type, runtime.base_url, runtime.model_name)
         ):
             raise AppException(
                 "Provider OCR đã thay đổi so với lúc bắt đầu run.",
@@ -450,7 +485,9 @@ async def _execute_claimed(
             run.provider_id = runtime.provider_id
             payload = dict(run.config or {})
             payload["provider"] = runtime.public_dict()
-            payload["prompt_sha256"] = ocr_contract_hash(runtime.provider_type)
+            payload["prompt_sha256"] = ocr_contract_hash(
+                runtime.provider_type, runtime.base_url, runtime.model_name
+            )
             run.config = payload
             await commit_owned(db, run)
 
@@ -475,6 +512,15 @@ async def _execute_claimed(
         observation.byte_count = len(payload_bytes)
         observation.sha256 = scope.sha256
 
+    ext_label = (scope.extension or "").lstrip(".").upper() or "FILE"
+    await emit_job_log(
+        "ocr",
+        run.id,
+        f"Đã tải tệp nguồn ({ext_label}, {len(payload_bytes) / 1024:.1f} KB) · Đang dựng ảnh trang (DPI {config.dpi})...",
+        step="load_source",
+        meta={"format": ext_label, "byte_size": len(payload_bytes)},
+    )
+
     if scope.extension in {".docx", ".xlsx"}:
         raise AppException(
             f"Luồng {scope.extension.upper()} đã đổi sang đọc trực tiếp. Hãy tạo lượt bóc tách mới.",
@@ -488,22 +534,179 @@ async def _execute_claimed(
         )
         observation.item_count = len(rendered.pages)
     await _persist_render(db, blob_store, run, rendered)
+    await emit_job_log(
+        "ocr",
+        run.id,
+        f"Đã dựng xong {len(rendered.pages)} trang · Bắt đầu OCR bằng {runtime.model_name}...",
+        step="render",
+        meta={
+            "pages_total": len(rendered.pages),
+            "provider_id": runtime.provider_id,
+            "model_name": runtime.model_name,
+        },
+    )
 
     rows = await _sync_pages(db, run, rendered)
-    await _ocr_pages(
-        db,
-        blob_store,
-        run,
-        actor,
-        runtime,
-        config,
-        rendered,
-        rows,
-        settings,
-        engine,
-        pdf=payload_bytes if scope.extension == ".pdf" else rendered.fixed_layout_pdf,
-    )
+
+    async def _run_ocr_target(target_runtime: OcrRuntime) -> None:
+        await _ocr_pages(
+            db,
+            blob_store,
+            run,
+            actor,
+            target_runtime,
+            config,
+            rendered,
+            rows,
+            settings,
+            engine,
+            pdf=payload_bytes if scope.extension == ".pdf" else rendered.fixed_layout_pdf,
+        )
+
+    runtime = await run_ocr_with_fallback(db, run, runtime, rows, _run_ocr_target)
     return await _assemble(db, blob_store, run, runtime, config, rendered)
+
+
+async def _configured_ocr_fallbacks(db: AsyncSession, primary_id: str) -> list[str]:
+    from qnu.domains.modelops.models import Provider
+    from qnu.domains.modelops.resilience.service import effective_policy
+
+    primary = await db.get(Provider, primary_id)
+    if primary is None:
+        return []
+    return list(effective_policy(primary).fallbacks.get("ocr", []))
+
+
+def _can_fallback_before_progress(run: OcrProcessingRun, rows: dict[int, OcrRunPage]) -> bool:
+    if (run.config or {}).get("provider_requested") is not None:
+        return False
+    if (run.config or {}).get("mineru_task"):
+        return False
+    return not any(
+        row.status == "uncertain" or (row.status == "completed" and row.raw_key is not None)
+        for row in rows.values()
+    )
+
+
+def _page_level_fallback_reason(rows: dict[int, OcrRunPage]) -> str | None:
+    failed_ocr = [
+        row
+        for row in rows.values()
+        if row.status == "failed" and (row.attempts > 0 or row.error_code is not None)
+    ]
+    if not failed_ocr:
+        return None
+    if any(
+        row.error_code not in FALLBACKABLE_OCR_CODES or (row.usage_tokens or 0) > 0
+        for row in failed_ocr
+    ):
+        return None
+    return failed_ocr[0].error_code
+
+
+async def _reset_failed_ocr_pages(
+    db: AsyncSession, run: OcrProcessingRun, rows: dict[int, OcrRunPage]
+) -> None:
+    for row in rows.values():
+        if row.status == "failed":
+            row.status = "pending"
+            row.error_code = None
+            row.text = None
+            row.blocks_count = 0
+            row.has_tables = False
+            row.raw_key = None
+            row.raw_sha256 = None
+            row.usage_tokens = None
+            row.attempts = 0
+    _refresh_page_counters(run, rows)
+
+
+async def run_ocr_with_fallback(
+    db: AsyncSession,
+    run: OcrProcessingRun,
+    runtime: OcrRuntime,
+    rows: dict[int, OcrRunPage],
+    execute_fn,
+) -> OcrRuntime:
+    """Switch to configured backup OCR models before any OCR page commits or becomes uncertain."""
+    candidates = await _configured_ocr_fallbacks(db, runtime.provider_id)
+    tried = {runtime.provider_id}
+    current = runtime
+    while True:
+        failure_code: str | None = None
+        raised: AppException | None = None
+        try:
+            await execute_fn(current)
+            failure_code = _page_level_fallback_reason(rows)
+            if failure_code is None:
+                return current
+        except AppException as exc:
+            raised = exc
+            failure_code = exc.code if not is_uncertain(exc.code) else None
+
+        if (
+            failure_code not in FALLBACKABLE_OCR_CODES
+            or not _can_fallback_before_progress(run, rows)
+        ):
+            if raised is not None:
+                raise raised
+            return current
+
+        next_runtime: OcrRuntime | None = None
+        for candidate_id in candidates:
+            if candidate_id in tried:
+                continue
+            tried.add(candidate_id)
+            try:
+                next_runtime = await resolve_ocr_runtime(db, run.workspace_id, candidate_id)
+                break
+            except AppException:
+                continue
+
+        if next_runtime is None:
+            if raised is not None:
+                raise raised
+            return current
+
+        await assert_claim(db, run)
+        await _reset_failed_ocr_pages(db, run, rows)
+        payload = dict(run.config or {})
+        trace = list(payload.get("fallback_trace") or [])
+        trace.append(
+            {
+                "from_provider_id": current.provider_id,
+                "to_provider_id": next_runtime.provider_id,
+                "reason": failure_code,
+            }
+        )
+        payload["fallback_trace"] = trace
+        payload["provider"] = next_runtime.public_dict()
+        payload["prompt_sha256"] = ocr_contract_hash(
+            next_runtime.provider_type, next_runtime.base_url, next_runtime.model_name
+        )
+        run.provider_id = next_runtime.provider_id
+        run.config = payload
+        await commit_owned(db, run)
+        logger.warning(
+            "ocr_run_switched_to_fallback",
+            run_id=run.id,
+            from_provider=current.provider_id,
+            to_provider=next_runtime.provider_id,
+            reason=failure_code,
+        )
+        await emit_job_log(
+            "ocr",
+            run.id,
+            f"Chuyển engine OCR dự phòng: {current.model_name} → {next_runtime.model_name} (lý do: {failure_code}).",
+            level="warn",
+            step="fallback",
+            meta={
+                "provider_id": next_runtime.provider_id,
+                "model_name": next_runtime.model_name,
+                "error_code": failure_code,
+            },
+        )
+        current = next_runtime
 
 
 async def _render_for_run(
@@ -609,6 +812,139 @@ async def _sync_pages(
     return existing
 
 
+async def _execute_page_ocr_attempt(
+    db: AsyncSession,
+    run: OcrProcessingRun,
+    actor: AuthActor,
+    runtime: OcrRuntime,
+    config: ProcessingConfig,
+    engine: OcrEngine,
+    *,
+    page_number: int,
+    image_png: bytes,
+    width: int,
+    height: int,
+    image_sha256: str,
+    ocr_prompt: str,
+    request_id: str,
+    rows: dict[int, OcrRunPage],
+    row: OcrRunPage,
+):
+    with observe_stage(run, "provider_preflight", logger=logger, page_number=page_number):
+        runtime, budget = await page_request_budget(
+            db,
+            actor,
+            run.workspace_id,
+            runtime,
+            width=width,
+            height=height,
+            prompt=ocr_prompt,
+            output_tokens=config.max_output_tokens,
+        )
+    await assert_claim(db, run)
+    request_hash = hashlib.sha256(
+        f"{run.id}|{page_number}|{image_sha256}|{runtime.configuration_hash}|{budget.total_reserved_tokens}".encode()
+    ).hexdigest()
+    try:
+        with observe_stage(run, "reserve_usage", logger=logger, page_number=page_number):
+            usage = await usage_service.reserve(
+                db,
+                actor,
+                run.workspace_id,
+                "ocr",
+                request_id,
+                request_hash,
+                budget.total_reserved_tokens,
+                runtime.provider_id,
+            )
+    except AppException as exc:
+        row.status = "failed"
+        row.error_code = exc.code
+        _refresh_page_counters(run, rows)
+        await commit_owned(db, run)
+        raise
+
+    await assert_claim(db, run)
+    if row.status != "in_flight":
+        row.status = "in_flight"
+    row.attempts += 1
+    await commit_owned(db, run)
+    try:
+        with observe_stage(
+            run, "ocr_page", logger=logger, page_number=page_number
+        ) as observation:
+            call = await engine.extract_page(
+                image_png,
+                OcrRequest(
+                    endpoint=runtime.base_url,
+                    model=runtime.model_name,
+                    prompt=ocr_prompt,
+                    max_tokens=budget.max_output_tokens,
+                    timeout_seconds=float(runtime.timeout_seconds),
+                    api_key=runtime.api_key,
+                    auth_optional=runtime.auth_optional,
+                    execution=ProviderExecution(
+                        run.workspace_id,
+                        runtime.provider_id,
+                        usage.id,
+                        sessions=runtime.session_factory,
+                    ),
+                ),
+            )
+            observation.usage_tokens = call.usage_tokens
+    except OcrResponseError as exc:
+        try:
+            await assert_claim(db, run)
+        except LeaseLost:
+            await usage_service.settle(db, usage.id, total_tokens=exc.usage_tokens, failed=True)
+            raise
+        await usage_service.settle(db, usage.id, total_tokens=exc.usage_tokens, failed=True)
+        return runtime, None, None, exc
+    except AppException as exc:
+        await usage_service.settle(db, usage.id, total_tokens=None, failed=True)
+        return runtime, None, None, exc
+
+    try:
+        await assert_claim(db, run)
+    except LeaseLost:
+        await usage_service.settle(db, usage.id, total_tokens=call.usage_tokens, failed=True)
+        raise
+    try:
+        with observe_stage(
+            run, "parse_page", logger=logger, page_number=page_number
+        ) as observation:
+            layout = parse_page(call.text, table_layout_version=config.table_layout_version)
+            observation.item_count = len(layout.blocks)
+    except AppException as exc:
+        await usage_service.settle(db, usage.id, total_tokens=call.usage_tokens, failed=True)
+        return runtime, call, None, exc
+
+    await usage_service.settle(db, usage.id, total_tokens=call.usage_tokens)
+    return runtime, call, layout, None
+
+
+def _with_rotation_metadata(raw_payload: bytes | None, rot_cw: int) -> bytes | None:
+    if not raw_payload or rot_cw % 360 == 0:
+        return raw_payload
+    try:
+        parsed = json.loads(raw_payload)
+    except ValueError:
+        return raw_payload
+    if isinstance(parsed, dict):
+        parsed["rotation_recovery_cw"] = rot_cw % 360
+        return json.dumps(parsed, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return raw_payload
+
+
+def _append_page_recovery_warning(run: OcrProcessingRun, warning: str) -> None:
+    cfg = dict(run.config or {})
+    existing = list(cfg.get("page_recovery_warnings") or ())
+    if warning not in existing:
+        existing.append(warning)
+        cfg["page_recovery_warnings"] = existing
+        run.config = cfg
+
+
 async def _ocr_pages(
     db: AsyncSession,
     blob_store: BlobStore,
@@ -623,7 +959,7 @@ async def _ocr_pages(
     *,
     pdf: bytes | None = None,
 ) -> None:
-    if runtime.provider_type == "mineru":
+    if runtime.provider_type in ("mineru", "mistral"):
         from qnu.domains.ocr.mineru_execution import ocr_document
 
         return await ocr_document(db, blob_store, run, actor, runtime, rendered, rows, engine, pdf)
@@ -639,115 +975,193 @@ async def _ocr_pages(
             row.blocks_count = 0
             row.has_tables = False
             await commit_owned(db, run)
-            continue
-
-        with observe_stage(run, "provider_preflight", logger=logger, page_number=page.page_number):
-            runtime, budget = await page_request_budget(
-                db,
-                actor,
-                run.workspace_id,
-                runtime,
-                width=page.width,
-                height=page.height,
-                prompt=OCR_PROMPT,
-                output_tokens=config.max_output_tokens,
+            await emit_job_log(
+                "ocr",
+                run.id,
+                f"Trang {page.page_number}/{len(rows)}: trang trắng (bỏ qua).",
+                step="page",
+                meta={"page_number": page.page_number, "status": "blank"},
             )
-        await assert_claim(db, run)
+            continue
 
-        request_id = f"ocr:{run.id}:{page.page_number}"
-        request_hash = hashlib.sha256(
-            f"{run.id}|{page.page_number}|{page.sha256}|{runtime.configuration_hash}|{budget.total_reserved_tokens}".encode()
-        ).hexdigest()
-        try:
-            with observe_stage(run, "reserve_usage", logger=logger, page_number=page.page_number):
-                usage = await usage_service.reserve(
+        ocr_prompt = ocr_prompt_for(runtime.provider_type, runtime.base_url, runtime.model_name)
+        fb_trace = (run.config or {}).get("fallback_trace") or []
+        fb_suffix = f":fb{len(fb_trace)}" if fb_trace else ""
+        base_request_id = f"ocr:{run.id}:{page.page_number}{fb_suffix}"
+
+        page_started = monotonic()
+        dim_txt = f" ({page.width}×{page.height}px)" if page.width and page.height else ""
+        await emit_job_log(
+            "ocr",
+            run.id,
+            f"Đang gửi Trang {page.page_number}/{len(rows)}{dim_txt} tới {runtime.model_name}...",
+            step="page_start",
+            meta={
+                "page_number": page.page_number,
+                "provider_id": runtime.provider_id,
+                "model_name": runtime.model_name,
+                "width": page.width,
+                "height": page.height,
+            },
+        )
+
+        runtime, call, layout, err = await _execute_page_ocr_attempt(
+            db,
+            run,
+            actor,
+            runtime,
+            config,
+            engine,
+            page_number=page.page_number,
+            image_png=page.png or b"",
+            width=page.width or 0,
+            height=page.height or 0,
+            image_sha256=page.sha256 or "",
+            ocr_prompt=ocr_prompt,
+            request_id=base_request_id,
+            rows=rows,
+            row=row,
+        )
+
+        last_raw_body: bytes | None = None
+        if call is not None:
+            last_raw_body = call.raw_body or json.dumps(
+                call.raw, ensure_ascii=False, sort_keys=True
+            ).encode("utf-8")
+        elif isinstance(err, OcrResponseError):
+            last_raw_body = err.raw_body
+
+        is_empty_result = (
+            isinstance(err, OcrResponseError) and err.code == "ocr_response_empty"
+        ) or (err is None and layout is not None and not layout.blocks)
+
+        if err is not None and not is_empty_result:
+            if isinstance(err, OcrResponseError) or (call is not None and layout is None):
+                if last_raw_body is not None:
+                    await _save_raw(db, blob_store, run, row, last_raw_body)
+                row.status = "failed"
+            else:
+                row.status = "uncertain" if is_uncertain(err.code) else "failed"
+            row.error_code = err.code
+            _refresh_page_counters(run, rows)
+            await commit_owned(db, run)
+            await emit_job_log(
+                "ocr",
+                run.id,
+                f"Trang {page.page_number}/{len(rows)}: lỗi {err.code} trên {runtime.model_name} ({round(monotonic() - page_started, 1)}s).",
+                level="error",
+                step="page",
+                meta={
+                    "page_number": page.page_number,
+                    "status": row.status,
+                    "provider_id": runtime.provider_id,
+                    "model_name": runtime.model_name,
+                    "error_code": err.code,
+                    "elapsed_s": round(monotonic() - page_started, 1),
+                },
+            )
+            continue
+
+        used_rot = 0
+        sparse_rotated = False
+        analysis = None
+        if not is_empty_result and layout is not None and page.png:
+            import asyncio
+
+            if non_figure_char_count(layout) < SPARSE_ROTATED_MAX_CHECK_CHARS:
+                analysis = await asyncio.to_thread(classify_empty_page, page.png)
+                sparse_rotated = is_sparse_rotated_page(layout, analysis)
+        elif is_empty_result:
+            import asyncio
+
+            analysis = await asyncio.to_thread(classify_empty_page, page.png)
+
+        if (is_empty_result or sparse_rotated) and analysis is not None and analysis.needs_rotation and page.png:
+            await emit_job_log(
+                "ocr",
+                run.id,
+                f"Trang {page.page_number}/{len(rows)}: văn bản trống/thưa → thử xoay ảnh {list(analysis.preferred_cw_degrees)}° để OCR lại...",
+                level="warn",
+                step="page_rotate",
+                meta={"page_number": page.page_number, "attempts": row.attempts},
+            )
+            best: tuple[object, object, bool, float, int] | None = None
+            for deg in analysis.preferred_cw_degrees:
+                rot_png = await asyncio.to_thread(rotate_png_bytes, page.png, deg)
+                rot_w, rot_h = (
+                    (page.height or 0, page.width or 0)
+                    if deg % 180 != 0
+                    else (page.width or 0, page.height or 0)
+                )
+                rot_sha = hashlib.sha256(rot_png).hexdigest()
+                runtime, r_call, r_layout, r_err = await _execute_page_ocr_attempt(
                     db,
+                    run,
                     actor,
-                    run.workspace_id,
-                    "ocr",
-                    request_id,
-                    request_hash,
-                    budget.total_reserved_tokens,
-                    runtime.provider_id,
+                    runtime,
+                    config,
+                    engine,
+                    page_number=page.page_number,
+                    image_png=rot_png,
+                    width=rot_w,
+                    height=rot_h,
+                    image_sha256=rot_sha,
+                    ocr_prompt=ocr_prompt,
+                    request_id=f"{base_request_id}:rot{deg}",
+                    rows=rows,
+                    row=row,
                 )
-        except AppException as exc:
-            row.status = "failed"
-            row.error_code = exc.code
-            _refresh_page_counters(run, rows)
-            await commit_owned(db, run)
-            raise
-
-        await assert_claim(db, run)
-        row.status = "in_flight"
-        row.attempts += 1
-        await commit_owned(db, run)
-        try:
-            with observe_stage(
-                run, "ocr_page", logger=logger, page_number=page.page_number
-            ) as observation:
-                call = await engine.extract_page(
-                    page.png,
-                    OcrRequest(
-                        endpoint=runtime.base_url,
-                        model=runtime.model_name,
-                        prompt=OCR_PROMPT,
-                        max_tokens=budget.max_output_tokens,
-                        timeout_seconds=float(runtime.timeout_seconds),
-                        api_key=runtime.api_key,
-                        auth_optional=runtime.auth_optional,
-                        execution=ProviderExecution(
-                            run.workspace_id,
-                            runtime.provider_id,
-                            usage.id,
-                            sessions=runtime.session_factory,
-                        ),
-                    ),
+                if r_err is None and r_call is not None and r_layout is not None and r_layout.blocks:
+                    r_layout_unrot = unrotate_layout(r_layout, deg)
+                    quality = text_quality_score(r_layout_unrot.text)
+                    if is_empty_result or (
+                        layout is not None and is_better_rotated_candidate(layout, r_layout_unrot, quality)
+                    ):
+                        if best is None or (quality[0], quality[1]) > (best[2], best[3]):
+                            best = (r_call, r_layout_unrot, quality[0], quality[1], deg)
+                        if quality[0]:
+                            break
+            if best is not None:
+                call, layout, _, _, used_rot = best
+                raw_cand = call.raw_body or json.dumps(
+                    call.raw, ensure_ascii=False, sort_keys=True
+                ).encode("utf-8")
+                last_raw_body = _with_rotation_metadata(raw_cand, used_rot)
+                _append_page_recovery_warning(
+                    run, f"page_rotated_for_ocr:{page.page_number}:{used_rot}deg"
                 )
-                observation.usage_tokens = call.usage_tokens
-        except OcrResponseError as exc:
-            try:
-                await assert_claim(db, run)
-            except LeaseLost:
-                await usage_service.settle(db, usage.id, total_tokens=exc.usage_tokens, failed=True)
-                raise
-            await _save_raw(db, blob_store, run, row, exc.raw_body)
-            row.status = "failed"
-            row.error_code = exc.code
+                is_empty_result = False
+                err = None
+
+        if is_empty_result:
+            if last_raw_body is not None:
+                await _save_raw(db, blob_store, run, row, last_raw_body)
+            if analysis is not None and analysis.is_scan_noise_blank:
+                row.status = "blank"
+                row.text = ""
+                row.blocks_count = 0
+                row.has_tables = False
+                row.error_code = None
+                _append_page_recovery_warning(run, f"scan_noise_blank_page:{page.page_number}")
+            else:
+                row.status = "failed"
+                row.error_code = "ocr_response_empty"
             _refresh_page_counters(run, rows)
             await commit_owned(db, run)
-            await usage_service.settle(db, usage.id, total_tokens=exc.usage_tokens, failed=True)
-            continue
-        except AppException as exc:
-            row.status = "uncertain" if is_uncertain(exc.code) else "failed"
-            row.error_code = exc.code
-            _refresh_page_counters(run, rows)
-            await commit_owned(db, run)
-            await usage_service.settle(db, usage.id, total_tokens=None, failed=True)
+            await emit_job_log(
+                "ocr",
+                run.id,
+                f"Trang {page.page_number}/{len(rows)}: "
+                + ("trang trắng (bỏ qua)" if row.status == "blank" else f"lỗi ({row.error_code})"),
+                level="warn" if row.status == "blank" else "error",
+                step="page",
+                meta={"page": page.page_number, "status": row.status, "error_code": row.error_code},
+            )
             continue
 
-        try:
-            await assert_claim(db, run)
-        except LeaseLost:
-            await usage_service.settle(db, usage.id, total_tokens=call.usage_tokens, failed=True)
-            raise
-        raw_payload = call.raw_body or json.dumps(
-            call.raw, ensure_ascii=False, sort_keys=True
-        ).encode("utf-8")
-        await _save_raw(db, blob_store, run, row, raw_payload)
-        try:
-            with observe_stage(
-                run, "parse_page", logger=logger, page_number=page.page_number
-            ) as observation:
-                layout = parse_page(call.text, table_layout_version=config.table_layout_version)
-                observation.item_count = len(layout.blocks)
-        except AppException as exc:
-            row.status = "failed"
-            row.error_code = exc.code
-            _refresh_page_counters(run, rows)
-            await commit_owned(db, run)
-            await usage_service.settle(db, usage.id, total_tokens=call.usage_tokens, failed=True)
-            continue
-
+        assert call is not None and layout is not None
+        if last_raw_body is not None:
+            await _save_raw(db, blob_store, run, row, last_raw_body)
         await assert_claim(db, run)
         row.text = layout.text
         row.blocks_count = len(layout.blocks)
@@ -757,14 +1171,36 @@ async def _ocr_pages(
         row.usage_tokens = call.usage_tokens
         _refresh_page_counters(run, rows)
         await commit_owned(db, run)
-        await usage_service.settle(db, usage.id, total_tokens=call.usage_tokens)
+        page_elapsed = round(monotonic() - page_started, 1)
+        await emit_job_log(
+            "ocr",
+            run.id,
+            f"Trang {page.page_number}/{len(rows)}: xong ({page_elapsed}s) · {row.blocks_count} khối"
+            + (f" · xoay {used_rot}°" if used_rot else "")
+            + (" · có bảng" if row.has_tables else "")
+            + (f" · {row.usage_tokens:,} tok".replace(",", ".") if row.usage_tokens else ""),
+            step="page",
+            meta={
+                "page_number": page.page_number,
+                "provider_id": runtime.provider_id,
+                "model_name": runtime.model_name,
+                "elapsed_s": page_elapsed,
+                "blocks": row.blocks_count,
+                "has_tables": row.has_tables,
+                "rotation_deg": used_rot or None,
+                "usage_tokens": row.usage_tokens,
+            },
+        )
 
 
-async def _save_raw(db, blob_store, run, row, payload: bytes) -> None:
+async def _save_raw(
+    db, blob_store, run, row, payload: bytes, *, commit: bool = True
+) -> None:
     artifact = await _store_artifact(db, blob_store, run, "raw_response", row.page_number, payload)
     row.raw_key = artifact.blob_key
     row.raw_sha256 = artifact.sha256
-    await commit_owned(db, run)
+    if commit:
+        await commit_owned(db, run)
 
 
 async def _assemble(
@@ -811,7 +1247,7 @@ async def _assemble_result(
             image_failures = normalize_failures(
                 payload.get("image_ocr_failures"), page.page_number
             )
-            if runtime and runtime.provider_type == "mineru":
+            if runtime and runtime.provider_type in ("mineru", "mistral"):
                 import asyncio
 
                 from qnu.domains.ocr.mineru_layout import parse_mineru_page
@@ -819,8 +1255,12 @@ async def _assemble_result(
                 layout = await asyncio.to_thread(parse_mineru_page, payload)
             else:
                 layout = parse_page(
-                    _raw_text(raw), table_layout_version=config.table_layout_version
+                    _raw_text(raw, runtime.model_name if runtime else ""),
+                    table_layout_version=config.table_layout_version,
                 )
+                rot_cw = payload.get("rotation_recovery_cw") if isinstance(payload, dict) else None
+                if rot_cw in (90, 180, 270):
+                    layout = unrotate_layout(layout, rot_cw)
         if (run.config or {}).get("extraction"):
             from qnu.domains.ocr.native import merge_layout, page_from_payload
 
@@ -877,7 +1317,10 @@ async def _assemble_result(
         "provider": runtime.public_dict() if runtime else None,
         "started_at": run.started_at.isoformat() if run.started_at else None,
         "finished_at": utcnow().isoformat(),
-        "warnings": list(rendered.warnings),
+        "warnings": [
+            *rendered.warnings,
+            *list((run.config or {}).get("page_recovery_warnings") or ()),
+        ],
     }
     if run.config.get("extraction"):
         processing["extraction"] = run.config["extraction"]
@@ -887,12 +1330,25 @@ async def _assemble_result(
         processing.update(
             prompt_version=None, table_layout_version=VERSION, transport="mineru_tasks/v1"
         )
+    elif runtime and runtime.provider_type == "mistral":
+        from qnu.domains.ocr.mineru_layout import VERSION
+
+        processing.update(
+            prompt_version=None, table_layout_version=VERSION, transport="mistral_ocr/v1"
+        )
     limits = {
         "max_pages": config.max_pages,
         "dpi": config.dpi,
         "max_output_tokens": config.max_output_tokens,
         "max_page_bytes": config.max_page_bytes,
     }
+    await emit_job_log(
+        "ocr",
+        run.id,
+        f"Đang ghép cấu trúc {len(documents)} trang, nối bảng xuyên trang và dựng JSON / Markdown chuẩn...",
+        step="assemble_start",
+        meta={"pages_total": len(documents)},
+    )
     canonical = build_canonical(
         identity=identity, processing=processing, rendered=rendered, pages=documents, limits=limits
     )
@@ -909,6 +1365,28 @@ async def _assemble_result(
         canonical, legacy=markdown_version == LEGACY_MARKDOWN_VERSION
     ).encode("utf-8")
     markdown_artifact = await _store_artifact(db, blob_store, run, "markdown", 0, markdown_bytes)
+
+    total_blocks = sum(len(p.get("blocks") or ()) for p in canonical.get("pages", []))
+    total_tables = sum(
+        1
+        for p in canonical.get("pages", [])
+        for b in (p.get("blocks") or ())
+        if b.get("kind") == "table" or b.get("table")
+    )
+    await emit_job_log(
+        "ocr",
+        run.id,
+        f"Đóng gói hoàn tất: {len(canonical.get('pages', []))} trang, {total_blocks} khối, {total_tables} bảng · "
+        f"JSON {len(canonical_bytes) / 1024:.1f} KB, Markdown {len(markdown_bytes) / 1024:.1f} KB.",
+        step="assemble_done",
+        meta={
+            "pages_total": len(canonical.get("pages", [])),
+            "blocks": total_blocks,
+            "tables_count": total_tables,
+            "byte_size": len(canonical_bytes) + len(markdown_bytes),
+            "sha256": canonical_artifact.sha256[:12],
+        },
+    )
 
     artifacts = [
         {

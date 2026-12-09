@@ -82,3 +82,20 @@ Tài liệu này là **quy tắc bắt buộc (Hard Rule)** cho mọi AI Model (
 - **100% Semantic Tokens & Lucide Icons**:
   - Chỉ dùng token màu trong `tokens.css` (`bg-background`, `bg-card`, `text-foreground`, `text-muted-foreground`, `text-primary`, `border-border`).
   - Chỉ dùng icon từ `lucide-react`; **tuyệt đối cấm dùng emoji** trong UI quản trị.
+
+---
+
+## 7. Thang Cỡ Chữ Chi Tiết & Quy Tắc Chống Xuống Dòng (`Typography Scale & Anti-Wrap`)
+
+Mọi màn hình trong `frontendV2/` bắt buộc bám sát bảng phân cấp cỡ chữ trong `tokens.css` và các quy tắc chống tràn/xuống dòng sau:
+
+| Bậc UI | Token / Class chuẩn | Desktop (`>=1280px`) | Tablet (`768–1279px`) | Mobile (`<768px`) | Quy tắc hiển thị & chống xuống dòng |
+|---|---|---|---|---|---|
+| **Tiêu đề trang chính (`H1` ngắn)** | `type-page-title` (`<PageHeader />`) | `30px` (`1.875rem`) | `30px` (`1.875rem`) | `22px` (`1.375rem`) | Khớp chuẩn KTX (`line-height: 1.15; font-weight: 650`); chỉ dùng cho tên trang/danh mục ngắn 1–5 chữ. |
+| **Tiêu đề đối tượng dài (`H1` chi tiết)** | `<PageHeader size="compact" />` | `17px` (`sm:text-[17px]`) | `16px` | `15px` | Tên văn bản/tài liệu dài bắt buộc dùng `size="compact"`: **1 dòng `truncate` trên `sm+`** (kèm `title` tooltip đầy đủ), tối đa `line-clamp-2` trên mobile. Cấm dùng 26–30px cho tên file dài. |
+| **Tiêu đề khối / Card (`H2` / `CardTitle`)** | `type-section-title` (`H2`), `text-base font-semibold` (`CardTitle`) | `18px` (`H2`) / `16px` (`CardTitle`) | `18px` / `16px` | `15px` (`0.9375rem`) | Khớp chuẩn KTX (`type-section-title` cho heading khối, `text-base` cho `<CardTitle>`); ngắn gọn, ưu tiên 1 dòng. |
+| **Thân bài & mô tả hỗ trợ (`Body` / `Supporting`)** | `var(--font-size-body)` / `type-supporting` | `14px` (`0.875rem`) | `14px` | `14px` body / `13px` supporting | Gọn gàng, không phình to hơn desktop trên màn hình điện thoại; `leading-6` hoặc `leading-7` cho vùng hiệu đính văn bản. |
+| **Nút bấm (`Button`)** | `--button-height` / `--font-size-button` | `14px` (`36px` cao; `sm`: `13px` / `32px`) | `14px` (`36px` cao) | `13px` (`34px` cao; `sm`: `30px`) | Tỉ lệ cân đối trên mobile, giữ `whitespace-nowrap`. |
+| **Ô nhập & chọn (`Input`, `Select`, `Textarea`)** | `type-control` (`var(--font-size-control)`) | `14px` (`36px` cao) | `14px` (`36px` cao) | `13px` (`36px` cao) | Giữ cùng tỉ lệ gọn với nút bấm và bảng trên mobile; `<SelectTrigger>` trên header rộng ưu tiên hiển thị đủ chữ (`min-w-0 w-auto`), không bóp `max-w` gây cắt chữ vô lý. |
+| **Bảng dữ liệu (`Table`)** | `type-table` / `type-table-header` | Cell `14px` / Head `13px` | `13px` | Cell `13px` / Head `12px` | Mọi `<TableHead>` trạng thái dùng `whitespace-nowrap`; cột metadata phụ (`Dung lượng`, `Phiên bản`, `Cập nhật`) dùng chung `text-xs tabular-nums` (`12px`). |
+| **Badge / Pill / Metadata / Eyebrow** | `text-xs` (`Badge`), `type-metadata` (`Eyebrow` / nhóm Sidebar) | `12px` (`Badge`) / `11px` (`type-metadata`, theo ngoại lệ KTX) | `12px` / `11px` | **`12px`** | **Ngoại lệ đồng bộ KTX (phiên 2026-11-29):** `type-metadata` dùng `0.6875rem` (`11px` desktop / `12px` mobile) cho eyebrow & tiêu đề nhóm sidebar như KTX; mọi `<Badge>`/pill giữ sàn `>= 12px` (`text-xs whitespace-nowrap`), cấm `whitespace-normal` làm Badge phình 2 dòng. |

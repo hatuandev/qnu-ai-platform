@@ -12,7 +12,10 @@ from itertools import groupby
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from qnu.domains.knowledge.compilation.artifacts import json_bytes
-from qnu.domains.knowledge.compilation.issued_line import recover_issued_line
+from qnu.domains.knowledge.compilation.issued_line import (
+    recover_header_issued_year,
+    recover_issued_line,
+)
 from qnu.domains.knowledge.compilation.schemas import SegmentDraftContent
 from qnu.domains.knowledge.compilation.table_year import conversion_year_scopes, header_year_scopes
 from qnu.domains.knowledge.compilation.units import Unit, build_units
@@ -22,8 +25,12 @@ from qnu.domains.knowledge.event_schedule import (
     extract_events,
     fragmented_proofs,
 )
-from qnu.domains.knowledge.index.table_dependencies import multitier_header, typed_header
-from qnu.domains.knowledge.index.table_layout import header_rows, layout, table_structure
+from qnu.domains.knowledge.index.table_dependencies import resolve_table_headers
+from qnu.domains.knowledge.index.table_layout import (
+    classify_table_role,
+    layout,
+    table_structure,
+)
 from qnu.domains.knowledge.metadata import (
     EventValue,
     RetrievalAnnotation,
@@ -105,7 +112,7 @@ EFFECTIVE = {
     "effective_until": r"(?:có\s+hiệu\s+lực\s+(?:thi\s+hành\s+)?đến\s+hết|(?:^|[.!?;\n]\s*)hiệu\s+lực\s+đến\s+hết)",
 }
 NUMERIC_DATE = r"\s*(?:ngày\s+)?(\d{1,2})[/-](\d{1,2})[/-](\d{4})(?!\d)"
-WRITTEN_DATE = r"\s*ngày\s+(\d{1,2})\s+tháng\s+(\d{1,2})\s+năm\s+(\d{4})(?!\d)"
+WRITTEN_DATE = r"\s*ngày\s*(\d{1,2})\s*tháng\s*(\d{1,2})\s*năm\s*(\d{4})(?!\d)"
 _DOCUMENT_FIELD = re.compile(
     r"(?im)^\s*(?:số\s+hiệu(?:\s+văn\s+bản)?|ký\s+hiệu\s+văn\s+bản|"
     r"số\s+văn\s+bản|ngày\s+ký|ngày\s+phát\s+hành)\s*[:：]\s*\S"
@@ -188,8 +195,8 @@ class EventProposal(BaseModel):
 
 
 class SupplementPart(SegmentDraftContent):
-    metadata: list[MetadataCandidate] = Field(default_factory=list, max_length=100)
-    events: list[EventProposal] = Field(default_factory=list, max_length=40)
+    metadata: list[MetadataCandidate] = Field(default_factory=list, max_length=500)
+    events: list[EventProposal] = Field(default_factory=list, max_length=200)
 
 
 def _event_proposals(citation: str, quote: str) -> list[EventProposal]:
@@ -411,6 +418,9 @@ def automatic_entries(draft: dict, documents: list[dict]) -> list[dict]:
             if not match:
                 continue
             label, value = (part.strip() for part in match.groups())
+            if not any(ch.isalnum() for ch in value):
+                # Ignore blank form-template lines such as "Chương trình đào tạo: .....".
+                continue
             folded = label.casefold()
             if folded in reserved or EVENT_INTAKE.fullmatch(label) or extract_events(line):
                 # "Đợt 1: ..." names a schedule scope, not a custom attribute.
@@ -498,7 +508,11 @@ def _table_attribute_entries(draft: dict, documents: list[dict]) -> list[dict]:
     entries = []
     for entry in draft["source_tables"]:
         columns = chain.get(entry["citation"])
-        if not columns or entry["table"].get("status") != "parsed":
+        if (
+            not columns
+            or entry["table"].get("status") != "parsed"
+            or classify_table_role(entry["table"]) == "layout_grid"
+        ):
             continue
         shape = table_structure(entry["table"])
         positions, errors = layout(shape)
@@ -511,11 +525,7 @@ def _table_attribute_entries(draft: dict, documents: list[dict]) -> list[dict]:
         for position in positions:
             rows[position.row][position.column] = position.cell
         run = entry["citation"].split(":", 1)[0]
-        headers = set(
-            header_rows(shape)
-            or multitier_header(entry["table"])
-            or ([0] if typed_header(entry["table"]) else [])
-        )
+        headers = set(resolve_table_headers(entry["table"]))
         for row, cells in sorted(rows.items()):
             if row in headers or not cells.get(0, {}).get("text", "").strip():
                 continue
@@ -726,32 +736,54 @@ def _issued_line_entry(draft: dict, documents: list[dict]) -> dict | None:
         return None
     document = documents[0]
     first = document["pages"][0]
-    if first.get("page_number") != 1 or not (line := recover_issued_line(first["blocks"])):
+    if first.get("page_number") != 1:
         return None
-    blocks = [first["blocks"][position] for position in line.positions]
-    refs = [f"{document['ocr_run_id']}:{block['evidence_id']}" for block in blocks]
-    if not all(ref in draft["citations"] for ref in refs) or not any(
-        paragraph["text"] == line.text and paragraph["citations"] == refs
-        for section in draft["sections"]
-        for paragraph in section["paragraphs"]
-    ):
-        return None
-    item = {
-        "target": "document",
-        "values": {"issued_year": line.value.year},
-        "evidence": [
-            {"citation": ref, "quote": block["text"].strip()}
-            for ref, block in zip(refs, blocks, strict=True)
-        ],
-    }
-    return {
-        "id": hashlib.sha256(json_bytes(item)).hexdigest(),
-        "status": "proposed",
-        "annotation": item,
-        "origin": "rules",
-        "segment": None,
-        "source": draft["citations"][refs[0]],
-    }
+    if line := recover_issued_line(first["blocks"]):
+        blocks = [first["blocks"][position] for position in line.positions]
+        refs = [f"{document['ocr_run_id']}:{block['evidence_id']}" for block in blocks]
+        if all(ref in draft["citations"] for ref in refs) and any(
+            paragraph["text"] == line.text and paragraph["citations"] == refs
+            for section in draft["sections"]
+            for paragraph in section["paragraphs"]
+        ):
+            item = {
+                "target": "document",
+                "values": {"issued_year": line.value.year},
+                "evidence": [
+                    {"citation": ref, "quote": block["text"].strip()}
+                    for ref, block in zip(refs, blocks, strict=True)
+                ],
+            }
+            return {
+                "id": hashlib.sha256(json_bytes(item)).hexdigest(),
+                "status": "proposed",
+                "annotation": item,
+                "origin": "rules",
+                "segment": None,
+                "source": draft["citations"][refs[0]],
+            }
+
+    if fallback := recover_header_issued_year(first["blocks"]):
+        blocks = [first["blocks"][position] for position in fallback.positions]
+        refs = [f"{document['ocr_run_id']}:{block['evidence_id']}" for block in blocks]
+        if all(ref in draft["citations"] for ref in refs):
+            item = {
+                "target": "document",
+                "values": {"issued_year": fallback.year},
+                "evidence": [
+                    {"citation": ref, "quote": block["text"].strip()}
+                    for ref, block in zip(refs, blocks, strict=True)
+                ],
+            }
+            return {
+                "id": hashlib.sha256(json_bytes(item)).hexdigest(),
+                "status": "proposed",
+                "annotation": item,
+                "origin": "rules",
+                "segment": None,
+                "source": draft["citations"][refs[0]],
+            }
+    return None
 
 
 def _conversion_year_entries(draft: dict, documents: list[dict]) -> dict:

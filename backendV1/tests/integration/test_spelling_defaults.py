@@ -8,9 +8,19 @@ def test_spelling_defaults_are_global_and_require_system_permission(client):
     previous = active_actor()
     try:
         as_actor(PLATFORM)
-        assert client.get(path).json() == {"ocr": True, "pdf_text": False, "word_text": False}
-        assert client.put(path, json=value).json() == value
-        assert client.get(path).json() == value
+        assert client.get(path).json() == SpellingDefaults().model_dump()
+        updated = {
+            **value,
+            "domain_glossary": ["Phòng Đào tạo"],
+            "total_passes": 3,
+            "visual_verification_enabled": False,
+            "visual_provider_id": "prv_ocr_vision",
+        }
+        assert client.put(path, json=updated).json() == updated
+        assert client.put(path, json=value).json() == updated
+        assert client.get(path).json() == updated
+        assert client.put(path, json={**value, "domain_glossary": [123]}).status_code == 422
+        assert client.put(path, json={**value, "domain_glossary": "QNU"}).status_code == 422
         as_actor(EDITOR)
         assert client.get(path).status_code == 403
         assert client.put(path, json=value).status_code == 403

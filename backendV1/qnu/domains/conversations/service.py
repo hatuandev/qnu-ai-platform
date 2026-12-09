@@ -176,7 +176,7 @@ async def reserve_turn(
     req: TurnRequest,
     key: str,
 ) -> tuple[Conversation, ConversationTurn, bool]:
-    conversation = await owned(db, actor, workspace_id, conversation_id)
+    conversation = await owned(db, actor, workspace_id, conversation_id, require_collection=True)
     await current_assistant(db, conversation)
     await expire(db, conversation)
     fingerprint = digest(

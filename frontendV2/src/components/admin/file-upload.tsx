@@ -1,9 +1,11 @@
 import {
   AlertCircle,
+  CheckCircle2,
   File,
   FileSpreadsheet,
   FileText,
   Image as ImageIcon,
+  Loader2,
   Plus,
   Trash2,
   Upload,
@@ -16,6 +18,11 @@ import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { cn } from "@/lib/utils";
 
+export type FileUploadItemStatus = {
+  status: "queued" | "uploading" | "success" | "error";
+  message?: string;
+};
+
 export type FileUploadProps = {
   id?: string;
   accept?: string;
@@ -26,6 +33,7 @@ export type FileUploadProps = {
   disabled?: boolean;
   value?: File[];
   onFilesChange?: (files: File[]) => void;
+  fileStatuses?: ReadonlyMap<File, FileUploadItemStatus>;
   progress?: number;
   progressLabel?: string;
   className?: string;
@@ -162,6 +170,7 @@ function FileUpload({
   disabled,
   value,
   onFilesChange,
+  fileStatuses,
   progress,
   progressLabel = "Đang tải",
   className,
@@ -319,7 +328,7 @@ function FileUpload({
                 <Badge
                   key={badge}
                   variant="secondary"
-                  className="px-2 py-0 text-[10px] font-mono font-semibold bg-background/80 text-foreground border border-border/70 shadow-2xs"
+                  className="px-2 py-0 text-xs font-mono font-semibold bg-background/80 text-foreground border border-border/70 shadow-2xs"
                 >
                   .{badge}
                 </Badge>
@@ -440,44 +449,85 @@ function FileUpload({
           <div className="max-h-48 overflow-y-auto space-y-2 pr-0.5">
             {files.map((file) => {
               const info = getFileInfo(file);
+              const itemStatus = fileStatuses?.get(file);
               return (
                 <div
                   key={`${file.name}-${file.size}-${file.lastModified}`}
-                  className="group flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-card p-2.5 shadow-2xs transition-all hover:border-primary/30 hover:shadow-xs"
+                  className={cn(
+                    "group flex items-center justify-between gap-3 rounded-lg border bg-card p-2.5 shadow-2xs transition-all",
+                    itemStatus?.status === "error"
+                      ? "border-destructive/40 bg-destructive/5"
+                      : "border-border/70 hover:border-primary/30 hover:shadow-xs",
+                  )}
                 >
-                  <div className="flex items-center gap-3 min-w-0">
+                  <div className="flex items-center gap-3 min-w-0 flex-1">
                     <FilePreview file={file} />
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex-1">
                       <p
-                        className="truncate text-xs font-semibold text-foreground max-w-[260px] sm:max-w-[320px]"
+                        className="truncate text-xs font-semibold text-foreground max-w-[240px] sm:max-w-[300px]"
                         title={file.name}
                       >
                         {file.name}
                       </p>
-                      <p className="text-[11px] text-muted-foreground flex items-center gap-1.5 mt-0.5">
+                      <p className="text-xs text-muted-foreground flex items-center gap-1.5 mt-0.5">
                         <span>{formatFileSize(file.size)}</span>
                         <span>·</span>
-                        <span className="uppercase text-[10px] font-mono tracking-wider font-semibold text-muted-foreground">
+                        <span className="uppercase text-xs font-mono tracking-wider font-semibold text-muted-foreground">
                           {info.label}
                         </span>
                       </p>
+                      {itemStatus?.status === "error" && itemStatus.message ? (
+                        <p
+                          className="truncate text-xs text-destructive mt-0.5"
+                          title={itemStatus.message}
+                        >
+                          {itemStatus.message}
+                        </p>
+                      ) : null}
                     </div>
                   </div>
 
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    disabled={disabled}
-                    aria-label={`Xóa ${file.name}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      removeFile(file);
-                    }}
-                    className="size-7 rounded-md text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-colors shrink-0"
-                  >
-                    <X className="size-3.5" />
-                  </Button>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {itemStatus?.status === "queued" ? (
+                      <Badge variant="secondary" className="text-xs">
+                        Chờ tải
+                      </Badge>
+                    ) : itemStatus?.status === "uploading" ? (
+                      <Badge variant="info" className="text-xs gap-1">
+                        <Loader2 className="size-3 animate-spin" />
+                        <span>Đang tải</span>
+                      </Badge>
+                    ) : itemStatus?.status === "success" ? (
+                      <Badge variant="success" className="text-xs gap-1">
+                        <CheckCircle2 className="size-3" />
+                        <span>Thành công</span>
+                      </Badge>
+                    ) : itemStatus?.status === "error" ? (
+                      <Badge
+                        variant="destructive"
+                        className="text-xs gap-1"
+                        title={itemStatus.message}
+                      >
+                        <AlertCircle className="size-3" />
+                        <span>Lỗi</span>
+                      </Badge>
+                    ) : null}
+
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      disabled={disabled || itemStatus?.status === "uploading"}
+                      aria-label={`Xóa ${file.name}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        removeFile(file);
+                      }}
+                      className="size-7 rounded-md text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-colors shrink-0"
+                    >
+                      <X className="size-3.5" />
+                    </Button>
+                  </div>
                 </div>
               );
             })}

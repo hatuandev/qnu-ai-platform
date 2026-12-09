@@ -1,8 +1,12 @@
 """Anonymous public endpoints; no actor dependency and no internal identifiers."""
 
+import asyncio
+import json
 from typing import Annotated
 
+import anyio
 from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from qnu.api.dependencies import get_blob_store, get_db
@@ -16,7 +20,12 @@ from qnu.domains.publications.schemas import (
     PublicTurnRequest,
     PublicTurnResponse,
 )
+from qnu.platform.database import AsyncSessionFactory
+from qnu.platform.errors import AppException
+from qnu.platform.logging import get_logger
 from qnu.ports.blob_store import BlobStore
+
+logger = get_logger(__name__)
 
 router = APIRouter(prefix="/public/chatbots", tags=["Public Chatbots"])
 DB = Annotated[AsyncSession, Depends(get_db)]
@@ -93,6 +102,120 @@ async def turn(
     )
 
 
+def _sse_frame(event: str, payload: dict) -> str:
+    data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return f"event: {event}\ndata: {data}\n\n"
+
+
+@router.post("/{slug}/turns/stream")
+async def turn_stream(
+    slug: str,
+    body: PublicTurnRequest,
+    request: Request,
+    blob: Blob,
+):
+    """Stream real pipeline stages, incremental answer text, and the final PublicTurnResponse."""
+    container = request.app.state.container
+    requester = _requester(request)
+    queue: asyncio.Queue[tuple[str, dict] | None] = asyncio.Queue()
+
+    async def on_event(event: dict) -> None:
+        ev_type = str(event.get("type") or "stage")
+        await queue.put((ev_type, event))
+
+    async def producer() -> None:
+        stream_db = AsyncSessionFactory()
+        try:
+            result = await public_service.turn(
+                stream_db,
+                blob,
+                container.embedding_model,
+                container.vector_store,
+                container.chat_model,
+                container.reranker,
+                slug,
+                body,
+                requester,
+                on_event=on_event,
+            )
+            await queue.put(("done", result.model_dump(mode="json")))
+        except AppException as exc:
+            await queue.put(
+                (
+                    "error",
+                    {
+                        "title": exc.title,
+                        "status": exc.status_code,
+                        "detail": exc.detail,
+                        "code": exc.code,
+                    },
+                )
+            )
+        except asyncio.CancelledError:
+            with anyio.CancelScope(shield=True):
+                try:
+                    await stream_db.rollback()
+                except Exception:
+                    pass
+            raise
+        except Exception:
+            logger.exception("public_chat_stream_failed", slug=slug)
+            await queue.put(
+                (
+                    "error",
+                    {
+                        "title": "Lỗi hệ thống",
+                        "status": 500,
+                        "detail": "Không thể hoàn tất lượt hỏi.",
+                        "code": "internal_server_error",
+                    },
+                )
+            )
+        finally:
+            with anyio.CancelScope(shield=True):
+                try:
+                    await stream_db.close()
+                except Exception:
+                    pass
+            await queue.put(None)
+
+    async def event_stream():
+        task = asyncio.create_task(producer())
+        try:
+            while True:
+                if await request.is_disconnected():
+                    task.cancel()
+                    break
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=15.0)
+                except TimeoutError:
+                    yield ": keepalive\n\n"
+                    continue
+                if item is None:
+                    break
+                ev_type, payload = item
+                yield _sse_frame(ev_type, payload)
+        finally:
+            if not task.done():
+                task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-store, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+            "Content-Security-Policy": "frame-ancestors 'self'",
+            "X-Frame-Options": "SAMEORIGIN",
+        },
+    )
+
+
 @router.get("/{slug}/exports/{draft_id}")
 async def export_draft(
     slug: str,
@@ -110,6 +233,9 @@ async def export_draft(
         headers={
             "Content-Disposition": content_disposition_header(filename),
             "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "frame-ancestors 'self'",
+            "X-Frame-Options": "SAMEORIGIN",
         },
     )
 

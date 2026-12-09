@@ -47,6 +47,7 @@ def request_hash(
         "topic": topic,
         "provider_id": req.provider_id,
         "max_output_tokens": req.max_output_tokens,
+        **({"force": True} if req.force else {}),
     }
     return hashlib.sha256(
         json.dumps(material, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(

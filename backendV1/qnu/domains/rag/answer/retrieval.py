@@ -44,6 +44,20 @@ def _find_independent_clause_split(text: str) -> list[str] | None:
     return None
 
 
+def _has_self_contained_subject(clause: str) -> bool:
+    """Return True if a short secondary clause names its own entity, code, or year."""
+    if re.search(r"\b\d{2,}\b|\b(?:điều|mục|khoản|tiêu chí)\s+\d+", clause, re.IGNORECASE):
+        return True
+    words = [w.strip(".,;:?!()[]{}\"'“”‘’") for w in clause.split()]
+    words = [w for w in words if w]
+    if not words:
+        return False
+    # All-caps acronym at start (e.g. "QNU", "IELTS") or any capitalized proper noun after first word.
+    if len(words[0]) >= 2 and words[0].isupper() and any(ch.isalpha() for ch in words[0]):
+        return True
+    return any(w[0].isupper() for w in words[1:] if w and w[0].isalpha())
+
+
 def question_facets(query: str) -> list[str]:
     """Split explicit independent interrogatives; never invent a topic/year/filter.
 
@@ -68,21 +82,14 @@ def question_facets(query: str) -> list[str]:
         else:
             return [query]
 
-    # Retain the original antecedent for referential clauses, without guessing
-    # entities, years or scope. Keep the existing search request size bound.
+    # Retain the original antecedent for referential or entity-less short clauses,
+    # without guessing entities, years or scope. Keep the existing search request size bound.
     facets = []
     for i, p in enumerate(parts):
         if i:
             needs_context = bool(
                 re.search(r"\b(?:này|đó|this|that|same|its|their)\b", p, re.IGNORECASE)
-            ) or (
-                len(p.split()) <= 10
-                and not re.search(
-                    r"\b(?:cơ sở|trường|bộ|khoa|phòng|tiêu chí|kế hoạch|quyết định)\b",
-                    p,
-                    re.IGNORECASE,
-                )
-            )
+            ) or (len(p.split()) <= 10 and not _has_self_contained_subject(p))
             if needs_context:
                 facets.append(f"{lead}{p}\nContext: {query}")
                 continue
@@ -114,16 +121,34 @@ def run_identity(result) -> tuple:
     return tuple(sorted((c["collection_id"], c["index_run_id"], c["generation"]) for c in served))
 
 
-def config_identity(result) -> tuple:
+def manifest_identity(result):
     served = [
         item for item in result.trace.get("collections") or [] if item.get("status") == "served"
     ]
-    manifests = (
-        tuple(sorted((c["collection_id"], c.get("manifest_sha256")) for c in served))
-        if served
-        else result.trace.get("manifest_sha256")
-    )
-    return manifests, result.trace.get("rerank_provider")
+    if served:
+        return tuple(sorted((c["collection_id"], c.get("manifest_sha256")) for c in served))
+    return result.trace.get("manifest_sha256")
+
+
+def config_identity(result) -> tuple:
+    return manifest_identity(result), result.trace.get("rerank_provider")
+
+
+def _rerank_config_consistent(results: list) -> bool:
+    """Verify rerank configuration across facets that actually ran reranking.
+
+    A facet with zero hits (`no_match` / `no_eligible_content`) legitimately skips
+    reranking, so its absent `rerank_provider` must not conflict with sibling
+    facets that produced hits.
+    """
+    identities = [
+        (result.trace.get("rerank_provider"), result.trace.get("rerank_skipped"))
+        for result in results
+        if result.hits
+        or result.trace.get("rerank_provider") is not None
+        or result.trace.get("rerank_skipped") is not None
+    ]
+    return not identities or all(identity == identities[0] for identity in identities[1:])
 
 
 async def search(
@@ -214,15 +239,20 @@ async def search(
     for result in results[1:]:
         if run_identity(result) != run_identity(results[0]):
             raise Conflict("Index đổi giữa các ý hỏi.", code="answer_evidence_changed")
-        if config_identity(result) != config_identity(results[0]):
+        if manifest_identity(result) != manifest_identity(results[0]):
             raise Conflict("Cấu hình tìm kiếm đổi giữa các ý hỏi.", code="answer_evidence_changed")
+    if not _rerank_config_consistent(results):
+        raise Conflict("Cấu hình tìm kiếm đổi giữa các ý hỏi.", code="answer_evidence_changed")
     # Each clause keeps its own retrieved top_k; the shared context budget,
     # not a global cap, bounds what reaches the prompt.
     hits = interleave(results, req.top_k * len(results))
+    base = next((r for r in results if r.hits), results[0])
+    facet_core_count = len(dict.fromkeys(r.hits[0].chunk_id for r in results if r.hits))
     trace = {
-        **results[0].trace,
+        **base.trace,
         "query_plan": "query_decomposition/v1" if decomposed else "explicit_interrogative_clauses/v2",
         "facets": [r.trace for r in results],
+        "facet_core_count": facet_core_count,
         "selected_ids": [h.chunk_id for h in hits],
     }
     if any("hit_scope" in r.trace for r in results):
@@ -231,10 +261,10 @@ async def search(
             for result in results
             for chunk_id, owner in (result.trace.get("hit_scope") or {}).items()
         }
-    return results[0].model_copy(
+    return base.model_copy(
         update={
             "hits": hits,
-            "status": "results" if hits else results[0].status,
+            "status": "results" if hits else base.status,
             "trace": trace,
         }
     )

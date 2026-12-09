@@ -114,12 +114,12 @@ function CapacitySummary({ model }: { model: ModelProvider }) {
   if (model.capacity_status === "stale") {
     return (
       <div className="space-y-0.5">
-        <span className="text-[11px] text-muted-foreground">
+        <span className="text-xs text-muted-foreground">
           Endpoint hoặc model đã đổi
         </span>
         <Badge
           variant="outline"
-          className="h-3.5 px-1 text-[9px] font-normal bg-destructive/10 text-destructive border-destructive/20"
+          className="h-3.5 px-1 text-xs font-normal bg-destructive/10 text-destructive border-destructive/20"
         >
           Cần đồng bộ lại
         </Badge>
@@ -140,18 +140,18 @@ function CapacitySummary({ model }: { model: ModelProvider }) {
   }
   if (parts.length === 0) {
     if (!model.capabilities.includes("chat")) {
-      return <span className="text-[11px] text-muted-foreground">—</span>;
+      return <span className="text-xs text-muted-foreground">—</span>;
     }
     parts.push("Ngữ cảnh 32k · Đầu ra 4k");
   }
   return (
     <div className="space-y-0.5">
-      <span className="font-mono text-[11px] text-muted-foreground">
+      <span className="font-mono text-xs text-muted-foreground">
         {parts.join(" · ")}
       </span>
       <Badge
         variant="outline"
-        className={`h-3.5 px-1 text-[9px] font-normal ${SOURCE_BADGES[source]}`}
+        className={`h-3.5 px-1 text-xs font-normal ${SOURCE_BADGES[source]}`}
       >
         {SOURCE_LABELS[source]}
       </Badge>
@@ -429,7 +429,7 @@ function ProviderDetailSheetContent({
                 </SheetTitle>
                 <Badge
                   variant="outline"
-                  className="text-[10px] h-4.5 px-1.5 font-normal"
+                  className="text-xs h-4.5 px-1.5 font-normal"
                 >
                   {familyMeta.label}
                 </Badge>
@@ -475,14 +475,14 @@ function ProviderDetailSheetContent({
                     <span className="inline-flex items-center gap-1.5 font-medium text-foreground bg-background px-2 py-0.5 rounded border border-border/70 text-xs">
                       <Key className="size-3 text-emerald-600 dark:text-emerald-400 shrink-0" />
                       <span>{activeKey.name}</span>
-                      <span className="font-mono text-[11px] text-muted-foreground">
+                      <span className="font-mono text-xs text-muted-foreground">
                         ({activeKey.masked_hint})
                       </span>
                     </span>
                   ) : (
                     <Badge
                       variant="outline"
-                      className="text-[10px] h-4.5 text-amber-600 border-amber-500/30 bg-amber-500/10 font-normal"
+                      className="text-xs h-4.5 text-amber-600 border-amber-500/30 bg-amber-500/10 font-normal"
                     >
                       Chưa có khóa API
                     </Badge>
@@ -511,17 +511,17 @@ function ProviderDetailSheetContent({
                 <div className="flex items-center gap-1.5">
                   <span className="text-muted-foreground">Trạng thái:</span>
                   {connection.last_probe_status === "success" ? (
-                    <span className="inline-flex items-center gap-1 font-medium text-emerald-600 dark:text-emerald-400 text-[11px]">
+                    <span className="inline-flex items-center gap-1 font-medium text-emerald-600 dark:text-emerald-400 text-xs">
                       <CheckCircle2 className="size-3.5" />
                       <span>Sẵn sàng phục vụ</span>
                     </span>
                   ) : connection.last_probe_status === "failed" ? (
-                    <span className="inline-flex items-center gap-1 font-medium text-destructive text-[11px]">
+                    <span className="inline-flex items-center gap-1 font-medium text-destructive text-xs">
                       <AlertCircle className="size-3.5" />
                       <span>Lỗi kết nối</span>
                     </span>
                   ) : (
-                    <span className="text-muted-foreground text-[11px]">
+                    <span className="text-muted-foreground text-xs">
                       Chưa kiểm tra độ trễ
                     </span>
                   )}
@@ -531,7 +531,7 @@ function ProviderDetailSheetContent({
                   testResult?.latency_ms !== undefined && (
                     <Badge
                       variant="outline"
-                      className="text-[10px] h-4 font-mono font-normal"
+                      className="text-xs h-4 font-mono font-normal"
                     >
                       Độ trễ: {testResult.latency_ms} ms
                     </Badge>
@@ -551,12 +551,12 @@ function ProviderDetailSheetContent({
                         : "Lỗi kết nối"}
                     </span>
                     {testResult.latency_ms && (
-                      <span className="font-mono text-[11px]">
+                      <span className="font-mono text-xs">
                         {testResult.latency_ms}ms
                       </span>
                     )}
                   </AlertTitle>
-                  <AlertDescription className="text-[11px] mt-1 space-y-1">
+                  <AlertDescription className="text-xs mt-1 space-y-1">
                     <p>{testResult.detail}</p>
                     {activeKey && (
                       <p className="text-muted-foreground flex items-center gap-1 pt-0.5">
@@ -582,7 +582,7 @@ function ProviderDetailSheetContent({
                     <Sparkles className="size-3" />
                     Máy chủ công bố {testResult.models.length} model
                   </span>
-                  <span className="text-[10px] text-muted-foreground">
+                  <span className="text-xs text-muted-foreground">
                     Bấm để đăng ký nhanh
                   </span>
                 </div>
@@ -592,7 +592,7 @@ function ProviderDetailSheetContent({
                       key={mName}
                       type="button"
                       onClick={() => onOpenAddModel(connection, mName)}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-mono bg-background border hover:border-primary hover:text-primary transition-colors"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-mono bg-background border hover:border-primary hover:text-primary transition-colors"
                       title="Đăng ký model này"
                     >
                       <span>{mName}</span>
@@ -621,7 +621,7 @@ function ProviderDetailSheetContent({
                     <span>Mô hình AI</span>
                     <Badge
                       variant="secondary"
-                      className="h-4 px-1 text-[10px] ml-1"
+                      className="h-5 px-1 text-xs ml-1"
                     >
                       {models.length}
                     </Badge>
@@ -635,7 +635,7 @@ function ProviderDetailSheetContent({
                     <span>Khóa API</span>
                     <Badge
                       variant="secondary"
-                      className="h-4 px-1 text-[10px] ml-1"
+                      className="h-5 px-1 text-xs ml-1"
                     >
                       {keys.length}
                     </Badge>
@@ -689,7 +689,7 @@ function ProviderDetailSheetContent({
                   <div className="rounded-lg border border-border/60 bg-card overflow-hidden">
                     <Table>
                       <TableHeader>
-                        <TableRow className="h-9 text-[11px] bg-muted/20">
+                        <TableRow className="h-9 text-xs bg-muted/20">
                           <TableHead className="w-[170px]">
                             Tên mô hình
                           </TableHead>
@@ -715,7 +715,7 @@ function ProviderDetailSheetContent({
                                     <Badge
                                       key={cap}
                                       variant="outline"
-                                      className={`text-[9px] h-3.5 px-1 font-normal ${meta?.badgeColor ?? ""}`}
+                                      className={`text-xs h-3.5 px-1 font-normal ${meta?.badgeColor ?? ""}`}
                                     >
                                       {cap.toUpperCase()}
                                     </Badge>
@@ -806,7 +806,7 @@ function ProviderDetailSheetContent({
                       <span className="text-xs font-semibold text-foreground block">
                         Khóa API đã lưu trên máy chủ ({keys.length})
                       </span>
-                      <span className="text-[11px] text-muted-foreground">
+                      <span className="text-xs text-muted-foreground">
                         Hệ thống tự động dùng khóa đang hoạt động có mức ưu tiên
                         cao nhất.
                       </span>
@@ -853,23 +853,23 @@ function ProviderDetailSheetContent({
                               {k.status === "active" ? (
                                 <Badge
                                   variant="outline"
-                                  className="h-4.5 text-[10px] bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/20 font-medium"
+                                  className="h-5.5 text-xs bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/20 font-medium"
                                 >
                                   Khóa chính (Đang dùng gửi request)
                                 </Badge>
                               ) : (
                                 <Badge
                                   variant="secondary"
-                                  className="h-4 text-[10px]"
+                                  className="h-5 text-xs"
                                 >
                                   {k.status}
                                 </Badge>
                               )}
-                              <span className="text-[10px] text-muted-foreground font-mono">
+                              <span className="text-xs text-muted-foreground font-mono">
                                 Ưu tiên: {k.priority}
                               </span>
                             </div>
-                            <div className="flex items-center gap-1.5 font-mono text-[11px] text-muted-foreground">
+                            <div className="flex items-center gap-1.5 font-mono text-xs text-muted-foreground">
                               <span>Mã che đã lưu:</span>
                               <span className="font-semibold text-foreground bg-muted/60 px-1.5 py-0.5 rounded border border-border/50">
                                 {k.masked_hint || "sk-••••••••"}
@@ -909,7 +909,7 @@ function ProviderDetailSheetContent({
                           type="button"
                           variant="ghost"
                           size="sm"
-                          className="h-6 px-2 text-[11px]"
+                          className="h-6 px-2 text-xs"
                           onClick={() => setShowAddKeyForm(false)}
                         >
                           Hủy
@@ -1089,7 +1089,7 @@ function ProviderDetailSheetContent({
                       <p className="font-medium text-foreground">
                         Xóa nhà cung cấp AI này
                       </p>
-                      <p className="text-muted-foreground text-[11px]">
+                      <p className="text-muted-foreground text-xs">
                         Hành động này sẽ xóa toàn bộ model và khóa API liên kết.
                       </p>
                     </div>

@@ -6,7 +6,7 @@ from dataclasses import replace
 import pdf_inspector
 import pymupdf
 
-from qnu.domains.ocr.artifacts.render import RenderedDocument, _render_lock
+from qnu.domains.ocr.artifacts.render import RenderedDocument, _mupdf_lock, _render_lock
 from qnu.domains.ocr.native import NativePlan, _page, _usable
 from qnu.platform.errors import AppException
 
@@ -36,7 +36,7 @@ def extract_pdf(payload: bytes, rendered: RenderedDocument) -> NativePlan:
             code="pdf_inspector_page_mismatch",
             status_code=422,
         )
-    with pymupdf.open(stream=payload, filetype="pdf") as document:
+    with _mupdf_lock, pymupdf.open(stream=payload, filetype="pdf") as document:
         geometry = {index: _geometry(page) for index, page in enumerate(document)}
         requested = [
             (index, [list(rect) for rect in regions])

@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass, replace
 
 import pymupdf
 
-from qnu.domains.ocr.artifacts.render import RenderedDocument, _render_lock
+from qnu.domains.ocr.artifacts.render import RenderedDocument, _mupdf_lock, _render_lock
 from qnu.domains.ocr.layout import Block, Cell, PageLayout, Table
 from qnu.domains.ocr.native_order import reading_order
 from qnu.domains.ocr.native_tables import read_table, table_regions
@@ -193,7 +193,7 @@ def extract_native(payload: bytes, rendered: RenderedDocument) -> NativePlan:
             status_code=422,
         )
     data = rendered.fixed_layout_pdf if rendered.extension == ".docx" else payload
-    with pymupdf.open(stream=data, filetype="pdf") as document:
+    with _mupdf_lock, pymupdf.open(stream=data, filetype="pdf") as document:
         pages = tuple(
             _page(page, i, rendered.pages[i - 1].blank) for i, page in enumerate(document, 1)
         )

@@ -11,11 +11,14 @@ plain identifiers captured before the transaction failed.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import unicodedata
 from dataclasses import dataclass
+from pathlib import Path
 
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,6 +27,11 @@ from qnu.domains.knowledge.artifacts.files import (
     StoredFile,
     build_storage_key,
     detect_stored_file,
+    detect_stored_file_path,
+)
+from qnu.domains.knowledge.document_identity import (
+    extract_document_identity,
+    normalize_document_number,
 )
 from qnu.domains.knowledge.ids import new_id
 from qnu.domains.knowledge.models import (
@@ -32,14 +40,33 @@ from qnu.domains.knowledge.models import (
     KBSourceRevision,
     KBUploadRequest,
 )
-from qnu.domains.knowledge.policies.access import load_collection, load_revision, load_source
+from qnu.domains.knowledge.policies.access import (
+    WRITE_ROLES,
+    load_collection,
+    load_revision,
+    load_source,
+)
 from qnu.domains.lifecycle.guards import visible
-from qnu.domains.workspaces.access import actor_ref
+from qnu.domains.workspaces.access import actor_ref, resolve_workspace_access
 from qnu.domains.workspaces.models import Workspace
 from qnu.domains.workspaces.public_api import record_workspace_event
 from qnu.platform.errors import AppException, Conflict, DependencyUnavailable, EntityNotFound
+from qnu.platform.logging import get_logger
 from qnu.ports.blob_store import BlobStore
 from qnu.ports.job_queue import JobQueue
+
+logger = get_logger(__name__)
+
+
+async def _cleanup_uploaded_blob(blob_store: BlobStore, storage_key: str) -> None:
+    """Best-effort removal of a newly written blob when DB persistence fails."""
+    try:
+        if hasattr(blob_store, "purge"):
+            await blob_store.purge(storage_key)
+        else:
+            await blob_store.delete(storage_key)
+    except Exception:
+        logger.warning("source_upload_blob_cleanup_failed", storage_key=storage_key)
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,7 +128,10 @@ class SourceService:
         *,
         file_name: str,
         title: str | None,
-        payload: bytes,
+        payload: bytes | None = None,
+        file_path: Path | None = None,
+        file_size: int | None = None,
+        file_sha256: str | None = None,
         max_bytes: int,
         actor: AuthActor,
         idempotency_key: str | None = None,
@@ -110,6 +140,7 @@ class SourceService:
         folder_id: str | None = None,
         auto_extract: bool = True,
         job_queue: JobQueue | None = None,
+        lock_workspace: bool = False,
     ) -> UploadOutcome:
         ref = actor_ref(actor)
         workspace_id = workspace.id
@@ -119,9 +150,21 @@ class SourceService:
                 code="revision_title_not_supported",
                 status_code=422,
             )
-        stored = detect_stored_file(file_name, payload, max_bytes)
+        if file_path is not None:
+            stored = await asyncio.to_thread(
+                detect_stored_file_path,
+                file_name,
+                file_path,
+                file_size or 0,
+                file_sha256 or "",
+                max_bytes,
+            )
+        else:
+            stored = detect_stored_file(file_name, payload or b"", max_bytes)
         effective_title = (
-            ((title or "").strip() or stored.file_name)[:255] if source_id is None else None
+            unicodedata.normalize("NFC", ((title or "").strip() or stored.file_name))[:255]
+            if source_id is None
+            else None
         )
         request_hash = _request_hash(
             workspace_id, collection_id, source_id, stored, effective_title
@@ -165,8 +208,20 @@ class SourceService:
             raise await self._duplicate_error(db, workspace_id, owner, source_id)
 
         storage_key = build_storage_key(workspace_id, scoped_collection_id, stored.sha256)
+        created_blob = False
         try:
-            await blob_store.put_bytes(storage_key, payload, stored.content_type)
+            existed_before = (
+                await blob_store.exists(storage_key) if hasattr(blob_store, "exists") else False
+            )
+            if file_path is not None:
+                if hasattr(blob_store, "put_file"):
+                    await blob_store.put_file(storage_key, file_path, stored.content_type)
+                else:
+                    raw = await asyncio.to_thread(file_path.read_bytes)
+                    await blob_store.put_bytes(storage_key, raw, stored.content_type)
+            else:
+                await blob_store.put_bytes(storage_key, payload or b"", stored.content_type)
+            created_blob = not existed_before
         except Exception as exc:
             raise DependencyUnavailable(
                 "Không ghi được tệp vào kho lưu trữ; chưa tạo nguồn tài liệu.",
@@ -174,6 +229,12 @@ class SourceService:
             ) from exc
 
         try:
+            # Acquire the workspace row lock only for the short DB write phase so
+            # concurrent uploads stream to temp disk and object storage in parallel.
+            if lock_workspace:
+                await resolve_workspace_access(
+                    db, actor, workspace_id, required_roles=WRITE_ROLES, for_update=True
+                )
             if source_id is None:
                 source, revision = await self._create_source(
                     db,
@@ -223,19 +284,32 @@ class SourceService:
             await db.commit()
         except IntegrityError:
             await db.rollback()
-            return await self._resolve_conflict(
-                db,
-                workspace_id=workspace_id,
-                collection_id=scoped_collection_id,
-                source_id=source_id,
-                stored=stored,
-                request_hash=request_hash,
-                ref=ref,
-                idempotency_key=idempotency_key,
-                title=effective_title,
-            )
+            try:
+                return await self._resolve_conflict(
+                    db,
+                    workspace_id=workspace_id,
+                    collection_id=scoped_collection_id,
+                    source_id=source_id,
+                    stored=stored,
+                    request_hash=request_hash,
+                    ref=ref,
+                    idempotency_key=idempotency_key,
+                    title=effective_title,
+                )
+            except Exception:
+                if (
+                    created_blob
+                    and await self._content_owner(db, scoped_collection_id, stored.sha256) is None
+                ):
+                    await _cleanup_uploaded_blob(blob_store, storage_key)
+                raise
         except Exception:
             await db.rollback()
+            if (
+                created_blob
+                and await self._content_owner(db, scoped_collection_id, stored.sha256) is None
+            ):
+                await _cleanup_uploaded_blob(blob_store, storage_key)
             raise
 
         await db.refresh(source)
@@ -336,6 +410,75 @@ class SourceService:
         await db.refresh(source)
         return source, await self._current_revision(db, source)
 
+    async def document_numbers_for_sources(
+        self,
+        db: AsyncSession,
+        workspace_id: str,
+        collection_id: str,
+        source_ids: list[str],
+    ) -> dict[str, str]:
+        """Resolve auto-detected document numbers from active index chunks or compiled versions."""
+        if not source_ids:
+            return {}
+        resolved: dict[str, str] = {}
+        bind = db.get_bind()
+        dialect_name = getattr(getattr(bind, "dialect", None), "name", "")
+        if dialect_name == "postgresql":
+            idx_rows = (
+                await db.execute(
+                    text("""
+                        SELECT DISTINCT ON (rev.source_id)
+                               rev.source_id,
+                               c.structure->'context'->>'document_number' AS doc_num
+                        FROM kb_index_runs r
+                        JOIN kb_index_inputs ii ON ii.run_id = r.id
+                        JOIN kb_index_chunks c ON c.run_id = r.id AND c.input_id = ii.id
+                        JOIN kb_compiled_versions cv ON cv.id = ii.version_id
+                        JOIN kb_compilation_inputs ci ON ci.run_id = cv.compilation_run_id
+                        JOIN ocr_processing_runs ocr ON ocr.id = ci.ocr_run_id
+                        JOIN kb_source_revisions rev ON rev.id = ocr.revision_id
+                        WHERE r.workspace_id = :ws
+                          AND r.collection_id = :col
+                          AND r.is_active = true
+                          AND rev.source_id = ANY(:sids)
+                          AND c.structure->'context'->>'document_number' IS NOT NULL
+                        ORDER BY rev.source_id, c.ordinal ASC
+                    """),
+                    {"ws": workspace_id, "col": collection_id, "sids": list(source_ids)},
+                )
+            ).all()
+            for sid, doc_num in idx_rows:
+                if doc_num:
+                    resolved[str(sid)] = str(doc_num)
+
+            missing = [sid for sid in source_ids if sid not in resolved]
+            if missing:
+                ver_rows = (
+                    await db.execute(
+                        text("""
+                            SELECT DISTINCT ON (rev.source_id)
+                                   rev.source_id,
+                                   cv.retrieval_metadata
+                            FROM kb_compiled_versions cv
+                            JOIN kb_compilation_inputs ci ON ci.run_id = cv.compilation_run_id
+                            JOIN ocr_processing_runs ocr ON ocr.id = ci.ocr_run_id
+                            JOIN kb_source_revisions rev ON rev.id = ocr.revision_id
+                            WHERE cv.workspace_id = :ws
+                              AND cv.collection_id = :col
+                              AND rev.source_id = ANY(:sids)
+                            ORDER BY rev.source_id, cv.created_at DESC
+                        """),
+                        {"ws": workspace_id, "col": collection_id, "sids": missing},
+                    )
+                ).all()
+                for sid, meta in ver_rows:
+                    if not isinstance(meta, list):
+                        continue
+                    ident = extract_document_identity(meta, None, [])
+                    if ident.document_number:
+                        resolved[str(sid)] = ident.document_number
+        return resolved
+
     async def rename(
         self,
         db: AsyncSession,
@@ -344,20 +487,34 @@ class SourceService:
         source_id: str,
         title: str,
         actor: AuthActor,
+        *,
+        document_number: str | None = None,
+        update_document_number: bool = False,
     ) -> tuple[KBSource, KBSourceRevision]:
-        clean_title = title.strip()
+        clean_title = unicodedata.normalize("NFC", title.strip())
         if not clean_title:
             raise AppException(
                 "Tiêu đề không được để trống.", code="invalid_title", status_code=422
             )
         source = await load_source(db, workspace.id, collection_id, source_id, for_update=True)
         source.title = clean_title[:255]
+        if update_document_number:
+            raw_num = unicodedata.normalize("NFC", (document_number or "").strip())
+            if not raw_num:
+                source.document_number = None
+            else:
+                normalized = normalize_document_number(raw_num)
+                source.document_number = (normalized or raw_num)[:120]
         await record_workspace_event(
             db,
             workspace_id=workspace.id,
             actor=actor,
             action="source.renamed",
-            detail={"source_id": source.id, "title": source.title},
+            detail={
+                "source_id": source.id,
+                "title": source.title,
+                **({"document_number": source.document_number} if update_document_number else {}),
+            },
         )
         await db.commit()
         await db.refresh(source)

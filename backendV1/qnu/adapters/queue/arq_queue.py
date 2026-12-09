@@ -4,20 +4,54 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import timedelta
 
 from arq import create_pool
 from arq.connections import ArqRedis, RedisSettings
 
 from qnu.platform.errors import DependencyUnavailable
 
+FAST_LANE_FUNCTIONS = frozenset(
+    {
+        "preparation_job",
+        "compile_run",
+        "index_sync",
+        "source_purge_job",
+        "ocr_reconcile_queued",
+        "spelling_reconcile",
+        "compilation_reconcile",
+        "compiler_review_reconcile",
+        "preparation_reconcile",
+        "index_reconcile",
+        "index_maintenance",
+        "operations_reconcile",
+        "evidence_backup_job",
+        "evidence_backup_delete",
+    }
+)
+
 
 class ArqJobQueue:
     """Lazy pool: a Redis outage must not prevent the API process from starting."""
 
-    def __init__(self, redis_url: str, queue_name: str) -> None:
+    supports_defer: bool = True
+
+    def __init__(
+        self,
+        redis_url: str,
+        queue_name: str,
+        *,
+        fast_queue_name: str | None = None,
+    ) -> None:
         self._redis_url = redis_url
         self._queue_name = queue_name
+        self._fast_queue_name = fast_queue_name
         self._pool: ArqRedis | None = None
+
+    def queue_for(self, function: str) -> str:
+        if self._fast_queue_name and function in FAST_LANE_FUNCTIONS:
+            return self._fast_queue_name
+        return self._queue_name
 
     async def _get_pool(self) -> ArqRedis:
         if self._pool is None:
@@ -26,12 +60,19 @@ class ArqJobQueue:
             )
         return self._pool
 
-    async def enqueue(self, function: str, *args: object, job_id: str | None = None) -> bool:
+    async def enqueue(
+        self,
+        function: str,
+        *args: object,
+        job_id: str | None = None,
+        defer_seconds: float | None = None,
+    ) -> bool:
         try:
             pool = await self._get_pool()
-            job = await pool.enqueue_job(
-                function, *args, _job_id=job_id, _queue_name=self._queue_name
-            )
+            kwargs: dict = {"_job_id": job_id, "_queue_name": self.queue_for(function)}
+            if defer_seconds is not None and defer_seconds > 0:
+                kwargs["_defer_by"] = timedelta(seconds=defer_seconds)
+            job = await pool.enqueue_job(function, *args, **kwargs)
         except Exception as exc:
             # Drop a broken pool so the next call reconnects instead of reusing it.
             self._pool = None

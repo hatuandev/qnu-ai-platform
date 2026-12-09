@@ -103,3 +103,53 @@ def test_other_routes_reject_a_guardrail_category():
         RoutedTurn.model_validate(_turn(route="knowledge", answer=None))
     with pytest.raises(ValidationError):
         RoutedTurn.model_validate(_turn(route="greeting", guardrail_category="other_school"))
+
+
+def test_parse_routed_turn_handles_fences_extra_keys_and_guardrail_default():
+    from qnu.domains.conversations.routing import parse_routed_turn
+
+    fenced = """```json
+    {
+      "route": "guardrail",
+      "answer": "Xin lỗi, tôi chỉ hỗ trợ tư vấn tuyển sinh QNU.",
+      "standalone_question": "",
+      "needs_clarification": true,
+      "guardrail_category": null,
+      "extra_note": "ignored"
+    }
+    ```"""
+    parsed = parse_routed_turn(
+        fenced,
+        guard_categories=["privacy", "other_school", "out_of_scope"],
+        fallback_question="Viết code Python quicksort",
+    )
+    assert parsed.route == "guardrail"
+    assert parsed.guardrail_category == "out_of_scope"
+    assert parsed.needs_clarification is False
+    assert parsed.standalone_question == "Viết code Python quicksort"
+
+
+def test_query_scope_deduplicates_case_only_abbreviation_expansions():
+    from qnu.domains.knowledge.index.query_scope import resolve
+    from qnu.domains.knowledge.metadata import MetadataFilter
+
+    structures = [
+        {
+            "document_id": "doc_1",
+            "issued_year": 2026,
+            "units": [{"target": "document", "values": {"issued_year": 2026}}],
+            "search_context": {
+                "glossary": [
+                    {"alias": "KV1", "expansion": "Khu vực 1"},
+                    {"alias": "KV1", "expansion": "khu vực 1"},
+                ]
+            },
+        }
+    ]
+    expanded, _filters, _trace = resolve(
+        "Mức điểm ưu tiên KV1 năm 2026 là bao nhiêu?",
+        MetadataFilter(),
+        structures,
+    )
+    assert "Khu vực 1" in expanded or "khu vực 1" in expanded
+

@@ -103,6 +103,20 @@ def extract_codes_from_text(text: str) -> list[str]:
     return [match.strip() for match in _CODE_PATTERN.findall(text or "")]
 
 
+def _iter_strings(obj: Any) -> list[str]:
+    found: list[str] = []
+    stack = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            found.append(cur)
+        elif isinstance(cur, dict):
+            stack.extend(cur.values())
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+    return found
+
+
 def scan_for_confusables(
     query: str,
     sources: list[EvidenceSource],
@@ -113,9 +127,8 @@ def scan_for_confusables(
     for s in sources:
         source_codes.update(extract_codes_from_text(s.text))
         if s.structure:
-            for v in s.structure.values():
-                if isinstance(v, str):
-                    source_codes.update(extract_codes_from_text(v))
+            for val in _iter_strings(s.structure):
+                source_codes.update(extract_codes_from_text(val))
 
     results: list[dict[str, Any]] = []
     pool = sorted(source_codes)

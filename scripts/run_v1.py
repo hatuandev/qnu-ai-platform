@@ -234,32 +234,73 @@ def stop_services(processes: list[subprocess.Popen]) -> None:
 
 def process_environment(command: list[str]) -> dict[str, str]:
     environment = dict(os.environ)
+    environment.setdefault("PYTHONFAULTHANDLER", "1")
     if "qnu.main:app" in command:
         # Root .env may belong to legacy; match the actual V1 uvicorn port in logs.
         environment["PORT"] = "8002"
     return environment
 
 
+SUPERVISED_SERVICES = frozenset({"frontend", "worker"})
+SUPERVISOR_MAX_RESTARTS = 10
+SUPERVISOR_WINDOW_SECONDS = 300.0
+SUPERVISOR_BACKOFF_SECONDS = {"frontend": 1.0, "worker": 2.0}
+
+
+def _service_label(args: list[str]) -> str:
+    if "qnu.main:app" in args:
+        return "api"
+    if "qnu.workers.settings.WorkerSettings" in args:
+        return "worker"
+    if any("vite" in str(arg).lower() or arg == "--strictPort" for arg in args):
+        return "frontend"
+    return Path(args[-1]).name if args else "service"
+
+
+def _spawn_service(cwd: Path, args: list[str]) -> subprocess.Popen:
+    options = (
+        {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+        if os.name == "nt"
+        else {"start_new_session": True}
+    )
+    return subprocess.Popen(args, cwd=cwd, env=process_environment(args), **options)
+
+
 def run_services(plan: list[tuple[Path, list[str]]]) -> int:
     processes: list[subprocess.Popen] = []
+    restart_history: dict[int, list[float]] = {}
+    multi_service = len(plan) > 1
     try:
         for cwd, args in plan:
-            options = (
-                {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
-                if os.name == "nt"
-                else {"start_new_session": True}
-            )
-            processes.append(
-                subprocess.Popen(
-                    args, cwd=cwd, env=process_environment(args), **options
-                )
-            )
+            processes.append(_spawn_service(cwd, args))
         while True:
-            for process in processes:
+            for index, process in enumerate(processes):
                 code = process.poll()
                 if code is not None:
+                    cwd, args = plan[index]
+                    label = _service_label(args)
+                    if multi_service and label in SUPERVISED_SERVICES:
+                        now = time.monotonic()
+                        recent = [
+                            ts
+                            for ts in restart_history.get(index, [])
+                            if now - ts <= SUPERVISOR_WINDOW_SECONDS
+                        ]
+                        if len(recent) < SUPERVISOR_MAX_RESTARTS:
+                            recent.append(now)
+                            restart_history[index] = recent
+                            delay = SUPERVISOR_BACKOFF_SECONDS.get(label, 1.0)
+                            print(
+                                f"V1 {label} service exited ({code}); restarting only {label} "
+                                f"in {delay:.0f}s ({len(recent)}/{SUPERVISOR_MAX_RESTARTS}) "
+                                "while keeping other services running.",
+                                file=sys.stderr,
+                            )
+                            time.sleep(delay)
+                            processes[index] = _spawn_service(cwd, args)
+                            continue
                     print(
-                        f"V1 service exited ({code}); stopping the other services of this session.",
+                        f"V1 {label} service exited ({code}); stopping the other services of this session.",
                         file=sys.stderr,
                     )
                     return code or 1

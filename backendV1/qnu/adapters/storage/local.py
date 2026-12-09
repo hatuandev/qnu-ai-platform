@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import shutil
 import tempfile
 import threading
 import time
@@ -23,6 +24,22 @@ def _read_with_sharing_retry(path: Path) -> bytes:
     for attempt in range(6):
         try:
             return path.read_bytes()
+        except PermissionError:
+            if attempt == 5:
+                raise
+            time.sleep(0.005 * (2**attempt))
+    raise AssertionError("unreachable")
+
+
+def _sha256_with_sharing_retry(path: Path) -> str:
+    """Chunked SHA-256 verification with Windows sharing-violation tolerance."""
+    for attempt in range(6):
+        try:
+            digest = hashlib.sha256()
+            with path.open("rb") as handle:
+                while chunk := handle.read(1024 * 1024):
+                    digest.update(chunk)
+            return digest.hexdigest()
         except PermissionError:
             if attempt == 5:
                 raise
@@ -105,7 +122,7 @@ class LocalBlobStore:
 
         return await asyncio.to_thread(remove)
 
-    async def put_bytes(self, key: str, payload: bytes, content_type: str | None = None) -> str:
+    def _write_staged(self, key: str, writer, verifier) -> str:
         path = self._path(key)
 
         def _publish() -> None:
@@ -116,14 +133,13 @@ class LocalBlobStore:
             ) as staging:
                 temporary = Path(staging.name)
             try:
-                if temporary.write_bytes(payload) != len(payload):
-                    raise OSError("Incomplete staged blob write.")
+                writer(temporary)
                 try:
                     os.replace(temporary, path)
                 except PermissionError:
                     # Concurrent Windows renames may reject the losing writer.
                     # Success requires proof that the complete payload is present.
-                    if _read_with_sharing_retry(path) != payload:
+                    if not verifier(path):
                         raise
             finally:
                 temporary.unlink(missing_ok=True)
@@ -133,11 +149,64 @@ class LocalBlobStore:
             with _WRITE_LOCKS[hash(normalized) % len(_WRITE_LOCKS)]:
                 _publish()
 
-        await asyncio.to_thread(_write)
+        _write()
         return key
+
+    async def put_bytes(self, key: str, payload: bytes, content_type: str | None = None) -> str:
+        def _writer(temporary: Path) -> None:
+            if temporary.write_bytes(payload) != len(payload):
+                raise OSError("Incomplete staged blob write.")
+
+        return await asyncio.to_thread(
+            self._write_staged,
+            key,
+            _writer,
+            lambda path: _read_with_sharing_retry(path) == payload,
+        )
+
+    async def put_file(
+        self, key: str, source_path: Path, content_type: str | None = None
+    ) -> str:
+        expected_sha = await asyncio.to_thread(_sha256_with_sharing_retry, source_path)
+
+        def _writer(temporary: Path) -> None:
+            with source_path.open("rb") as src, temporary.open("wb") as dst:
+                shutil.copyfileobj(src, dst, 1024 * 1024)
+
+        return await asyncio.to_thread(
+            self._write_staged,
+            key,
+            _writer,
+            lambda path: _sha256_with_sharing_retry(path) == expected_sha,
+        )
 
     async def get_bytes(self, key: str) -> bytes:
         return await asyncio.to_thread(_read_with_sharing_retry, self._path(key))
+
+    async def sha256_of(self, key: str) -> str | None:
+        """Stream SHA-256 in 1 MiB chunks without loading the whole object into RAM."""
+        path = self._path(key)
+
+        def _digest() -> str | None:
+            if not path.exists():
+                return None
+            try:
+                return _sha256_with_sharing_retry(path)
+            except FileNotFoundError:
+                return None
+
+        return await asyncio.to_thread(_digest)
+
+    async def download_to_file(self, key: str, dest_path: Path) -> Path:
+        source = self._path(key)
+
+        def _copy() -> Path:
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            with source.open("rb") as src, dest_path.open("wb") as dst:
+                shutil.copyfileobj(src, dst, 1024 * 1024)
+            return dest_path
+
+        return await asyncio.to_thread(_copy)
 
     async def exists(self, key: str) -> bool:
         return await asyncio.to_thread(self._path(key).exists)

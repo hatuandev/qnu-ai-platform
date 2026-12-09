@@ -373,7 +373,7 @@ def test_required_citations_exceeding_neighbour_cap_are_not_dropped():
 
 def test_too_small_capacity_is_rejected_without_dropping_owned_units():
     with pytest.raises(AppException) as caught:
-        parts.plan_parts(material(), capacity=8000, structured=True)
+        parts.plan_parts(material(), capacity=6000, structured=True)
     assert caught.value.code == "compilation_review_segment_too_large"
 
 

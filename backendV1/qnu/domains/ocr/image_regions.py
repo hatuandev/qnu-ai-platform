@@ -110,7 +110,9 @@ def panel_regions(page):
 
 def image_pdf(payload: bytes):
     """Return deterministic image-only PDF pages and their original-image mapping."""
-    with pymupdf.open(stream=payload) as image, pymupdf.open() as document:
+    from qnu.domains.ocr.artifacts.render import _mupdf_lock
+
+    with _mupdf_lock, pymupdf.open(stream=payload) as image, pymupdf.open() as document:
         original = image[0]
         source_width = pymupdf.Pixmap(payload).width
         resolution = pymupdf.Matrix(

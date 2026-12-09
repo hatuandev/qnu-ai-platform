@@ -2,20 +2,22 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
+import math
 
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from qnu.domains.knowledge.compilation.artifact_store import (
+    find_artifact,
+    read_immutable_artifact,
+    store_immutable_artifact,
+)
 from qnu.domains.knowledge.compilation.models import (
     CompilationArtifact,
     CompilationRun,
     CompilationSegment,
     CompilationSegmentArtifact,
 )
-from qnu.domains.ocr.ids import new_id
-from qnu.platform.errors import Conflict, DependencyUnavailable, EntityNotFound
 from qnu.ports.blob_store import BlobStore
 
 TYPES = {
@@ -37,13 +39,44 @@ def json_bytes(value: object) -> bytes:
     return (json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
 
 
+def normalize_negative_zero_vector(values: list) -> list:
+    """Canonicalize IEEE-754 -0.0 to 0.0 so JSON payloads match PostgreSQL JSONB."""
+    return [
+        0.0 if isinstance(v, float) and v == 0.0 and math.copysign(1.0, v) < 0 else v
+        for v in values
+    ]
+
+
+def normalize_raw_embedding_body(raw_body: bytes) -> bytes:
+    """Normalize -0.0 inside raw embedding response JSON before persisting to storage."""
+    if b"-0.0" not in raw_body:
+        return raw_body
+    try:
+        parsed = json.loads(raw_body)
+    except ValueError:
+        return raw_body
+    rows = parsed.get("data") if isinstance(parsed, dict) else None
+    if not isinstance(rows, list):
+        return raw_body
+    changed = False
+    for item in rows:
+        embedding = item.get("embedding") if isinstance(item, dict) else None
+        if isinstance(embedding, list):
+            normalized = normalize_negative_zero_vector(embedding)
+            if any(
+                math.copysign(1.0, a) != math.copysign(1.0, b)
+                for a, b in zip(embedding, normalized, strict=True)
+                if isinstance(a, float) and isinstance(b, float)
+            ):
+                item["embedding"] = normalized
+                changed = True
+    if not changed:
+        return raw_body
+    return json.dumps(parsed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
 async def artifact(db: AsyncSession, run_id: str, kind: str) -> CompilationArtifact | None:
-    return await db.scalar(
-        select(CompilationArtifact).where(
-            CompilationArtifact.run_id == run_id,
-            CompilationArtifact.kind == kind,
-        )
-    )
+    return await find_artifact(db, CompilationArtifact, CompilationArtifact.run_id, run_id, kind)
 
 
 async def store(
@@ -53,34 +86,26 @@ async def store(
     kind: str,
     payload: bytes,
 ) -> CompilationArtifact:
-    sha = hashlib.sha256(payload).hexdigest()
-    old = await artifact(db, run.id, kind)
-    if old is not None:
-        if old.sha256 != sha:
-            raise Conflict(
-                "Artifact Compiler đã có nội dung khác.", code="compilation_artifact_conflict"
-            )
-        return old
     extension, content_type = TYPES[kind]
-    key = f"v1/workspaces/{run.workspace_id}/compilation/{run.id}/{kind}/{sha}.{extension}"
-    try:
-        await blob.put_bytes(key, payload, content_type)
-    except Exception as exc:
-        raise DependencyUnavailable(
-            "Không lưu được artifact Compiler.", code="storage_unavailable"
-        ) from exc
-    row = CompilationArtifact(
-        id=new_id("cart"),
-        run_id=run.id,
+    return await store_immutable_artifact(
+        db,
+        blob,
+        model=CompilationArtifact,
+        parent_col=CompilationArtifact.run_id,
+        parent_field="run_id",
+        parent_id=run.id,
+        id_prefix="cart",
         kind=kind,
-        blob_key=key,
-        sha256=sha,
-        size_bytes=len(payload),
+        payload=payload,
+        blob_key_template=(
+            f"v1/workspaces/{run.workspace_id}/compilation/{run.id}/{kind}/{{sha}}.{extension}"
+        ),
         content_type=content_type,
+        conflict_message="Artifact Compiler đã có nội dung khác.",
+        conflict_code="compilation_artifact_conflict",
+        store_error_message="Không lưu được artifact Compiler.",
+        verify_readback=False,
     )
-    db.add(row)
-    await db.flush()
-    return row
 
 
 async def read(
@@ -89,30 +114,27 @@ async def read(
     run: CompilationRun,
     kind: str,
 ) -> tuple[CompilationArtifact, bytes]:
-    row = await artifact(db, run.id, kind)
-    if row is None:
-        raise EntityNotFound("Chưa có artifact Compiler.", code="compilation_artifact_not_found")
-    try:
-        payload = await blob.get_bytes(row.blob_key)
-    except Exception as exc:
-        raise DependencyUnavailable(
-            "Không đọc được artifact Compiler.", code="compilation_artifact_missing"
-        ) from exc
-    if len(payload) != row.size_bytes or hashlib.sha256(payload).hexdigest() != row.sha256:
-        raise DependencyUnavailable(
-            "Artifact Compiler không khớp checksum.", code="compilation_artifact_mismatch"
-        )
-    return row, payload
+    return await read_immutable_artifact(
+        db,
+        blob,
+        model=CompilationArtifact,
+        parent_col=CompilationArtifact.run_id,
+        parent_id=run.id,
+        kind=kind,
+        not_found_message="Chưa có artifact Compiler.",
+        not_found_code="compilation_artifact_not_found",
+        read_error_message="Không đọc được artifact Compiler.",
+        read_error_code="compilation_artifact_missing",
+        mismatch_message="Artifact Compiler không khớp checksum.",
+        mismatch_code="compilation_artifact_mismatch",
+    )
 
 
 async def segment_artifact(
     db: AsyncSession, segment_id: str, kind: str
 ) -> CompilationSegmentArtifact | None:
-    return await db.scalar(
-        select(CompilationSegmentArtifact).where(
-            CompilationSegmentArtifact.segment_id == segment_id,
-            CompilationSegmentArtifact.kind == kind,
-        )
+    return await find_artifact(
+        db, CompilationSegmentArtifact, CompilationSegmentArtifact.segment_id, segment_id, kind
     )
 
 
@@ -125,41 +147,27 @@ async def store_segment(
     payload: bytes,
 ) -> CompilationSegmentArtifact:
     """Immutable per-part artifact; a retried part may only reuse identical bytes."""
-    sha = hashlib.sha256(payload).hexdigest()
-    old = await segment_artifact(db, segment.id, kind)
-    if old is not None:
-        if old.sha256 != sha:
-            raise Conflict(
-                "Artifact phần biên soạn đã có nội dung khác.",
-                code="compilation_segment_artifact_conflict",
-            )
-        return old
     extension, content_type = SEGMENT_TYPES[kind]
-    key = (
-        f"v1/workspaces/{run.workspace_id}/compilation/{run.id}/segments/"
-        f"{segment.segment_index:04d}/{kind}/{sha}.{extension}"
-    )
-    try:
-        await blob.put_bytes(key, payload, content_type)
-        saved = await blob.get_bytes(key)
-        if saved != payload:
-            raise ValueError("readback mismatch")
-    except Exception as exc:
-        raise DependencyUnavailable(
-            "Không lưu được artifact phần biên soạn.", code="storage_unavailable"
-        ) from exc
-    row = CompilationSegmentArtifact(
-        id=new_id("cart"),
-        segment_id=segment.id,
+    return await store_immutable_artifact(
+        db,
+        blob,
+        model=CompilationSegmentArtifact,
+        parent_col=CompilationSegmentArtifact.segment_id,
+        parent_field="segment_id",
+        parent_id=segment.id,
+        id_prefix="cart",
         kind=kind,
-        blob_key=key,
-        sha256=sha,
-        size_bytes=len(payload),
+        payload=payload,
+        blob_key_template=(
+            f"v1/workspaces/{run.workspace_id}/compilation/{run.id}/segments/"
+            f"{segment.segment_index:04d}/{kind}/{{sha}}.{extension}"
+        ),
         content_type=content_type,
+        conflict_message="Artifact phần biên soạn đã có nội dung khác.",
+        conflict_code="compilation_segment_artifact_conflict",
+        store_error_message="Không lưu được artifact phần biên soạn.",
+        verify_readback=True,
     )
-    db.add(row)
-    await db.flush()
-    return row
 
 
 async def read_segment(
@@ -168,21 +176,17 @@ async def read_segment(
     segment: CompilationSegment,
     kind: str,
 ) -> tuple[CompilationSegmentArtifact, bytes]:
-    row = await segment_artifact(db, segment.id, kind)
-    if row is None:
-        raise EntityNotFound(
-            "Chưa có artifact của phần biên soạn.", code="compilation_segment_artifact_not_found"
-        )
-    try:
-        payload = await blob.get_bytes(row.blob_key)
-    except Exception as exc:
-        raise DependencyUnavailable(
-            "Không đọc được artifact phần biên soạn.",
-            code="compilation_segment_artifact_missing",
-        ) from exc
-    if len(payload) != row.size_bytes or hashlib.sha256(payload).hexdigest() != row.sha256:
-        raise DependencyUnavailable(
-            "Artifact phần biên soạn không khớp checksum.",
-            code="compilation_segment_artifact_mismatch",
-        )
-    return row, payload
+    return await read_immutable_artifact(
+        db,
+        blob,
+        model=CompilationSegmentArtifact,
+        parent_col=CompilationSegmentArtifact.segment_id,
+        parent_id=segment.id,
+        kind=kind,
+        not_found_message="Chưa có artifact của phần biên soạn.",
+        not_found_code="compilation_segment_artifact_not_found",
+        read_error_message="Không đọc được artifact phần biên soạn.",
+        read_error_code="compilation_segment_artifact_missing",
+        mismatch_message="Artifact phần biên soạn không khớp checksum.",
+        mismatch_code="compilation_segment_artifact_mismatch",
+    )

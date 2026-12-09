@@ -45,26 +45,53 @@ def _build_markdown_table(rows: list[list[Cell]], col_count: int) -> str:
     lines = []
     if not rows:
         return ""
-    header_idx = 0
+    header_indices: list[int] = []
     for idx, r in enumerate(rows):
         if any(c.header for c in r):
-            header_idx = idx
+            header_indices.append(idx)
+        elif header_indices:
             break
+    if not header_indices:
+        header_indices = [0]
 
-    header_cells = [c.text.replace("\n", " ").strip() for c in rows[header_idx]]
-    # Pad to col_count if needed
+    header_set = set(header_indices)
+    if len(header_indices) == 1:
+        header_cells = [c.text.replace("\n", " ").strip() for c in rows[header_indices[0]]]
+    else:
+        col_parts: list[list[str]] = [[] for _ in range(col_count)]
+        occupied: set[tuple[int, int]] = set()
+        for r_pos, r_idx in enumerate(header_indices):
+            col = 0
+            for cell in rows[r_idx]:
+                while (r_pos, col) in occupied and col < col_count:
+                    col += 1
+                if col >= col_count:
+                    break
+                txt = cell.text.replace("\n", " ").strip()
+                cs = max(1, cell.col_span)
+                rs = max(1, cell.row_span)
+                for rr in range(r_pos, min(len(header_indices), r_pos + rs)):
+                    for cc in range(col, min(col_count, col + cs)):
+                        occupied.add((rr, cc))
+                if txt:
+                    for cc in range(col, min(col_count, col + cs)):
+                        if not col_parts[cc] or col_parts[cc][-1] != txt:
+                            col_parts[cc].append(txt)
+                col += cs
+        header_cells = [" / ".join(parts) for parts in col_parts]
+
     while len(header_cells) < col_count:
         header_cells.append("")
-    lines.append("| " + " | ".join(header_cells) + " |")
+    lines.append("| " + " | ".join(header_cells[:col_count]) + " |")
     lines.append("| " + " | ".join(["---"] * col_count) + " |")
 
     for idx, r in enumerate(rows):
-        if idx == header_idx:
+        if idx in header_set:
             continue
         row_cells = [c.text.replace("\n", " ").strip() for c in r]
         while len(row_cells) < col_count:
             row_cells.append("")
-        lines.append("| " + " | ".join(row_cells) + " |")
+        lines.append("| " + " | ".join(row_cells[:col_count]) + " |")
     return "\n".join(lines)
 
 
@@ -241,13 +268,29 @@ def extract_xlsx(payload: bytes, max_rows: int | None = None) -> tuple[RenderedD
             active_cols = active_cols[:MAX_TABLE_COLUMNS]
 
         col_count = len(active_cols)
-        header_determined = False
         kept_row_nums = [r[0][0] for r in non_summary_rows]
         kept_row_set = set(kept_row_nums)
 
-        for r_row in non_summary_rows:
-            is_header = not header_determined
-            header_determined = True
+        # Detect multi-tier Excel header height from row-0 vertical merges (e.g. A1:A2 paired
+        # with grouped parent headers C1:D1 over sub-headers C2, D2). Cap at 3 rows and leave
+        # at least 1 data row.
+        header_row_count = 1
+        if len(non_summary_rows) >= 3:
+            first_r_num = kept_row_nums[0]
+            max_header_span = 1
+            for c_idx in active_cols:
+                if (first_r_num, c_idx) in merged_slots:
+                    start_r, start_c, span_r, _ = merged_slots[(first_r_num, c_idx)]
+                    if start_r == first_r_num and start_c == c_idx and span_r > 1:
+                        active_span_r = sum(
+                            1 for rn in kept_row_nums if start_r <= rn < start_r + span_r
+                        )
+                        max_header_span = max(max_header_span, active_span_r)
+            if 2 <= max_header_span <= 3 and max_header_span < len(non_summary_rows):
+                header_row_count = max_header_span
+
+        for row_offset, r_row in enumerate(non_summary_rows):
+            is_header = row_offset < header_row_count
 
             curr_row_cells: list[Cell] = []
             col_pos = 0

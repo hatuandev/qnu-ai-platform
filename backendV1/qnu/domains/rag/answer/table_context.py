@@ -10,6 +10,7 @@ from qnu.domains.knowledge.index.table_dependencies import (  # noqa: F401
     dependencies,
     header_row,
     multitier_header,
+    resolve_table_headers,
     sequence,
     typed_header,
 )
@@ -46,8 +47,7 @@ def _ends_above(block: dict, top: float) -> bool:
 
 
 def _opens_table(block: dict) -> bool:
-    table = block["table"]
-    return header_row(table) or typed_header(table) or multitier_header(table) is not None
+    return bool(resolve_table_headers(block["table"]))
 
 
 def page_continuations(document: dict, proven: dict[str, dict]) -> dict[str, dict]:
@@ -133,9 +133,19 @@ async def bound_dependencies(
             assert_pinned(version, bundle)
             if bundles is not None:
                 bundles[binding.version_id] = bundle
-        for document in bundle.documents:
-            links = dependencies(document)
-            for ref, link in page_continuations(document, links).items():
-                links.setdefault(ref, link)
-            result.update({(binding.id, ref): link for ref, link in links.items()})
+        from qnu.domains.knowledge.index.artifact_cache import (
+            get_table_dependencies,
+            set_table_dependencies,
+        )
+
+        cached_links = get_table_dependencies(id(bundle), bundle.bundle_sha256)
+        if cached_links is None:
+            cached_links = {}
+            for document in bundle.documents:
+                links = dependencies(document)
+                for ref, link in page_continuations(document, links).items():
+                    links.setdefault(ref, link)
+                cached_links.update(links)
+            set_table_dependencies(id(bundle), bundle.bundle_sha256, cached_links)
+        result.update({(binding.id, ref): link for ref, link in cached_links.items()})
     return result

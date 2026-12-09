@@ -13,6 +13,7 @@ from qnu.domains.knowledge.publication.evidence import digest
 from qnu.domains.modelops.inference.service import prepare_chat_request
 from qnu.domains.modelops.public_api import resolve_chat_runtime
 from qnu.domains.modelops.usage.service import usage_service
+from qnu.domains.rag.answer.reasoning import split_reasoning_and_answer
 from qnu.platform.errors import AppException, Conflict
 from qnu.ports.chat_model import ChatMessage, ChatModel, ChatResponseError
 from qnu.ports.provider_execution import bind_usage
@@ -68,7 +69,7 @@ SITUATION = {
 
 class FallbackMessage(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    message: str = Field(min_length=1, max_length=2000)
+    message: str = Field(min_length=1, max_length=8000)
 
     @field_validator("message")
     @classmethod
@@ -80,6 +81,16 @@ class FallbackMessage(BaseModel):
         if is_prompt_echo(value):
             raise ValueError("Message không được lặp lại chỉ dẫn hệ thống.")
         return value.strip()
+
+
+def parse_fallback_message(raw: str) -> FallbackMessage:
+    """Strip reasoning tags and markdown JSON fences before validating FallbackMessage."""
+    _, cleaned = split_reasoning_and_answer(raw or "")
+    cleaned = cleaned.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+    return FallbackMessage.model_validate_json(cleaned)
 
 
 def messages_for(question: str, reason: str, persona: str) -> list[ChatMessage]:
@@ -157,7 +168,7 @@ async def compose(
     if current.inference_configuration_hash("answer") != inference_hash:
         raise Conflict("Model chat đã thay đổi.", code="chat_provider_changed")
     try:
-        parsed = FallbackMessage.model_validate_json(result.content)
+        parsed = parse_fallback_message(result.content)
     except (ValidationError, ValueError) as exc:
         if is_prompt_echo(result.content):
             return SAFE_FALLBACK_MESSAGE, {

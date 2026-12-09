@@ -40,7 +40,12 @@ async def authorize(
 
 
 async def document(
-    db: AsyncSession, workspace_id: str, collection_id: str, document_id: str, *, lock: bool = False
+    db: AsyncSession,
+    workspace_id: str,
+    collection_id: str,
+    document_id: str,
+    *,
+    lock: bool | str = False,
 ) -> CompiledDocument:
     statement = (
         select(CompiledDocument)
@@ -51,7 +56,9 @@ async def document(
         )
         .execution_options(populate_existing=True)
     )
-    if lock:
+    if lock == "share":
+        statement = statement.with_for_update(read=True)
+    elif lock:
         statement = statement.with_for_update()
     row = await db.scalar(statement)
     if row is None:

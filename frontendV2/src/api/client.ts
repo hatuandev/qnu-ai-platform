@@ -154,6 +154,22 @@ export type V1Client = {
     path: string,
     options?: Omit<V1RequestOptions, "responseType">,
   ) => Promise<string>;
+  streamPost: (
+    path: string,
+    body: unknown,
+    options: {
+      idempotencyKey?: string;
+      signal?: AbortSignal;
+      onEvent: (event: string, data: unknown) => void;
+    },
+  ) => Promise<void>;
+  streamGet: (
+    path: string,
+    options: {
+      signal?: AbortSignal;
+      onEvent: (event: string, data: unknown) => void;
+    },
+  ) => Promise<void>;
 };
 
 export type V1Fetch = (input: string, init?: RequestInit) => Promise<Response>;
@@ -386,6 +402,143 @@ export function createV1Client(options: V1ClientOptions = {}): V1Client {
     return parsed as T;
   }
 
+  async function streamSse(
+    method: "GET" | "POST",
+    path: string,
+    body: unknown,
+    streamOptions: {
+      idempotencyKey?: string;
+      signal?: AbortSignal;
+      onEvent: (event: string, data: unknown) => void;
+    },
+  ): Promise<void> {
+    const startingSessionId = getSessionId?.() ?? 0;
+    const headers = new Headers();
+    headers.set("Accept", "text/event-stream");
+    if (method === "POST") {
+      headers.set("Content-Type", "application/json");
+    }
+    const token = resolveToken?.() ?? null;
+    if (token) headers.set("Authorization", `Bearer ${token}`);
+    if (streamOptions.idempotencyKey) {
+      headers.set("Idempotency-Key", streamOptions.idempotencyKey);
+    }
+
+    let response: Response;
+    try {
+      response = await (fetchImpl ?? globalThis.fetch)(
+        buildV1Url(baseUrl, prefix, path),
+        {
+          method,
+          headers,
+          body: method === "POST" ? JSON.stringify(body) : undefined,
+          signal: streamOptions.signal,
+          credentials: "same-origin",
+        },
+      );
+    } catch (error) {
+      if (streamOptions.signal?.aborted) {
+        throw new ApiProblemError({
+          status: 0,
+          message: "Yêu cầu đã bị hủy.",
+          code: "request_aborted",
+        });
+      }
+      throw new ApiProblemError({
+        status: 0,
+        message:
+          error instanceof Error && error.message
+            ? `Không kết nối được máy chủ: ${error.message}`
+            : "Không kết nối được máy chủ.",
+        code: "network_error",
+      });
+    }
+
+    if (!response.ok) {
+      let problem: ProblemDetail | undefined;
+      if (isJsonResponse(response)) {
+        try {
+          problem = asProblem(await response.json());
+        } catch {
+          problem = undefined;
+        }
+      }
+      if (response.status === 401) {
+        onUnauthorized?.({ sessionId: startingSessionId, expired: true });
+      }
+      throw new ApiProblemError({
+        status: response.status,
+        message: problemMessage(problem, response.status),
+        code: problem?.code ?? `http_${response.status}`,
+        correlationId: problem?.correlation_id ?? null,
+        problem,
+      });
+    }
+
+    const reader = response.body?.getReader();
+    if (!reader) {
+      throw new ApiProblemError({
+        status: 0,
+        message: "Trình duyệt không hỗ trợ đọc luồng phản hồi.",
+        code: "stream_unsupported",
+      });
+    }
+
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+
+    const dispatchBlock = (block: string) => {
+      const lines = block.split(/\r?\n/);
+      let eventName = "message";
+      const dataLines: string[] = [];
+      for (const line of lines) {
+        if (!line || line.startsWith(":")) continue;
+        if (line.startsWith("event:")) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+      }
+      if (dataLines.length === 0) return;
+      const rawData = dataLines.join("\n");
+      let parsed: unknown = rawData;
+      try {
+        parsed = JSON.parse(rawData);
+      } catch {
+        // Keep raw string if not JSON.
+      }
+      streamOptions.onEvent(eventName, parsed);
+    };
+
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let boundary = buffer.indexOf("\n\n");
+        while (boundary !== -1) {
+          const block = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          if (block.trim()) dispatchBlock(block);
+          boundary = buffer.indexOf("\n\n");
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) dispatchBlock(buffer);
+    } catch (error) {
+      if (streamOptions.signal?.aborted) {
+        throw new ApiProblemError({
+          status: 0,
+          message: "Yêu cầu đã bị hủy.",
+          code: "request_aborted",
+        });
+      }
+      throw error;
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
   return {
     baseUrl,
     prefix,
@@ -414,5 +567,9 @@ export function createV1Client(options: V1ClientOptions = {}): V1Client {
         method: "GET",
         responseType: "text",
       }),
+    streamPost: (path, body, streamOptions) =>
+      streamSse("POST", path, body, streamOptions),
+    streamGet: (path, streamOptions) =>
+      streamSse("GET", path, undefined, streamOptions),
   };
 }

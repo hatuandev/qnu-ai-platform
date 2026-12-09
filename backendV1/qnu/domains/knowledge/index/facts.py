@@ -530,32 +530,18 @@ def project_table(
             issues=errors,
         )
 
-    headers = header_rows(structure)
     candidate_tbl = table
     if "column_count" not in candidate_tbl and "original_column_count" in candidate_tbl:
         candidate_tbl = {**candidate_tbl, "column_count": candidate_tbl["original_column_count"]}
 
-    if not headers and "rows" in candidate_tbl and "column_count" in candidate_tbl:
-        from qnu.domains.knowledge.index.table_dependencies import (
-            administrative_header,
-            header_row,
-            multitier_header,
-            typed_header,
-        )
+    from qnu.domains.knowledge.index.table_dependencies import resolve_table_headers
 
-        multi = multitier_header(candidate_tbl)
-        if multi is not None:
-            headers = multi
-        elif (
-            typed_header(candidate_tbl)
-            or header_row(candidate_tbl)
-            or administrative_header(candidate_tbl)
-        ):
-            headers = [0]
+    headers = header_rows(structure) or resolve_table_headers(candidate_tbl)
 
     if not headers and inherited_header_rows:
         col_count = candidate_tbl.get("column_count") or structure.get("original_column_count", 0)
-        if col_count and len(inherited_header_rows[0]) == col_count:
+        inherited_width = sum(int(c.get("col_span") or 1) for c in inherited_header_rows[0])
+        if col_count and inherited_width == col_count:
             import copy
 
             prepended_rows = [copy.deepcopy(r) for r in inherited_header_rows]

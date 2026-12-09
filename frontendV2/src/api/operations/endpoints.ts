@@ -18,8 +18,18 @@ export const operationsPaths = {
   cleanupAction: (workspaceId: string, id: string) =>
     `/workspaces/${workspaceId}/operations/storage-cleanups/actions/${id}`,
   jobs: (workspaceId: string) => `/workspaces/${workspaceId}/operations/jobs`,
+  jobsGrouped: (workspaceId: string) =>
+    `/workspaces/${workspaceId}/operations/jobs/grouped`,
+  jobsExport: (workspaceId: string) =>
+    `/workspaces/${workspaceId}/operations/jobs/export`,
   job: (workspaceId: string, kind: string, id: string) =>
     `/workspaces/${workspaceId}/operations/jobs/${kind}/${id}`,
+  jobLog: (workspaceId: string, kind: string, id: string) =>
+    `/workspaces/${workspaceId}/operations/jobs/${kind}/${id}/log`,
+  jobLogs: (workspaceId: string, kind: string, id: string) =>
+    `/workspaces/${workspaceId}/operations/jobs/${kind}/${id}/logs`,
+  jobLogsStream: (workspaceId: string, kind: string, id: string) =>
+    `/workspaces/${workspaceId}/operations/jobs/${kind}/${id}/logs/stream`,
   recoveryPreview: (workspaceId: string, kind: string, id: string) =>
     `/workspaces/${workspaceId}/operations/jobs/${kind}/${id}/recovery-preview`,
   summary: (workspaceId: string) =>
@@ -32,5 +42,13 @@ export const operationsPaths = {
     `/workspaces/${workspaceId}/operations/actions/${id}`,
   systemResetAndSeed: () => "/operations/system-reset-and-seed",
   systemBackupExport: () => "/operations/system-backups/export",
+  systemBackupExportJobs: () => "/operations/system-backups/export-jobs",
+  systemBackupExportJob: (jobId: string) =>
+    `/operations/system-backups/export-jobs/${encodeURIComponent(jobId)}`,
+  systemBackupExportJobDownload: (jobId: string) =>
+    `/operations/system-backups/export-jobs/${encodeURIComponent(jobId)}/download`,
   systemBackupRestore: () => "/operations/system-backups/restore",
+  systemBackupRestoreJobs: () => "/operations/system-backups/restore-jobs",
+  systemBackupRestoreJob: (jobId: string) =>
+    `/operations/system-backups/restore-jobs/${encodeURIComponent(jobId)}`,
 } as const;

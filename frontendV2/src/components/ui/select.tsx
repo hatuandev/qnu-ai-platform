@@ -109,7 +109,7 @@ function SelectItem({
         {children}
       </SelectPrimitive.ItemText>
       {description ? (
-        <span className="ml-auto shrink-0 text-[11px] text-muted-foreground">
+        <span className="ml-auto shrink-0 text-xs text-muted-foreground">
           {description}
         </span>
       ) : null}

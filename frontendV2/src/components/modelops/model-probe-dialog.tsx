@@ -194,7 +194,7 @@ export function ModelProbeDialog({
                     probeResult.latency_ms !== undefined && (
                       <Badge
                         variant="outline"
-                        className="text-[11px] gap-1 font-mono"
+                        className="text-xs gap-1 font-mono"
                       >
                         <Clock className="size-3" />
                         {probeResult.latency_ms} ms

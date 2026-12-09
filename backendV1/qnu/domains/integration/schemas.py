@@ -137,13 +137,13 @@ class OpenAIModelsResponse(BaseModel):
 class OpenAIChatMessage(BaseModel):
     model_config = ConfigDict(extra="forbid")
     role: Literal["system", "user", "assistant"]
-    content: str = Field(min_length=1, max_length=8000)
+    content: str = Field(min_length=1, max_length=32000)
 
 
 class OpenAIChatCompletionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     model: str = Field(min_length=1, max_length=64)
-    messages: list[OpenAIChatMessage] = Field(min_length=1, max_length=21)
+    messages: list[OpenAIChatMessage] = Field(min_length=1, max_length=200)
     stream: bool = False
     temperature: float | None = None
     top_p: float | None = None

@@ -24,8 +24,16 @@ CAPABILITY_FIELDS = {name: (f"{name}_provider_id", f"{name}_model") for name in 
 
 
 class CatalogService:
-    async def get_defaults(self, db: AsyncSession) -> ModelDefaults | None:
+    async def get_defaults(self, db: AsyncSession | None) -> ModelDefaults | None:
+        if db is None or not hasattr(db, "get"):
+            return None
         return await db.get(ModelDefaults, DEFAULT_ROW_ID)
+
+    async def chat_visible_provider_ids(self, db: AsyncSession | None) -> list[str] | None:
+        row = await self.get_defaults(db)
+        if row is None or row.chat_visible_provider_ids is None:
+            return None
+        return list(row.chat_visible_provider_ids)
 
     async def system_default_for(self, db: AsyncSession, capability: str) -> str | None:
         row = await self.get_defaults(db)
@@ -70,6 +78,23 @@ class CatalogService:
                 raise Conflict("Model không khớp provider đã đăng ký.", code="model_mismatch")
             setattr(row, provider_field, provider.id)
             setattr(row, model_field, provider.model_name)
+        if "chat_visible_provider_ids" in payload:
+            raw_visible = payload["chat_visible_provider_ids"]
+            if raw_visible is None:
+                row.chat_visible_provider_ids = None
+            else:
+                unique_ids = list(
+                    dict.fromkeys(str(pid).strip() for pid in raw_visible if str(pid).strip())
+                )
+                if not unique_ids:
+                    raise AppException(
+                        "Cần chọn ít nhất một mô hình hiển thị khi bật chọn lọc.",
+                        code="chat_visible_models_empty",
+                        status_code=422,
+                    )
+                for pid in unique_ids:
+                    await provider_service.require_capability(db, pid, "chat")
+                row.chat_visible_provider_ids = unique_ids
         row.updated_by = actor_ref(actor)
         record_event(db, actor, "defaults.updated", fields=list(payload))
         await db.commit()

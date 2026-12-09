@@ -15,6 +15,7 @@ Adheres strictly to AGENTS.md Invariants:
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -66,6 +67,7 @@ def format_rule_constraints(rc: RuleConstraints) -> str:
 
 def extract_rule_constraints_from_text(text: str, default_scope: str = "Quy chế chung") -> RuleConstraints | None:
     """Extract rule constraints from regulation text using pattern matching."""
+    text = unicodedata.normalize("NFC", text or "")
     if not text or len(text.strip()) < 10:
         return None
 

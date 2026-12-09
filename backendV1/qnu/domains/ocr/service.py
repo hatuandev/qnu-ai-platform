@@ -332,8 +332,16 @@ class ProcessingService:
         """Pinned evidence snapshot: identity, hashes, artifact list, mapping and verdict."""
         self._require_completed(run)
         manifest = await self.read_manifest(db, blob_store, run)
+        from qnu.domains.knowledge.index.artifact_cache import (
+            get_canonical_json,
+            set_canonical_json,
+        )
+
         canonical_sha, payload = await self.read_document(db, blob_store, run)
-        canonical = json.loads(payload)
+        canonical = get_canonical_json(run.id, canonical_sha)
+        if canonical is None:
+            canonical = json.loads(payload)
+            set_canonical_json(run.id, canonical_sha, canonical)
         # The manifest cannot list its own checksum, so the snapshot lists every stored
         # artifact from the database and exposes the manifest hash on its own field.
         artifacts = (

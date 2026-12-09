@@ -92,6 +92,8 @@ class CredentialExecutor:
         excluded, started, call_id = set(), time.monotonic(), uuid.uuid4().hex
         sessions = request.execution.sessions or self.sessions
         last_error = None
+        transient_5xx_retries = 0
+        key_attempts = 0
         uncertain_code = {
             "chat": "chat_provider_uncertain",
             "embedding": "embedding_uncertain",
@@ -100,8 +102,12 @@ class CredentialExecutor:
         }[capability]
         try:
             wait = capability in {"chat", "ocr"} and getattr(request, "wait_for_completion", False)
-            async with asyncio.timeout(None if wait else request.timeout_seconds) as deadline:
-                for attempt in range(3):
+            timeout_budget = max(
+                float(request.timeout_seconds),
+                float(getattr(request, "http_timeout_seconds", None) or 0.0),
+            )
+            async with asyncio.timeout(None if wait else timeout_budget) as deadline:
+                for attempt in range(28):
                     remaining = (
                         request.timeout_seconds
                         if wait
@@ -122,11 +128,10 @@ class CredentialExecutor:
                             if last_error is not None and exc.code == "provider_keys_unavailable":
                                 raise last_error
                             raise
-                    if lease.key_id:
-                        excluded.add(lease.key_id)
                     failure, success, code = None, False, "cancelled"
                     budget_trace = {}
                     attempt_started, tokens = time.monotonic(), None
+                    retry_backoff_seconds = 0.0
                     try:
                         live_request = replace(
                             request, api_key=lease.secret, timeout_seconds=remaining
@@ -157,17 +162,44 @@ class CredentialExecutor:
                         code = exc.code
                         tokens = getattr(exc, "usage_tokens", None)
                         failure = getattr(exc, "provider_failure", None)
-                        if not (
+                        zero_tokens = getattr(exc, "usage_tokens", None) in (None, 0)
+                        can_rotate_key = (
                             isinstance(failure, ProviderFailure)
                             and failure.retryable_key
                             and lease.key_id is not None
                             and lease.policy.key_pool_enabled
                             and lease.policy.retry_owner == "qnu"
-                            and attempt + 1 < lease.policy.max_key_attempts
-                            and getattr(exc, "usage_tokens", None) in (None, 0)
-                        ):
+                            and key_attempts + 1 < lease.policy.max_key_attempts
+                            and zero_tokens
+                        )
+                        can_retry_transient_5xx = (
+                            capability == "chat"
+                            and lease.policy.retry_owner == "qnu"
+                            and exc.code == "chat_provider_unavailable"
+                            and isinstance(failure, ProviderFailure)
+                            and failure.upstream_status in (500, 502, 503, 504)
+                            and zero_tokens
+                            and transient_5xx_retries < 1
+                            and (wait or remaining > 2.0)
+                        )
+                        if can_rotate_key:
+                            if lease.key_id:
+                                excluded.add(lease.key_id)
+                            key_attempts += 1
+                            last_error = exc
+                        elif can_retry_transient_5xx:
+                            transient_5xx_retries += 1
+                            last_error = exc
+                            retry_backoff_seconds = 0.5
+                            logger.warning(
+                                "chat_transient_5xx_retry",
+                                provider_id=lease.provider_id,
+                                model=request.model,
+                                upstream_status=failure.upstream_status,
+                                attempt=attempt + 1,
+                            )
+                        else:
                             raise
-                        last_error = exc
                     except asyncio.CancelledError:
                         code = uncertain_code if deadline.expired() else "cancelled"
                         raise
@@ -203,6 +235,8 @@ class CredentialExecutor:
                                 )
 
                         await asyncio.shield(release())
+                    if retry_backoff_seconds > 0:
+                        await asyncio.sleep(retry_backoff_seconds)
         except TimeoutError as exc:
             raise AppException(
                 "Hết thời gian gọi model; không tự gửi lại.",
@@ -292,17 +326,32 @@ class ManagedChatModel:
 class ManagedOcrEngine:
     name = "ocr"
 
-    def __init__(self, adapter, executor=None, *, document_adapter=None):
+    def __init__(self, adapter, executor=None, *, document_adapter=None, document_adapters=None):
         self.adapter, self.executor = adapter, executor or CredentialExecutor()
         self.document_adapter = document_adapter
+        self.document_adapters = dict(document_adapters or {})
+        if document_adapter is not None:
+            self.document_adapters.setdefault("mineru", document_adapter)
+
+    def _document_adapter_for(self, provider_type: str | None):
+        key = provider_type or "mineru"
+        return self.document_adapters.get(key) or (
+            self.document_adapter if key == "mineru" else None
+        )
 
     async def extract_page(self, image_png, request):
+        target = self.adapter
+        if getattr(request, "provider_type", None) == "mistral":
+            candidate = self.document_adapters.get("mistral")
+            if candidate is not None and hasattr(candidate, "extract_page"):
+                target = candidate
         return await self.executor.call(
-            "ocr", request, lambda req: self.adapter.extract_page(image_png, req)
+            "ocr", request, lambda req: target.extract_page(image_png, req)
         )
 
     async def extract_document(self, pdf, request, *, checkpoint, save, guard):
-        if self.document_adapter is None:
+        doc_adapter = self._document_adapter_for(getattr(request, "provider_type", None))
+        if doc_adapter is None:
             raise AppException(
                 "Chưa cấu hình adapter OCR tài liệu ở composition root.",
                 code="ocr_document_adapter_missing",
@@ -311,7 +360,7 @@ class ManagedOcrEngine:
         return await self.executor.call(
             "ocr",
             request,
-            lambda req: self.document_adapter.extract_document(
+            lambda req: doc_adapter.extract_document(
                 pdf, req, checkpoint=checkpoint, save=save, guard=guard
             ),
         )

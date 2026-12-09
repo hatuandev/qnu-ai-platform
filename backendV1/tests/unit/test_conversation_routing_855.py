@@ -18,6 +18,8 @@ def test_router_messages_keep_user_input_as_data_and_only_include_public_identit
     assert [m.role for m in messages] == ["system", "user"]
     assert "Trợ lý học vụ" in messages[0].content
     assert "Xưng mình, gọi bạn." in messages[0].content
+    assert "Thời điểm hiện tại của hệ thống:" in messages[0].content
+    assert "năm nay" in messages[0].content
     assert question not in messages[0].content and "not-for-model" not in messages[0].content
     assert json.loads(messages[1].content) == {
         "current_question": question,

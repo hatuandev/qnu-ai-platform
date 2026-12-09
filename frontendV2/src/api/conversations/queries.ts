@@ -9,6 +9,7 @@ import {
   listConversationTurns,
   promoteTurnToBenchmark,
   sendConversationTurn,
+  sendConversationTurnStream,
   submitTurnFeedback,
 } from "./requests";
 import type {
@@ -143,6 +144,70 @@ export function useSendTurnMutation(workspaceId?: string | null) {
         },
         `chat_${crypto.randomUUID()}`,
         { signal },
+      );
+    },
+    onSuccess: (turn, variables) => {
+      if (!workspaceId) return;
+      const key = conversationKeys.turns(workspaceId, variables.conversationId);
+      queryClient.setQueryData<ConversationTurn[]>(key, (previous) => {
+        if (!previous) return [turn];
+        const exists = previous.some((item) => item.id === turn.id);
+        if (exists) {
+          return previous.map((item) => (item.id === turn.id ? turn : item));
+        }
+        return [...previous, turn].sort(
+          (left, right) => left.turn_no - right.turn_no,
+        );
+      });
+      void queryClient.invalidateQueries({
+        queryKey: [...conversationKeys.all, "list", workspaceId],
+      });
+    },
+    onError: (_error, variables) => {
+      if (!workspaceId) return;
+      void queryClient.invalidateQueries({
+        queryKey: conversationKeys.turns(workspaceId, variables.conversationId),
+      });
+    },
+  });
+}
+
+export function useSendTurnStreamMutation(workspaceId?: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      conversationId,
+      question,
+      expectedTurnNo,
+      model,
+      providerId,
+      signal,
+      onStage,
+      onDelta,
+      onReset,
+    }: {
+      conversationId: string;
+      question: string;
+      expectedTurnNo: number;
+      model?: string | null;
+      providerId?: string | null;
+      signal?: AbortSignal;
+      onStage?: (stage: string) => void;
+      onDelta?: (text: string) => void;
+      onReset?: (stage: string) => void;
+    }) => {
+      if (!workspaceId) throw new Error("workspaceId is required");
+      return sendConversationTurnStream(
+        workspaceId,
+        conversationId,
+        {
+          question,
+          expected_turn_no: expectedTurnNo,
+          ...(model ? { model } : {}),
+          ...(providerId ? { provider_id: providerId } : {}),
+        },
+        `chat_${crypto.randomUUID()}`,
+        { signal, onStage, onDelta, onReset },
       );
     },
     onSuccess: (turn, variables) => {

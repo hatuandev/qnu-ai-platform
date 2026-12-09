@@ -289,11 +289,11 @@ export function WorkspaceSwitcher({ collapsed }: { collapsed: boolean }) {
             {/* Workspace Info (Hidden when sidebar is collapsed) */}
             {!collapsed && (
               <>
-                <div className="flex flex-1 flex-col min-w-0">
-                  <span className="truncate text-xs font-semibold text-foreground leading-tight">
+                <div className="flex flex-1 flex-col min-w-0 text-left">
+                  <span className="truncate text-sm font-semibold tracking-tight text-foreground">
                     {activeWorkspace.name}
                   </span>
-                  <span className="truncate text-[11px] text-muted-foreground leading-tight mt-0.5 font-mono">
+                  <span className="truncate text-xs text-muted-foreground font-mono">
                     {activeWorkspace.code}
                   </span>
                 </div>
@@ -310,14 +310,14 @@ export function WorkspaceSwitcher({ collapsed }: { collapsed: boolean }) {
           className="w-72 p-1.5"
         >
           <div className="flex items-center justify-between px-2 py-1">
-            <DropdownMenuLabel className="text-[11px] font-medium text-muted-foreground p-0">
+            <DropdownMenuLabel className="text-xs font-medium text-muted-foreground p-0">
               Đơn vị làm việc
             </DropdownMenuLabel>
             {isError && (
               <button
                 type="button"
                 onClick={() => refetch()}
-                className="text-[10px] text-primary hover:underline flex items-center gap-1"
+                className="text-xs text-primary hover:underline flex items-center gap-1"
                 title="Tải lại danh sách từ API"
               >
                 <RefreshCw className="size-2.5" />
@@ -358,16 +358,16 @@ export function WorkspaceSwitcher({ collapsed }: { collapsed: boolean }) {
                 </div>
                 <div className="flex-1 min-w-0">
                   <div className="truncate">{ws.name}</div>
-                  <div className="text-[10px] text-muted-foreground truncate font-mono">
+                  <div className="text-xs text-muted-foreground truncate font-mono">
                     {ws.code} • {ws.member_count} thành viên
                   </div>
                 </div>
                 {ws.status === "suspended" ? (
-                  <Badge variant="warning" className="text-[9px] px-1.5 py-0">
+                  <Badge variant="warning" className="text-xs px-1.5 py-0">
                     Tạm dừng
                   </Badge>
                 ) : (
-                  <span className="text-[10px] text-muted-foreground font-mono">
+                  <span className="text-xs text-muted-foreground font-mono">
                     ⌘{idx + 1}
                   </span>
                 )}
@@ -453,9 +453,9 @@ export function WorkspaceSwitcher({ collapsed }: { collapsed: boolean }) {
                 placeholder="VD: khoa-cntt, phong-dao-tao"
                 className="h-9 text-xs font-mono"
               />
-              <p className="text-[11px] text-muted-foreground leading-tight">
+              <p className="text-xs text-muted-foreground leading-tight">
                 Chỉ dùng chữ thường không dấu, số, gạch ngang (regex:{" "}
-                <code className="text-primary font-mono text-[10px]">
+                <code className="text-primary font-mono text-xs">
                   ^[a-z0-9]+(?:[-_][a-z0-9]+)*$
                 </code>
                 ).
@@ -536,7 +536,7 @@ export function WorkspaceSwitcher({ collapsed }: { collapsed: boolean }) {
             {/* Quick KPI stats */}
             <div className="grid grid-cols-3 gap-3">
               <div className="p-3 rounded-lg border border-border/70 bg-muted/20 space-y-1">
-                <div className="flex items-center gap-1.5 text-muted-foreground text-[11px]">
+                <div className="flex items-center gap-1.5 text-muted-foreground text-xs">
                   <Users className="size-3.5" />
                   <span>Thành viên</span>
                 </div>
@@ -546,7 +546,7 @@ export function WorkspaceSwitcher({ collapsed }: { collapsed: boolean }) {
               </div>
 
               <div className="p-3 rounded-lg border border-border/70 bg-muted/20 space-y-1">
-                <div className="flex items-center gap-1.5 text-muted-foreground text-[11px]">
+                <div className="flex items-center gap-1.5 text-muted-foreground text-xs">
                   <Shield className="size-3.5" />
                   <span>Trạng thái</span>
                 </div>
@@ -564,7 +564,7 @@ export function WorkspaceSwitcher({ collapsed }: { collapsed: boolean }) {
               </div>
 
               <div className="p-3 rounded-lg border border-border/70 bg-muted/20 space-y-1">
-                <div className="flex items-center gap-1.5 text-muted-foreground text-[11px]">
+                <div className="flex items-center gap-1.5 text-muted-foreground text-xs">
                   <Info className="size-3.5" />
                   <span>Token đã dùng</span>
                 </div>
@@ -574,7 +574,7 @@ export function WorkspaceSwitcher({ collapsed }: { collapsed: boolean }) {
                       Đang tải...
                     </span>
                   ) : isQuotaError ? (
-                    <span className="text-destructive font-sans text-[11px]">
+                    <span className="text-destructive font-sans text-xs">
                       Lỗi tải dữ liệu
                     </span>
                   ) : quotaData ? (
@@ -595,7 +595,7 @@ export function WorkspaceSwitcher({ collapsed }: { collapsed: boolean }) {
                   <Users className="size-3.5 text-primary" />
                   <span>Danh sách thành viên</span>
                 </h4>
-                <span className="text-[11px] text-muted-foreground">
+                <span className="text-xs text-muted-foreground">
                   {membersData?.items?.length ?? 0} người
                 </span>
               </div>
@@ -616,14 +616,14 @@ export function WorkspaceSwitcher({ collapsed }: { collapsed: boolean }) {
                         <div className="font-medium text-foreground truncate">
                           {m.display_name || m.actor_ref}
                         </div>
-                        <div className="text-[10px] text-muted-foreground font-mono">
+                        <div className="text-xs text-muted-foreground font-mono">
                           {m.actor_ref}
                         </div>
                       </div>
                       <div className="flex items-center gap-2">
                         <Badge
                           variant={m.role === "admin" ? "default" : "secondary"}
-                          className="text-[10px] px-2 py-0 uppercase"
+                          className="text-xs px-2 py-0 uppercase"
                         >
                           {m.role}
                         </Badge>
@@ -635,12 +635,12 @@ export function WorkspaceSwitcher({ collapsed }: { collapsed: boolean }) {
                             onClick={() =>
                               handleRevokeMember(m.id, m.actor_ref)
                             }
-                            className="h-7 text-[11px] text-destructive hover:bg-destructive/10"
+                            className="h-7 text-xs text-destructive hover:bg-destructive/10"
                           >
                             Thu hồi
                           </Button>
                         ) : (
-                          <Badge variant="outline" className="text-[10px]">
+                          <Badge variant="outline" className="text-xs">
                             {m.status}
                           </Badge>
                         )}
@@ -711,7 +711,7 @@ export function WorkspaceSwitcher({ collapsed }: { collapsed: boolean }) {
                   </Button>
                 </div>
               </div>
-              <p className="text-[11px] text-muted-foreground leading-tight">
+              <p className="text-xs text-muted-foreground leading-tight">
                 Dùng đúng mã định danh QNU SSO của người dùng (claim sub); hệ
                 thống đối chiếu chính xác, không tra theo email.
               </p>

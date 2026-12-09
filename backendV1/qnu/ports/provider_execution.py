@@ -31,4 +31,4 @@ class ProviderFailure:
 
     @property
     def retryable_key(self) -> bool:
-        return self.upstream_status in (401, 429)
+        return self.upstream_status in (401, 403, 429)

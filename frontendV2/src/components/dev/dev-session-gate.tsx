@@ -360,7 +360,7 @@ function DevSessionGateInner({ children }: { children: React.ReactNode }) {
           <div className="pt-2 border-t border-border/40 text-center">
             <a
               href="/"
-              className="text-[11px] text-muted-foreground hover:text-foreground transition-colors"
+              className="text-xs text-muted-foreground hover:text-foreground transition-colors"
             >
               ← Quay lại Cổng tư vấn công khai
             </a>
@@ -394,7 +394,7 @@ function DevSessionGateInner({ children }: { children: React.ReactNode }) {
                 <AlertTriangle className="size-3.5 shrink-0" />
                 <span>Chi tiết lỗi:</span>
               </div>
-              <p className="font-mono text-[11px] leading-relaxed break-words">
+              <p className="font-mono text-xs leading-relaxed break-words">
                 {errorMessage}
               </p>
             </div>
@@ -405,7 +405,7 @@ function DevSessionGateInner({ children }: { children: React.ReactNode }) {
                   <Building2 className="size-3.5 text-primary" />
                   <span>Hướng dẫn xử lý:</span>
                 </div>
-                <p className="text-[11px] leading-relaxed">{errorHint}</p>
+                <p className="text-xs leading-relaxed">{errorHint}</p>
               </div>
             )}
 

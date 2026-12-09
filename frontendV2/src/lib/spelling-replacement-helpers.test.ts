@@ -4,7 +4,9 @@ import type { Suggestion, TextUnit } from "../api/ocr/requests.ts";
 import {
   applySuggestionsToText,
   buildTextChanges,
+  isForeignCjkSuggestion,
   type SuggestionDecision,
+  splitTextAtSuggestion,
 } from "./spelling-replacement-helpers.ts";
 
 test("applySuggestionsToText: single replacement applies accurately", () => {
@@ -144,5 +146,159 @@ test("buildTextChanges: converts user decisions into durable TextChange array", 
   assert.deepEqual(changes[0].spelling_edits, [
     { start: 0, end: 7, replacement: "Đại học" },
     { start: 8, end: 16, replacement: "Quy Nhơn" },
+  ]);
+});
+
+test("buildTextChanges: applies custom manual edits and deduplicates repeated spans", () => {
+  const units: TextUnit[] = [
+    {
+      evidence_id: "ev_w1",
+      page: 1,
+      kind: "text",
+      text: "- Lưru : VT, HCTH.",
+      original_text: "- Lưru : VT, HCTH.",
+      bbox: {},
+    },
+  ];
+  const suggestion: Suggestion = {
+    evidence_id: "ev_w1",
+    start: 2,
+    end: 6,
+    original: "Lưru",
+    replacement: "Lưu",
+    reason: "Lỗi OCR.",
+    review_reason: "source_image_required",
+  };
+  const decisions = new Map<string, SuggestionDecision>([
+    ["ev_w1:2:6", { status: "custom", customReplacement: "Lưu" }],
+  ]);
+
+  const { changes, totalApplied, errors } = buildTextChanges(
+    units,
+    [suggestion, { ...suggestion }],
+    decisions,
+  );
+
+  assert.equal(totalApplied, 1);
+  assert.deepEqual(errors, []);
+  assert.equal(changes.length, 1);
+  assert.equal(changes[0].after, "- Lưu : VT, HCTH.");
+  assert.deepEqual(changes[0].spelling_edits, [
+    { start: 2, end: 6, replacement: "Lưu" },
+  ]);
+});
+
+test("applySuggestionsToText flags overlapping spans explicitly", () => {
+  const result = applySuggestionsToText("Đoạn này bồi Luật.", [
+    { start: 9, end: 12, original: "bồi", replacement: "bởi" },
+    { start: 9, end: 17, original: "bồi Luật", replacement: "bởi Luật" },
+  ]);
+
+  assert.equal(result.errors.length, 1);
+  assert.match(result.errors[0], /chồng lấn/);
+});
+
+test("splitTextAtSuggestion snaps legacy mid-word spans to clean whole words for display", () => {
+  const text =
+    "* Kinh phí thanh toán chế độ TTSP 1 từ nguồn ngân sách đào tạo hệ cử nhân su phạm chính quy.";
+  const start = text.indexOf("su ph");
+  const split = splitTextAtSuggestion(text, start, start + 5, "sư ph");
+  assert.equal(split.original, "su");
+  assert.equal(split.replacement, "sư");
+  assert.equal(split.after, " phạm chính quy.");
+  assert.equal(
+    split.before + split.replacement + split.after,
+    "* Kinh phí thanh toán chế độ TTSP 1 từ nguồn ngân sách đào tạo hệ cử nhân sư phạm chính quy.",
+  );
+
+  // Single mid-word letter like 'Ể' -> 'Ế' inside 'PHIỂU' expands to whole word
+  const text2 = "PHIỂU TIÊU CHÍ ĐÁNH GIÁ";
+  const split2 = splitTextAtSuggestion(text2, 3, 4, "Ế");
+  assert.equal(split2.original, "PHIỂU");
+  assert.equal(split2.replacement, "PHIẾU");
+  assert.equal(split2.before, "");
+  assert.equal(split2.after, " TIÊU CHÍ ĐÁNH GIÁ");
+});
+
+test("buildTextChanges supports deleting an OCR garbage block via empty customReplacement", () => {
+  const units: TextUnit[] = [
+    {
+      evidence_id: "ev_p015_b010",
+      kind: "paragraph",
+      page: 15,
+      text: "虎",
+      original_text: "虎",
+      bbox: {},
+    },
+  ];
+  const suggestion: Suggestion = {
+    evidence_id: "ev_p015_b010",
+    start: 0,
+    end: 1,
+    original: "虎",
+    replacement: "đ",
+    reason: "Lỗi ký tự OCR (chữ Hán)",
+    review_reason: "source_image_required",
+  };
+  const decisions = new Map<string, SuggestionDecision>([
+    ["ev_p015_b010:0:1", { status: "custom", customReplacement: "" }],
+  ]);
+
+  const { changes, totalApplied, errors } = buildTextChanges(
+    units,
+    [suggestion],
+    decisions,
+  );
+
+  assert.equal(totalApplied, 1);
+  assert.deepEqual(errors, []);
+  assert.equal(changes.length, 1);
+  assert.equal(changes[0].before, "虎");
+  assert.equal(changes[0].after, "");
+  assert.deepEqual(changes[0].spelling_edits, [
+    { start: 0, end: 1, replacement: "" },
+  ]);
+});
+
+test("isForeignCjkSuggestion detects stray CJK chars and buildTextChanges applies VLM empty deletion", () => {
+  assert.equal(isForeignCjkSuggestion({ original: "少" }), true);
+  assert.equal(isForeignCjkSuggestion({ original: "也" }), true);
+  assert.equal(isForeignCjkSuggestion({ original: "bồi" }), false);
+
+  const units: TextUnit[] = [
+    {
+      evidence_id: "ev_p029_b006",
+      kind: "paragraph",
+      page: 29,
+      text: "也",
+      original_text: "也",
+      bbox: {},
+    },
+  ];
+  const vlmDeleteSuggestion: Suggestion = {
+    evidence_id: "ev_p029_b006",
+    start: 0,
+    end: 1,
+    original: "也",
+    replacement: "",
+    reason:
+      "Đối chiếu ảnh gốc xác nhận là ký tự rác/nét nhiễu; đề xuất xóa bỏ.",
+    review_reason: null,
+  };
+  const decisions = new Map<string, SuggestionDecision>([
+    ["ev_p029_b006:0:1", { status: "applied" }],
+  ]);
+  const { changes, totalApplied, errors } = buildTextChanges(
+    units,
+    [vlmDeleteSuggestion],
+    decisions,
+  );
+  assert.equal(totalApplied, 1);
+  assert.deepEqual(errors, []);
+  assert.equal(changes.length, 1);
+  assert.equal(changes[0].before, "也");
+  assert.equal(changes[0].after, "");
+  assert.deepEqual(changes[0].spelling_edits, [
+    { start: 0, end: 1, replacement: "" },
   ]);
 });

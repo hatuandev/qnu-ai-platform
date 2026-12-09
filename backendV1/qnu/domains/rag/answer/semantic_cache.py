@@ -41,8 +41,6 @@ _FILLER_PHRASES = [
     "nhờ tư vấn",
     "giúp em với",
     "giúp mình với",
-    "được không ạ",
-    "có đúng không ạ",
     "thế ạ",
     "vậy ạ",
     "với ạ",
@@ -58,7 +56,10 @@ _FILLER_PHRASES = [
     "nha",
 ]
 
-_PUNCTUATION_RE = re.compile(r"(?<!\d)\.|\.(?!\d)|[?!,:;\"'()\[\]{}–—\-]+")
+# Preserve decimal dots (6.0) and intra-token hyphens (AM-0007, KV2-NT, 06/2026/TT-BGDĐT).
+_PUNCTUATION_RE = re.compile(
+    r"(?<!\d)\.|\.(?!\d)|(?<!\w)-|-(?!\w)|[?!,:;\"'()\[\]{}–—]+"
+)
 
 
 def ttl_seconds() -> int:

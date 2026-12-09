@@ -21,6 +21,32 @@ from qnu.domains.workspaces.public_api import record_workspace_event
 from qnu.platform.errors import Conflict
 
 NAME_CONFLICT = "Trong workspace đã có kho tri thức cùng tên."
+DELETING_CONFLICT = "Kho tri thức cùng tên đang được xóa dữ liệu nền. Vui lòng đợi hoàn tất."
+
+
+async def _is_name_deleting(db: AsyncSession, workspace_id: str, name: str) -> bool:
+    from qnu.domains.lifecycle.models import LifecycleAction
+
+    existing_id = await db.scalar(
+        select(KBCollection.id).where(
+            KBCollection.workspace_id == workspace_id,
+            KBCollection.name == name,
+        )
+    )
+    if existing_id is None:
+        return False
+    pending = await db.scalar(
+        select(LifecycleAction.id)
+        .where(
+            LifecycleAction.workspace_id == workspace_id,
+            LifecycleAction.kind == "collection",
+            LifecycleAction.resource_id == existing_id,
+            LifecycleAction.action == "delete",
+            LifecycleAction.status == "pending",
+        )
+        .limit(1)
+    )
+    return pending is not None
 
 
 class CollectionService:
@@ -29,9 +55,10 @@ class CollectionService:
     async def create(
         self, db: AsyncSession, workspace: Workspace, req: CollectionCreateRequest, actor: AuthActor
     ) -> KBCollection:
+        workspace_id = workspace.id
         collection = KBCollection(
             id=new_id("col"),
-            workspace_id=workspace.id,
+            workspace_id=workspace_id,
             name=req.name,
             description=req.description,
             created_by=actor_ref(actor),
@@ -39,7 +66,7 @@ class CollectionService:
         db.add(collection)
         await record_workspace_event(
             db,
-            workspace_id=workspace.id,
+            workspace_id=workspace_id,
             actor=actor,
             action="collection.created",
             detail={"collection_id": collection.id, "name": collection.name},
@@ -48,6 +75,8 @@ class CollectionService:
             await db.commit()
         except IntegrityError as exc:
             await db.rollback()
+            if await _is_name_deleting(db, workspace_id, req.name):
+                raise Conflict(DELETING_CONFLICT, code="collection_deleting") from exc
             raise Conflict(NAME_CONFLICT, code="collection_name_exists") from exc
         await db.refresh(collection)
         return collection
@@ -92,7 +121,8 @@ class CollectionService:
         req: CollectionUpdateRequest,
         actor: AuthActor,
     ) -> tuple[KBCollection, int]:
-        collection = await load_collection(db, workspace.id, collection_id, for_update=True)
+        workspace_id = workspace.id
+        collection = await load_collection(db, workspace_id, collection_id, for_update=True)
         changes: dict[str, str | None] = {}
         provided = req.model_fields_set
         if "name" in provided and req.name is not None and req.name != collection.name:
@@ -105,7 +135,7 @@ class CollectionService:
         if changes:
             await record_workspace_event(
                 db,
-                workspace_id=workspace.id,
+                workspace_id=workspace_id,
                 actor=actor,
                 action="collection.updated",
                 detail={"collection_id": collection.id, **changes},
@@ -114,6 +144,8 @@ class CollectionService:
             await db.commit()
         except IntegrityError as exc:
             await db.rollback()
+            if req.name and await _is_name_deleting(db, workspace_id, req.name):
+                raise Conflict(DELETING_CONFLICT, code="collection_deleting") from exc
             raise Conflict(NAME_CONFLICT, code="collection_name_exists") from exc
         await db.refresh(collection)
         counts = await self.source_counts(db, [collection.id])

@@ -14,11 +14,13 @@ from typing import Any
 
 _DOC_PATTERNS = [
     re.compile(
-        r"\b((?:Quyết định|QĐ|Kế hoạch|KH)\s+\d+[\w/.-]*)\b",
+        r"\b((?:Thông\s+tư\s+liên\s+tịch|TTLT|Thông\s+tư|TT|Quyết\s+định|QĐ|QD|"
+        r"Kế\s+hoạch|KH|Nghị\s+định|NĐ|ND|Nghị\s+quyết|NQ|Thông\s+báo|TB|"
+        r"Hướng\s+dẫn|HD|Quy\s+chế|QC)\s+(?:số\s+)?\d{1,5}(?:/(?:19|20)\d{2})?(?:/[A-Za-zĐđ][A-Za-zĐđ0-9-]*)?)\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(\d+/(?:QĐ-BGDĐT|KH-ĐHQN|KH-AM|QĐ-ĐHQN))\b",
+        r"\b(\d{1,5}(?:/(?:19|20)\d{2})?/[A-ZĐ][A-ZĐ0-9]*(?:-[A-ZĐ0-9]+)+)\b",
         re.IGNORECASE,
     ),
 ]
@@ -41,12 +43,13 @@ _ENTITY_TABLE_RE = re.compile(
 
 _USER_NAME_PATTERNS = [
     re.compile(
-        r"\b(?:tên\s+(?:tôi|mình|em)\s+là|tên\s+(?:tôi|mình|em)|(?:tôi|mình|em)\s+tên\s+là|(?:tôi|mình|em)\s+tên)\s+([A-ZÀ-Ỹ][a-zà-ỹ]+(?:\s+[A-ZÀ-Ỹ][a-zà-ỹ]+){0,3})\b",
-        re.IGNORECASE,
+        r"(?i)\b(?:tên\s+(?:tôi|mình|em)\s+là|tên\s+(?:tôi|mình|em)|"
+        r"(?:tôi|mình|em)\s+tên\s+là|(?:tôi|mình|em)\s+tên)\s+"
+        r"(?-i:([A-ZÀ-ỸĐ][a-zà-ỹđ]+(?:\s+[A-ZÀ-ỸĐ][a-zà-ỹđ]+){0,3}))\b"
     ),
     re.compile(
-        r"\b(?:tôi\s+là|mình\s+là|em\s+là)\s+([A-ZÀ-Ỹ][a-zà-ỹ]+(?:\s+[A-ZÀ-Ỹ][a-zà-ỹ]+){0,3})\b",
-        re.IGNORECASE,
+        r"(?i)\b(?:tôi\s+là|mình\s+là|em\s+là)\s+"
+        r"(?-i:([A-ZÀ-ỸĐ][a-zà-ỹđ]+(?:\s+[A-ZÀ-ỸĐ][a-zà-ỹđ]+){0,3}))\b"
     ),
 ]
 
@@ -54,6 +57,11 @@ _NON_NAME_TOKENS = {
     "thí sinh",
     "học sinh",
     "sinh viên",
+    "cựu sinh viên",
+    "học viên",
+    "nghiên cứu sinh",
+    "giảng viên",
+    "giáo viên",
     "phụ huynh",
     "người dùng",
     "thầy",
@@ -66,32 +74,52 @@ _NON_NAME_TOKENS = {
 
 _USER_ROLE_PATTERNS = [
     re.compile(
-        r"\b(học\s+sinh\s+lớp\s+12|thí\s+sinh\s+tự\s+do|học\s+sinh|thí\s+sinh|phụ\s+huynh|sinh\s+viên)\b",
+        r"\b(học\s+sinh\s+lớp\s+12|thí\s+sinh\s+tự\s+do|cựu\s+sinh\s+viên|giảng\s+viên|học\s+sinh|thí\s+sinh|phụ\s+huynh|sinh\s+viên)\b",
         re.IGNORECASE,
     ),
 ]
 
 _USER_SCORE_PATTERNS = [
     re.compile(
-        r"\b(?:được|đạt|thi\s+được|tổng\s+điểm|mức\s+điểm|điểm\s+(?:của\s+)?(?:tôi|em|mình)\s+(?:là\s+)?)\s*(\d{1,2}(?:[.,]\d{1,2})?)\s*(?:điểm|đ)?\b",
+        r"\b(?:tôi|em|mình|con)\s+(?:được|đạt|thi\s+được|có\s+tổng\s+điểm|được\s+tổng(?:\s+điểm)?)\s*"
+        r"(\d{1,2}(?:[.,]\d{1,2})?)\s*(?:điểm|đ)?\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(\d{1,2}(?:[.,]\d{1,2})?)\s*(?:điểm|đ)\b",
+        r"\b(?:mức\s+điểm|tổng\s+điểm|điểm)\s+(?:của\s+)?(?:tôi|em|mình|con)\s+(?:là\s+)?"
+        r"(\d{1,2}(?:[.,]\d{1,2})?)\s*(?:điểm|đ)?\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<!chuẩn )(?<!sàn )(?<!trừ )(?<!thang )(?<!tối đa )(?<!tối thiểu )(?<!cộng )"
+        r"\b(?:được|đạt|thi\s+được)\s+(\d{1,2}(?:[.,]\d{1,2})?)\s*(?:điểm|đ)\b",
         re.IGNORECASE,
     ),
 ]
 
 _COMBINATION_RE = re.compile(
-    r"\b(?:khối|tổ\s+hợp|khối\s+thi|tổ\s+hợp\s+môn)?\s*([A-D]\d{2})\b"
+    r"(?:(?i:\b(?:khối|tổ\s+hợp|khối\s+thi|tổ\s+hợp\s+môn)\s+)|"
+    r"(?<!Biểu )(?<!biểu )(?<!Mẫu )(?<!mẫu )(?<!Phòng )(?<!phòng )"
+    r"(?<!Tòa )(?<!tòa )(?<!Nhà )(?<!nhà )(?<!Khu )(?<!khu )"
+    r"(?<!Mục )(?<!mục )(?<!Phụ lục )(?<!phụ lục ))"
+    r"\b([A-D](?:0[0-9]|1[0-5]))\b"
 )
 
 _TARGET_MAJOR_PATTERNS = [
+    # Explicit parenthetical clarification after anaphoric reference, e.g. "ngành đầu tiên mình hỏi (Công nghệ thông tin)"
     re.compile(
-        r"\b(?:ngành|chuyên\s+ngành)\s+([A-ZÀ-Ỹa-zà-ỹ0-9\s-]{2,40}?)(?:\s+(?:năm|khối|học\s+phí|điểm|chỉ\s+tiêu|xét\s+tuyển|như\s+thế\s+nào)|\?|,|\.|$|được\s+không)",
+        r"\b(?:ngành|chuyên\s+ngành)\s+[^()\n]{1,35}\(\s*([A-ZÀ-Ỹ][A-ZÀ-Ỹa-zà-ỹ0-9\s-]{2,45}?)\s*\)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:ngành|chuyên\s+ngành)\s+([A-ZÀ-Ỹa-zà-ỹ0-9\s-]{2,40}?)(?:\s+(?:mã(?:\s+ngành)?|năm|khối|học\s+phí|điểm|chỉ\s+tiêu|xét\s+tuyển|tại|như\s+thế\s+nào)|\?|,|\.|$|được\s+không)",
         re.IGNORECASE,
     ),
 ]
+_NON_MAJOR_PHRASE_RE = re.compile(
+    r"\b(?:đầu\s+tiên|thứ\s+\w+|vừa\s+hỏi|mình\s+hỏi|tôi\s+hỏi|em\s+hỏi|này|đó|nào|gì)\b",
+    re.IGNORECASE,
+)
 
 _YEAR_MENTION_RE = re.compile(r"\b(202[4-9])\b")
 
@@ -159,7 +187,12 @@ def extract_user_session_facts(turns: list[Any]) -> dict[str, Any]:
             m = pat.search(q)
             if m:
                 cand = m.group(1).strip()
-                if cand.lower() not in _NON_NAME_TOKENS and len(cand) >= 2:
+                cand_low = cand.lower()
+                if (
+                    len(cand) >= 2
+                    and cand_low not in _NON_NAME_TOKENS
+                    and not any(tok in cand_low for tok in _NON_NAME_TOKENS)
+                ):
                     user_name = cand
                     break
 
@@ -188,23 +221,34 @@ def extract_user_session_facts(turns: list[Any]) -> dict[str, Any]:
         if m_comb:
             user_combination = m_comb.group(1).upper()
 
-        # 5. Target Major & Code
+    # 5 & 6. Conversational topic (major / code / year) is scoped strictly to the immediately
+    # preceding turn so stale majors/years from older turns never poison Router anaphora.
+    if turns:
+        last_turn = turns[-1]
+        last_q = _normalize(
+            (last_turn.get("resolved_question") or last_turn.get("question") or "")
+            if isinstance(last_turn, dict)
+            else (
+                getattr(last_turn, "resolved_question", None)
+                or getattr(last_turn, "question", None)
+                or ""
+            )
+        )
         for pat in _TARGET_MAJOR_PATTERNS:
-            m = pat.search(q)
+            m = pat.search(last_q)
             if m:
                 cand = m.group(1).strip()
-                if len(cand) >= 3 and cand.lower() not in ("này", "đó", "nào", "gì"):
+                if len(cand) >= 3 and not _NON_MAJOR_PHRASE_RE.search(cand):
                     target_major = cand
                     break
 
-        m_code = _ENTITY_CODE_RE.search(q)
+        m_code = _ENTITY_CODE_RE.search(last_q)
         if m_code:
             code = m_code.group(1).strip()
             if len(code) == 7 and code.startswith("7"):
                 target_major_code = code
 
-        # 6. Target Year
-        m_year = _YEAR_MENTION_RE.search(q)
+        m_year = _YEAR_MENTION_RE.search(last_q)
         if m_year:
             target_year = m_year.group(1)
 

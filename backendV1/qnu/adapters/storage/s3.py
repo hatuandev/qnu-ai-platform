@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from pathlib import Path
 
 from qnu.platform.config import Settings
 from qnu.platform.errors import Conflict
@@ -33,12 +34,56 @@ class S3BlobStore:
         )
         return key
 
+    async def put_file(
+        self, key: str, source_path: Path, content_type: str | None = None
+    ) -> str:
+        extra = {"ContentType": content_type} if content_type else None
+        await asyncio.to_thread(
+            self._client.upload_file, str(source_path), self._bucket, key, ExtraArgs=extra
+        )
+        return key
+
     async def get_bytes(self, key: str) -> bytes:
         def _get() -> bytes:
             response = self._client.get_object(Bucket=self._bucket, Key=key)
             return response["Body"].read()
 
         return await asyncio.to_thread(_get)
+
+    async def sha256_of(self, key: str) -> str | None:
+        """Stream S3 object body in 1 MiB chunks so purge never buffers large PDFs in RAM."""
+
+        def _digest() -> str | None:
+            from botocore.exceptions import ClientError
+
+            try:
+                response = self._client.get_object(Bucket=self._bucket, Key=key)
+            except ClientError as exc:
+                if str(exc.response.get("Error", {}).get("Code")) in {
+                    "404",
+                    "NoSuchKey",
+                    "NotFound",
+                }:
+                    return None
+                raise
+            body = response["Body"]
+            digest = hashlib.sha256()
+            try:
+                while chunk := body.read(1024 * 1024):
+                    digest.update(chunk)
+            finally:
+                body.close()
+            return digest.hexdigest()
+
+        return await asyncio.to_thread(_digest)
+
+    async def download_to_file(self, key: str, dest_path: Path) -> Path:
+        def _download() -> Path:
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            self._client.download_file(self._bucket, key, str(dest_path))
+            return dest_path
+
+        return await asyncio.to_thread(_download)
 
     async def exists(self, key: str) -> bool:
         def _head() -> bool:

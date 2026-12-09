@@ -14,6 +14,56 @@ sửa đồng thời gây conflict thay vì ghi đè. Mỗi lần lưu có lịc
 ModelOps chat phát hiện ứng viên lỗi trong phạm vi người dùng chọn, có usage,
 trace và trạng thái durable. Gợi ý sai schema/span/nguồn bị chặn; hạ tầng lỗi
 được báo đúng. Cần giữ bản người dùng đang soạn khi lưu lỗi và không auto retry model.
+Khi mảng gợi ý đọc được nhưng một mục sai định dạng, hệ thống giữ các mục hợp lệ
+và loại đoạn liên quan khỏi số đoạn đã soát. Nếu không xác định được đoạn nào,
+nhóm đó chưa được tính vào tiến độ soát.
+
+Danh sách kho hiển thị kết quả soát cạnh trạng thái bóc tách và dẫn đến màn rà
+soát của đúng lượt xử lý nguồn. Chọn lượt trong màn rà soát nếu có nhiều lượt.
+Bộ lọc **Sẵn sàng duyệt** loại các bản còn thiếu đoạn, gợi ý chưa xử lý, cảnh báo
+ảnh hoặc điều kiện duyệt chưa đạt. Checkbox trên bảng chọn các dòng hiển thị.
+**Chọn cả kho** và **Chọn cả thư mục** mở rộng phạm vi một cách tường minh.
+**Duyệt tài liệu đã chọn** trình bày kết quả từng tệp và dừng ở trạng thái đã duyệt.
+Với bản chưa có báo cáo rà soát biên soạn, người có quyền cần xác nhận riêng
+trong hộp thoại. Phát hành vẫn được thực hiện ở bước riêng.
+
+## Soát văn bản đại học
+
+Trong **Cài đặt → Soát chính tả**, quản trị viên có thể lưu các thuật ngữ và
+viết tắt dùng chung. **Nạp mẫu QNU** điền danh sách vào biểu mẫu để xem lại
+trước khi lưu. Mỗi nhóm đoạn chỉ gửi các thuật ngữ liên quan, tối đa 16 mục
+và 600 ký tự. Tiêu đề và đoạn đầu tài liệu cung cấp ngữ cảnh chỉ đọc.
+
+Lượt đầu tập trung vào ký tự, dấu và thể thức. Lượt thứ hai soát cách dùng
+thuật ngữ trong quy chế, đào tạo và bảng biểu. Backend loại đề xuất làm đổi
+mã có cấu trúc, số hiệu, số liệu định dạng hoặc cụm đã có trong danh mục.
+Thay đổi nằm trong chuỗi từ viết hoa có khả năng là tên riêng được giữ ở mục
+cần đối chiếu bản gốc. Người dùng có thể sửa thủ công khi đã có căn cứ.
+
+Nếu AI lặp hoặc đảo câu trích trước và sau, backend dựng lại cặp trích dẫn
+khi chứng minh được đúng một cách từ vị trí và văn bản đã ghim. Sau bước này,
+các gợi ý vẫn đi qua quy tắc bảo vệ dữ kiện và đối chiếu ảnh. Tên danh hiệu
+và mức phân loại phải giữ đúng từng dòng trong văn bản gốc.
+
+### Đọc lại vùng cần đối chiếu
+
+Với nguồn MinerU và OCR thứ hai đã được cấp quyền, lượt soát nền cuối cắt tối đa
+6 vùng văn bản còn nghi ngờ. Vùng cắt lấy theo tọa độ trang từ OCR và bản nguồn đã
+ghim. Chỉ chọn đoạn có khung xác định, gồm các đoạn chưa được biên tập. Ô bảng và
+tọa độ chỉ tương đối với ảnh nhúng vẫn cần đối chiếu thủ công.
+
+OCR thứ hai dùng adapter Nemotron và ngân sách ảnh đã xác minh trong ModelOps.
+Backend chỉ dựng phương án khi phần chữ xung quanh khớp và phần thay đổi giữ nguyên
+các chữ cái cơ sở. Danh mục thuật ngữ, tên riêng và dữ kiện được bảo vệ tiếp tục đi
+qua kiểm tra. Mô hình soát chính tả chỉ được chọn bản đang có, phương án đọc lại
+hoặc chưa chắc. Phương án đủ căn cứ chuyển sang **Chờ duyệt**. Người dùng quyết định
+áp dụng và lưu phiên bản kế tiếp. Nhật ký kỹ thuật giữ mã dẫn chứng, trang, tọa độ,
+hash vùng ảnh và biên nhận sử dụng provider.
+
+Quản trị hạ tầng đặt `OCR_SPELLING_VISUAL_PROVIDER_ID` cho mã model OCR thứ hai đã
+đăng ký trong ModelOps. Thiết lập để trống theo mặc định. Bước bổ sung dùng tối đa
+90 giây trong ngân sách tác vụ. Khi chưa có OCR thứ hai, gặp giới hạn hoặc kết quả
+không khớp, các mục vẫn ở **Cần dò**.
 
 Không ghi đè OCR gốc, không suy đã kiểm ảnh hoặc đã đúng chính tả, không thay
 Compiler/publication/index đang ghim bằng chứng cũ. Từ [quy trình29](29_noi_hau_ocr_review_va_sua_compiler_backendv1.md),

@@ -5,17 +5,18 @@ from __future__ import annotations
 import asyncio
 import re
 import uuid
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from qnu.domains.identity.actor import AuthActor
 from qnu.domains.modelops.access import require_model_admin
 from qnu.domains.modelops.catalog.service import catalog_service
-from qnu.domains.modelops.models import ModelOpsEvent, ModelUsageRecord, WorkspaceQuota
+from qnu.domains.modelops.models import ModelOpsEvent, ModelUsageRecord, Provider, WorkspaceQuota
 from qnu.domains.modelops.usage.scope import current_account
 from qnu.domains.workspaces.access import actor_ref, resolve_workspace_access
 from qnu.domains.workspaces.public_api import record_workspace_event
@@ -109,6 +110,100 @@ class UsageService:
         )
         return list(rows), total
 
+    async def model_usage_summary(
+        self, db: AsyncSession, actor: AuthActor, *, days: int | None = None
+    ) -> dict:
+        """Aggregate measured token usage and request counts per registered model."""
+        require_model_admin(actor)
+        parent_provider = aliased(Provider)
+        stmt = (
+            select(
+                ModelUsageRecord.provider_id,
+                ModelUsageRecord.model_name,
+                ModelUsageRecord.capability,
+                Provider.name.label("provider_name"),
+                Provider.extra_config.label("provider_extra"),
+                parent_provider.name.label("parent_name"),
+                func.coalesce(func.sum(func.coalesce(ModelUsageRecord.total_tokens, 0)), 0).label(
+                    "total_tokens"
+                ),
+                func.count(ModelUsageRecord.id).label("request_count"),
+                func.sum(case((ModelUsageRecord.status == "completed", 1), else_=0)).label(
+                    "completed_count"
+                ),
+                func.sum(case((ModelUsageRecord.status == "failed", 1), else_=0)).label(
+                    "failed_count"
+                ),
+                func.sum(case((ModelUsageRecord.status == "unknown", 1), else_=0)).label(
+                    "unknown_count"
+                ),
+                func.max(ModelUsageRecord.created_at).label("last_used_at"),
+            )
+            .outerjoin(Provider, Provider.id == ModelUsageRecord.provider_id)
+            .outerjoin(parent_provider, parent_provider.id == Provider.parent_id)
+        )
+        if days is not None:
+            cutoff = datetime.now(UTC) - timedelta(days=days)
+            stmt = stmt.where(ModelUsageRecord.created_at >= cutoff)
+        stmt = stmt.group_by(
+            ModelUsageRecord.provider_id,
+            ModelUsageRecord.model_name,
+            ModelUsageRecord.capability,
+            Provider.name,
+            Provider.extra_config,
+            parent_provider.name,
+        ).order_by(
+            func.coalesce(func.sum(func.coalesce(ModelUsageRecord.total_tokens, 0)), 0).desc(),
+            func.count(ModelUsageRecord.id).desc(),
+            ModelUsageRecord.model_name.asc(),
+        )
+        rows = (await db.execute(stmt)).all()
+        items = []
+        total_tokens = 0
+        total_requests = 0
+        completed_requests = 0
+        failed_requests = 0
+        unknown_requests = 0
+        for row in rows:
+            extra = row.provider_extra if isinstance(row.provider_extra, dict) else {}
+            display_name = (extra.get("display_name") or "").strip() or None
+            connection_name = row.parent_name or row.provider_name or None
+            row_tokens = int(row.total_tokens or 0)
+            row_requests = int(row.request_count or 0)
+            row_completed = int(row.completed_count or 0)
+            row_failed = int(row.failed_count or 0)
+            row_unknown = int(row.unknown_count or 0)
+            total_tokens += row_tokens
+            total_requests += row_requests
+            completed_requests += row_completed
+            failed_requests += row_failed
+            unknown_requests += row_unknown
+            items.append(
+                {
+                    "provider_id": row.provider_id,
+                    "model_name": row.model_name,
+                    "display_name": display_name,
+                    "connection_name": connection_name,
+                    "capability": row.capability,
+                    "total_tokens": row_tokens,
+                    "request_count": row_requests,
+                    "completed_count": row_completed,
+                    "failed_count": row_failed,
+                    "unknown_count": row_unknown,
+                    "last_used_at": row.last_used_at,
+                }
+            )
+        return {
+            "days": days,
+            "total_tokens": total_tokens,
+            "total_requests": total_requests,
+            "completed_requests": completed_requests,
+            "failed_requests": failed_requests,
+            "unknown_requests": unknown_requests,
+            "active_models_count": len(items),
+            "items": items,
+        }
+
     async def initialize_legacy_period(
         self,
         db: AsyncSession,
@@ -156,12 +251,14 @@ class UsageService:
             or not re.fullmatch(r"[0-9a-f]{64}", request_hash)
         ):
             raise AppException("Reservation không hợp lệ.", code="usage_request_invalid")
-        await resolve_workspace_access(db, actor, workspace_id, for_update=True)
+        await resolve_workspace_access(db, actor, workspace_id, for_share=True)
         provider = await catalog_service.resolve_provider(
             db, actor, workspace_id, capability, provider_id
         )
         if document_ocr and (
-            provider.provider_type != "mineru" or capability != "ocr" or token_budget != 0
+            provider.provider_type not in ("mineru", "mistral")
+            or capability != "ocr"
+            or token_budget != 0
         ):
             raise AppException("Reservation OCR không hợp lệ.", code="usage_request_invalid")
         ref = actor_ref(actor)

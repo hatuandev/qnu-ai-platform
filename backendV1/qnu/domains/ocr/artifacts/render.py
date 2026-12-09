@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import io
+import threading
 from dataclasses import dataclass, field
 
 import httpx
@@ -47,6 +48,7 @@ img.docx-image { max-width: 100%; }
 """
 
 _render_lock = asyncio.Lock()
+_mupdf_lock = threading.RLock()
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,11 +243,12 @@ def render_document(payload: bytes, extension: str, config: ProcessingConfig) ->
     """Blocking render; callers run this in a thread through :func:`render_async`."""
     suffix = extension.lower()
     if suffix == ".pdf":
-        document = _open_pdf(payload, config)
-        try:
-            pages = _rasterise(document, config)
-        finally:
-            document.close()
+        with _mupdf_lock:
+            document = _open_pdf(payload, config)
+            try:
+                pages = _rasterise(document, config)
+            finally:
+                document.close()
         return RenderedDocument(
             extension=suffix,
             renderer={
@@ -272,11 +275,12 @@ def render_document(payload: bytes, extension: str, config: ProcessingConfig) ->
 def _render_converted_docx(
     pdf_bytes: bytes, stats: dict, warnings: list[str], config: ProcessingConfig
 ) -> RenderedDocument:
-    document = _open_pdf(pdf_bytes, config)
-    try:
-        pages = _rasterise(document, config)
-    finally:
-        document.close()
+    with _mupdf_lock:
+        document = _open_pdf(pdf_bytes, config)
+        try:
+            pages = _rasterise(document, config)
+        finally:
+            document.close()
     gotenberg = stats.get("converter") == "gotenberg-libreoffice"
     return RenderedDocument(
         extension=".docx",
@@ -300,11 +304,12 @@ def render_saved_pdf(
 ) -> RenderedDocument:
     """Rasterise the immutable DOCX conversion artifact without calling its converter."""
     _check_renderer_version(config)
-    document = _open_pdf(payload, config)
-    try:
-        pages = _rasterise(document, config)
-    finally:
-        document.close()
+    with _mupdf_lock:
+        document = _open_pdf(payload, config)
+        try:
+            pages = _rasterise(document, config)
+        finally:
+            document.close()
     return RenderedDocument(
         extension=".docx",
         renderer=renderer,

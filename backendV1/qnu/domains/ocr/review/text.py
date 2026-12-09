@@ -57,11 +57,15 @@ def apply_changes(document: dict, changes: list[TextChange]) -> dict:
             raise Conflict("Đoạn văn đã thay đổi hoặc không thể sửa.", code="ocr_text_conflict")
         if change.before == change.after:
             raise Conflict("Nội dung mới trùng nội dung hiện tại.", code="ocr_text_unchanged")
-        if not change.after.strip():
+        if not change.after.strip() and not (
+            change.after == "" and (change.spelling_edits or change.allow_delete)
+        ):
             raise Conflict("Không được xóa hết nội dung đoạn hoặc ô.", code="ocr_text_empty")
         if any(ord(c) < 32 and c not in "\n\t\r" for c in change.after):
             raise Conflict("Nội dung có ký tự điều khiển không hợp lệ.", code="ocr_text_invalid")
         leaf["text"] = change.after
+        if change.after == "" and change.allow_delete and leaf.get("requires_review"):
+            leaf["requires_review"] = False
     for page in revised["pages"]:
         for block in page["blocks"]:
             table = block.get("table")

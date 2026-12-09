@@ -13,7 +13,7 @@ DRAFT_PARAGRAPH_TEXT_LIMIT = 20000
 class CompilationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     topic: str = Field(min_length=1, max_length=2000)
-    ocr_run_ids: list[str] = Field(min_length=1, max_length=20)
+    ocr_run_ids: list[str] = Field(min_length=1, max_length=100)
     provider_id: str | None = Field(None, min_length=1, max_length=64)
     max_output_tokens: int | None = Field(None, strict=True, gt=0)
     structured_output: bool = Field(False, strict=True)
@@ -62,14 +62,14 @@ class DraftParagraph(BaseModel):
 class DraftSection(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     heading: str = Field(min_length=1, max_length=500)
-    paragraphs: list[DraftParagraph] = Field(min_length=1, max_length=100)
+    paragraphs: list[DraftParagraph] = Field(min_length=1, max_length=500)
 
 
 class DraftContent(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     title: str = Field(min_length=1, max_length=500)
-    sections: list[DraftSection] = Field(min_length=1, max_length=100)
-    unknowns: list[str] = Field(max_length=100)
+    sections: list[DraftSection] = Field(min_length=1, max_length=1000)
+    unknowns: list[str] = Field(max_length=500)
 
 
 class SegmentDraftContent(BaseModel):
@@ -77,8 +77,8 @@ class SegmentDraftContent(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True)
     title: str | None = Field(None, max_length=500)
-    sections: list[DraftSection] = Field(default_factory=list, max_length=100)
-    unknowns: list[str] = Field(default_factory=list, max_length=100)
+    sections: list[DraftSection] = Field(default_factory=list, max_length=500)
+    unknowns: list[str] = Field(default_factory=list, max_length=500)
 
 
 class CompilationResponse(BaseModel):

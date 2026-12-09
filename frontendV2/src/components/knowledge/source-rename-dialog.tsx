@@ -32,11 +32,13 @@ export function SourceRenameDialog({
 }) {
   const renameMutation = useRenameSourceMutation(workspaceId, collectionId);
   const [title, setTitle] = useState("");
+  const [documentNumber, setDocumentNumber] = useState("");
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (open && source) {
       setTitle(source.title);
+      setDocumentNumber(source.document_number ?? "");
       setError(null);
     }
   }, [open, source]);
@@ -50,17 +52,27 @@ export function SourceRenameDialog({
       return;
     }
 
+    const trimmedDocNum = documentNumber.trim();
+    const initialDocNum = (source.document_number ?? "").trim();
+    const docNumChanged = trimmedDocNum !== initialDocNum;
+
     try {
       await renameMutation.mutateAsync({
         sourceId: source.id,
-        data: { title: title.trim() },
+        data: docNumChanged
+          ? { title: title.trim(), document_number: trimmedDocNum }
+          : { title: title.trim() },
       });
-      toast.success("Đã cập nhật tiêu đề tài liệu.");
+      toast.success(
+        docNumChanged
+          ? "Đã cập nhật tên và số hiệu văn bản. Bấm Phát hành lại để đồng bộ vào chỉ mục."
+          : "Đã cập nhật tiêu đề tài liệu.",
+      );
       onOpenChange(false);
       onSuccess?.();
     } catch (err: unknown) {
       const msg =
-        err instanceof Error ? err.message : "Có lỗi xảy ra khi đổi tên";
+        err instanceof Error ? err.message : "Có lỗi xảy ra khi cập nhật";
       setError(msg);
       toast.error(msg);
     }
@@ -73,10 +85,11 @@ export function SourceRenameDialog({
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 text-base">
               <Pencil className="size-4 text-primary" />
-              <span>Đổi tiêu đề tài liệu</span>
+              <span>Thông tin tài liệu</span>
             </DialogTitle>
             <DialogDescription className="text-xs">
-              Tên hiển thị nhận diện tài liệu trong kho và trích dẫn.
+              Cập nhật tên hiển thị và số hiệu văn bản phục vụ tra cứu, trích
+              dẫn.
             </DialogDescription>
           </DialogHeader>
 
@@ -95,6 +108,23 @@ export function SourceRenameDialog({
               disabled={renameMutation.isPending}
               autoFocus
             />
+          </Field>
+
+          <Field>
+            <FieldLabel>Số hiệu văn bản</FieldLabel>
+            <Input
+              value={documentNumber}
+              onChange={(e) => setDocumentNumber(e.target.value)}
+              placeholder="VD: 06/2026/TT-BGDĐT hoặc 677/QĐ-BGDĐT"
+              className="h-8 text-xs font-mono"
+              disabled={renameMutation.isPending}
+              maxLength={120}
+            />
+            <p className="text-xs text-muted-foreground">
+              {source.document_number_source === "manual"
+                ? "Đang dùng số hiệu xác nhận thủ công. Để trống để quay về tự nhận diện."
+                : "Hệ thống tự nhận diện từ trang 1; chỉ cần sửa khi bản scan mờ."}
+            </p>
           </Field>
 
           <DialogFooter className="gap-2 sm:gap-0">

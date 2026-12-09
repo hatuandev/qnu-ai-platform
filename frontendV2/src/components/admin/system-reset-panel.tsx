@@ -83,7 +83,7 @@ export function SystemResetPanel() {
           <RotateCcw className="size-4 text-primary shrink-0" />
           <span>Đặt lại hệ thống & Dữ liệu hạt giống</span>
         </h3>
-        <p className="text-xs text-muted-foreground">
+        <p className="type-supporting text-muted-foreground">
           Dọn sạch toàn bộ cơ sở dữ liệu runtime, vector Qdrant, MinIO blob
           storage, Redis cache và tùy chọn nạp lại dữ liệu mẫu ban đầu.
         </p>
@@ -95,11 +95,11 @@ export function SystemResetPanel() {
       <div className="space-y-3">
         <div className="flex items-center gap-2">
           <Sparkles className="size-4 text-primary shrink-0" />
-          <h4 className="text-xs font-semibold text-foreground">
+          <h4 className="text-sm font-semibold text-foreground">
             Tùy chọn nạp dữ liệu hạt giống (Seed Data)
           </h4>
         </div>
-        <p className="text-xs text-muted-foreground">
+        <p className="type-supporting text-muted-foreground">
           Sau khi dọn sạch cơ sở dữ liệu, hệ thống sẽ tự động cấu hình lại các
           thành phần được chọn bên dưới:
         </p>
@@ -117,10 +117,10 @@ export function SystemResetPanel() {
               className="mt-0.5"
             />
             <div className="space-y-0.5 min-w-0">
-              <span className="text-xs font-medium text-foreground block">
+              <span className="text-sm font-medium text-foreground block">
                 Tự động tạo Workspace SHL mặc định
               </span>
-              <span className="text-[11px] text-muted-foreground block leading-relaxed">
+              <span className="text-xs text-muted-foreground block leading-relaxed">
                 Tạo lại không gian làm việc{" "}
                 <code className="font-mono text-primary">shl</code> (Trung tâm
                 Số & Học liệu), gán quyền Quản trị viên cho tài khoản hiện tại
@@ -141,11 +141,11 @@ export function SystemResetPanel() {
               className="mt-0.5"
             />
             <div className="space-y-0.5 min-w-0">
-              <span className="text-xs font-medium text-foreground block">
-                Tự động cấu hình ModelOps kết nối QNU AI Server
+              <span className="text-sm font-medium text-foreground block">
+                Tự động cấu hình 4 dịch vụ ModelOps QNU tách biệt
               </span>
-              <span className="text-[11px] text-muted-foreground block leading-relaxed">
-                Thiết lập kết nối với mô hình Chat (
+              <span className="text-xs text-muted-foreground block leading-relaxed">
+                Tạo riêng 4 kết nối: Chat (
                 <code className="font-mono">qwen3.8-27b-q4</code> kèm thinking
                 policy), Embedding (<code className="font-mono">bge-m3</code>),
                 Reranker (<code className="font-mono">bge-reranker-v2-m3</code>)
@@ -164,10 +164,10 @@ export function SystemResetPanel() {
             <ShieldAlert className="size-5" />
           </div>
           <div className="space-y-1 min-w-0">
-            <h4 className="text-xs font-semibold text-destructive">
+            <h4 className="text-sm font-semibold text-destructive">
               Khu vực nguy hiểm (Danger Zone)
             </h4>
-            <p className="text-[11px] text-muted-foreground leading-relaxed">
+            <p className="text-xs text-muted-foreground leading-relaxed">
               Thao tác này sẽ thực hiện lệnh{" "}
               <code className="font-mono text-destructive">
                 TRUNCATE TABLE ... RESTART IDENTITY CASCADE
@@ -176,7 +176,7 @@ export function SystemResetPanel() {
               hội thoại, kho tri thức, tệp upload gốc, vector Qdrant và Redis
               cache.
             </p>
-            <p className="text-[11px] text-muted-foreground leading-relaxed font-medium">
+            <p className="text-xs text-muted-foreground leading-relaxed font-medium">
               Bảng di trú hệ thống (
               <code className="font-mono">alembic_version_backendv1</code>) và
               bảng từ điển chính tả (
@@ -187,7 +187,7 @@ export function SystemResetPanel() {
         </div>
 
         <div className="pt-1 flex items-center justify-between gap-3 border-t border-destructive/20">
-          <span className="text-[11px] text-muted-foreground">
+          <span className="text-xs text-muted-foreground">
             Yêu cầu xác nhận trước khi thực thi
           </span>
           <Button
@@ -212,7 +212,7 @@ export function SystemResetPanel() {
 
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1 text-xs">
             <div className="p-2.5 rounded-lg bg-card border border-border/60">
-              <span className="text-[10px] text-muted-foreground block">
+              <span className="text-xs text-muted-foreground block">
                 Bảng đã dọn
               </span>
               <span className="text-sm font-semibold font-mono text-foreground">
@@ -220,7 +220,7 @@ export function SystemResetPanel() {
               </span>
             </div>
             <div className="p-2.5 rounded-lg bg-card border border-border/60">
-              <span className="text-[10px] text-muted-foreground block">
+              <span className="text-xs text-muted-foreground block">
                 Vector Qdrant xóa
               </span>
               <span className="text-sm font-semibold font-mono text-foreground">
@@ -228,7 +228,7 @@ export function SystemResetPanel() {
               </span>
             </div>
             <div className="p-2.5 rounded-lg bg-card border border-border/60">
-              <span className="text-[10px] text-muted-foreground block">
+              <span className="text-xs text-muted-foreground block">
                 File MinIO xóa
               </span>
               <span className="text-sm font-semibold font-mono text-foreground">
@@ -236,7 +236,7 @@ export function SystemResetPanel() {
               </span>
             </div>
             <div className="p-2.5 rounded-lg bg-card border border-border/60">
-              <span className="text-[10px] text-muted-foreground block">
+              <span className="text-xs text-muted-foreground block">
                 Redis Key dọn
               </span>
               <span className="text-sm font-semibold font-mono text-foreground">
@@ -246,7 +246,7 @@ export function SystemResetPanel() {
           </div>
 
           <div className="pt-2 flex flex-wrap items-center justify-between gap-2 border-t border-primary/10">
-            <div className="text-[11px] text-muted-foreground">
+            <div className="text-xs text-muted-foreground">
               {lastResult.stats.workspace_code && (
                 <span>
                   Workspace mới:{" "}
@@ -261,7 +261,7 @@ export function SystemResetPanel() {
               variant="outline"
               size="sm"
               onClick={() => {
-                window.location.href = "/";
+                window.location.href = "/dashboard";
               }}
               className="text-xs"
             >

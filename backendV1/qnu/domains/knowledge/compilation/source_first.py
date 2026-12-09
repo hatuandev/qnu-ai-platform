@@ -3,7 +3,10 @@
 from pydantic import ValidationError
 
 from qnu.domains.knowledge.compilation.drafting import validated_draft
-from qnu.domains.knowledge.compilation.issued_line import recover_issued_line
+from qnu.domains.knowledge.compilation.issued_line import (
+    recover_doc_number_line,
+    recover_issued_line,
+)
 from qnu.domains.knowledge.compilation.line_wrap import wrapped_line_windows
 from qnu.domains.knowledge.compilation.quality import (
     CONFIRMED_BY_SOURCE,
@@ -24,7 +27,12 @@ def build_source_draft(topic: str, documents: list[dict], run_id: str) -> dict:
             blocks = page["blocks"]
             windows = fragmented_windows(blocks)
             issued = recover_issued_line(blocks) if page.get("page_number") == 1 else None
+            doc_num = recover_doc_number_line(blocks) if page.get("page_number") == 1 else None
+            if doc_num and issued and set(doc_num.positions) & set(issued.positions):
+                doc_num = None
             blocked = set(issued.positions) if issued else set()
+            if doc_num:
+                blocked.update(doc_num.positions)
             for start, (stop, _event) in windows.items():
                 blocked.update(range(start, stop))
             wraps = wrapped_line_windows(blocks, blocked)
@@ -40,6 +48,18 @@ def build_source_draft(topic: str, documents: list[dict], run_id: str) -> dict:
                                 "citations": [
                                     f"{document['ocr_run_id']}:{blocks[i]['evidence_id']}"
                                     for i in issued.positions
+                                ],
+                            }
+                        )
+                    continue
+                if doc_num and index in doc_num.positions:
+                    if index == doc_num.header:
+                        paragraphs.append(
+                            {
+                                "text": doc_num.text,
+                                "citations": [
+                                    f"{document['ocr_run_id']}:{blocks[i]['evidence_id']}"
+                                    for i in doc_num.positions
                                 ],
                             }
                         )

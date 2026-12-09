@@ -28,7 +28,15 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from qnu.platform.database import Base
 
-PROVIDER_TYPES = ("openai_compatible", "gemini", "local", "ollama", "llamacpp", "mineru")
+PROVIDER_TYPES = (
+    "openai_compatible",
+    "gemini",
+    "local",
+    "ollama",
+    "llamacpp",
+    "mineru",
+    "mistral",
+)
 CAPABILITIES = ("chat", "embedding", "rerank", "ocr")
 KEY_STATUSES = ("active", "revoked")
 DEFAULT_ROW_ID = "system"
@@ -44,7 +52,7 @@ class Provider(Base):
     __tablename__ = "providers"
     __table_args__ = (
         CheckConstraint(
-            "provider_type IN ('openai_compatible','gemini','local','ollama','llamacpp','mineru')",
+            "provider_type IN ('openai_compatible','gemini','local','ollama','llamacpp','mineru','mistral')",
             name="ck_provider_type",
         ),
     )
@@ -139,6 +147,9 @@ class ModelDefaults(Base):
     document_concurrency: Mapped[dict[str, int] | None] = mapped_column(JSONB(none_as_null=True))
     document_mode: Mapped[str | None] = mapped_column(String(16), nullable=True)
     document_models: Mapped[list[dict] | None] = mapped_column(JSONB(none_as_null=True))
+    chat_visible_provider_ids: Mapped[list[str] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
     updated_by: Mapped[str | None] = mapped_column(String(200), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow

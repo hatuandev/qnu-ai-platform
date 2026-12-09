@@ -155,3 +155,14 @@ class EvidenceSnapshotResponse(BaseModel):
     artifacts: list[dict[str, Any]]
     pages: list[dict[str, Any]]
     evidence: dict[str, Any]
+
+
+class BundleImportResponse(BaseModel):
+    """Result of importing a verified, source-pinned OCR bundle (.zip)."""
+
+    run: ProcessingRunResponse
+    imported_reviewed_text: bool
+    text_version: int
+    spelling_reviewed: bool
+    images_imported: int
+    bundle_sha256: str

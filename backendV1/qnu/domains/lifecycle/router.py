@@ -1,6 +1,6 @@
 """Actor-bound previews precede lifecycle changes; resource identifiers never grant authority."""
 
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -79,6 +79,17 @@ async def resources(
     offset: int = Query(0, ge=0),
 ):
     return await service.resources(db, actor, workspace_id, limit, offset)
+
+
+@router.get("/deletions", response_model=list[ActionResponse])
+async def pending_deletions(
+    workspace_id: str,
+    db: DB,
+    actor: Actor,
+    kind: Literal["collection", "source"] | None = Query(None),
+    collection_id: str | None = Query(None),
+):
+    return await service.pending_deletions(db, actor, workspace_id, kind, collection_id)
 
 
 @router.get("/source-deletions", response_model=list[ActionResponse])

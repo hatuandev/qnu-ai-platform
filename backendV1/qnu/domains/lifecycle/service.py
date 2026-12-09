@@ -64,6 +64,45 @@ def preview_hash(row: LifecycleAction) -> str:
     )
 
 
+_PURGE_STABLE_TABLES = (
+    "kb_collections",
+    "kb_folders",
+    "kb_sources",
+    "kb_source_revisions",
+    "chat_conversations",
+    "kb_answer_reviews",
+)
+_PURGE_VOLATILE_STATE_KEYS = frozenset({"jobs", "versions", "purge_graph_sha256"})
+_PURGE_VOLATILE_IMPACT_KEYS = frozenset(
+    {"jobs_to_cancel", "files_to_delete", "compiled_versions_to_delete"}
+)
+
+
+def _purge_approval_digest(current: dict, impact: dict, plan: dict) -> str:
+    """Hash durable user/content scope for purge approval, ignoring live worker churn."""
+    stable_state = {
+        key: value
+        for key, value in current.items()
+        if key not in _PURGE_VOLATILE_STATE_KEYS
+    }
+    stable_state["published_versions"] = [
+        entry
+        for entry in current.get("versions", [])
+        if isinstance(entry, (list, tuple)) and len(entry) >= 3 and entry[2] == "published"
+    ]
+    rows = plan.get("rows") if isinstance(plan, dict) else None
+    if isinstance(rows, dict):
+        stable_state["purge_stable_rows"] = {
+            table_name: rows.get(table_name, []) for table_name in _PURGE_STABLE_TABLES
+        }
+    stable_impact = {
+        key: value
+        for key, value in impact.items()
+        if key not in _PURGE_VOLATILE_IMPACT_KEYS
+    }
+    return digest({"state": stable_state, "impact": stable_impact})
+
+
 async def inspect(
     db: AsyncSession,
     blob: BlobStore,
@@ -90,9 +129,10 @@ async def inspect(
         impact_note = {}
     current, impact = await targets.snapshot(db, workspace_id, kind, row, parameters)
     impact.update(impact_note)
+    purge_plan: dict | None = None
     if action == "delete" and kind in purge.PURGE_KINDS:
-        plan, permanent_impact = await purge.inspect_purge(db, kind, row, blob, parameters)
-        current["purge_graph_sha256"] = plan["graph_sha256"]
+        purge_plan, permanent_impact = await purge.inspect_purge(db, kind, row, blob, parameters)
+        current["purge_graph_sha256"] = purge_plan["graph_sha256"]
         impact.update(permanent_impact)
     if action == "replace":
         from qnu.domains.lifecycle.replacement import inspect_replacement
@@ -123,6 +163,8 @@ async def inspect(
             "document",
         }
         impact["cancelled_jobs_restart_automatically"] = False
+    if purge_plan is not None:
+        return row, _purge_approval_digest(current, impact, purge_plan), impact
     return row, digest({"state": current, "impact": impact}), impact
 
 
@@ -241,9 +283,32 @@ async def accept(
             or row.preview_sha256 != preview_hash(row)
         ):
             raise Conflict("Bản xem trước đã cũ hoặc không khớp.", code="lifecycle_preview_stale")
-        target, current_hash, _ = await inspect(
-            db, blob, actor, workspace_id, row.kind, row.resource_id, row.action, row.parameters
-        )
+        from qnu.domains.lifecycle import purge
+
+        graph_holder: dict = {}
+        if row.action == "delete" and row.kind in purge.PURGE_KINDS:
+            with purge.capture_inspected_graph() as graph_holder:
+                target, current_hash, _ = await inspect(
+                    db,
+                    blob,
+                    actor,
+                    workspace_id,
+                    row.kind,
+                    row.resource_id,
+                    row.action,
+                    row.parameters,
+                )
+        else:
+            target, current_hash, _ = await inspect(
+                db,
+                blob,
+                actor,
+                workspace_id,
+                row.kind,
+                row.resource_id,
+                row.action,
+                row.parameters,
+            )
         if current_hash != row.state_sha256:
             raise Conflict(
                 "Tài nguyên đã thay đổi; cần xem trước lại.", code="lifecycle_preview_stale"
@@ -255,14 +320,17 @@ async def accept(
             from qnu.domains.lifecycle.replacement import prepare_replacement
 
             return await prepare_replacement(db, blob, vectors, queue, actor, row, target)
-        if row.action == "delete":
-            from qnu.domains.lifecycle import purge
-
-            if row.kind in purge.PURGE_KINDS:
+        if row.action == "delete" and row.kind in purge.PURGE_KINDS:
+            initial_graph = graph_holder.get("graph")
+            if initial_graph is not None:
+                await purge.prepare(
+                    db, blob, vectors, actor, row, target, initial_graph=initial_graph
+                )
+            else:
                 await purge.prepare(db, blob, vectors, actor, row, target)
-                await db.commit()
-                await purge.dispatch(row, queue)
-                return row
+            await db.commit()
+            await purge.dispatch(row, queue)
+            return row
         if row.action != "cleanup":
             row.result = await effects.apply(db, row, target)
             row.status, row.finished_at = "completed", utcnow()
@@ -354,6 +422,34 @@ async def resources(
         "limit": limit,
         "offset": offset,
     }
+
+
+async def pending_deletions(
+    db: AsyncSession,
+    actor: AuthActor,
+    workspace_id: str,
+    kind: str | None = None,
+    collection_id: str | None = None,
+) -> list[LifecycleAction]:
+    """Workspace-visible list of in-progress permanent deletions for UI status."""
+    await resolve_workspace_access(db, actor, workspace_id)
+    conditions = [
+        LifecycleAction.workspace_id == workspace_id,
+        LifecycleAction.action == "delete",
+        LifecycleAction.status == "pending",
+        LifecycleAction.kind.in_(("collection", "source") if kind is None else (kind,)),
+    ]
+    if collection_id is not None:
+        conditions.append(LifecycleAction.impact["collection_id"].as_string() == collection_id)
+    rows = (
+        await db.scalars(
+            select(LifecycleAction)
+            .where(*conditions)
+            .order_by(LifecycleAction.created_at.desc())
+            .limit(50)
+        )
+    ).all()
+    return list(rows)
 
 
 async def pending_source_deletions(db, actor, workspace_id, collection_id):

@@ -8,6 +8,7 @@ import time
 import httpx
 
 from qnu.adapters.providers.failures import tag_failure
+from qnu.adapters.providers.openai_compatible import resolve_cloudflare_endpoint
 from qnu.platform.config import get_settings
 from qnu.platform.errors import AppException
 from qnu.platform.logging import get_logger
@@ -40,10 +41,17 @@ def decode_embeddings(
         raise _error("embedding_count_mismatch", "Thiếu hoặc thừa vector.")
     vectors = {}
     dimension = request.expected_dimension
-    for row in rows:
-        if not isinstance(row, dict) or type(row.get("index")) is not int:
+    for pos, row in enumerate(rows):
+        if not isinstance(row, dict):
             raise _error("embedding_response_invalid", "Embedding thiếu index hợp lệ.")
-        index, vector = row["index"], row.get("embedding")
+        raw_index = row.get("index")
+        if raw_index is None:
+            index = pos
+        elif type(raw_index) is not int:
+            raise _error("embedding_response_invalid", "Embedding thiếu index hợp lệ.")
+        else:
+            index = raw_index
+        vector = row.get("embedding")
         if index in vectors or not 0 <= index < count or not isinstance(vector, list) or not vector:
             raise _error("embedding_response_invalid", "Vector/index không hợp lệ.")
         dimension = dimension or len(vector)
@@ -71,7 +79,10 @@ class ModelOpsEmbeddingModel:
             raise _error("embedding_input_invalid", "Đầu vào embedding không được rỗng.", 422)
         if not request.api_key:
             raise _error("embedding_credentials_missing", "Thiếu credential embedding.", 503)
-        url = embeddings_url(request.endpoint)
+        resolved_endpoint, resolved_key = resolve_cloudflare_endpoint(
+            request.endpoint, request.api_key
+        )
+        url = embeddings_url(resolved_endpoint)
         assert_allowed_endpoint(url, allow_private=not get_settings().is_production)
         started = time.monotonic()
         try:
@@ -83,7 +94,7 @@ class ModelOpsEmbeddingModel:
             ) as client:
                 response = await client.post(
                     url,
-                    headers={"Authorization": "Bearer " + request.api_key},
+                    headers={"Authorization": f"Bearer {resolved_key}"},
                     json={"model": request.model, "input": texts, "encoding_format": "float"},
                 )
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:

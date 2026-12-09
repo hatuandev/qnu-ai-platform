@@ -130,7 +130,19 @@ class Harness:
     async def _expand(self, *args, **kwargs):
         return await self._search(), {}
 
-    def _pack(self, req, sources, context, *, resolved_question, persona, metadata_filter):
+    def _pack(
+        self,
+        req,
+        sources,
+        context,
+        *,
+        resolved_question,
+        persona,
+        metadata_filter,
+        conversation_memory=None,
+        public_channel=False,
+        is_follow_up=False,
+    ):
         user = {
             "question": req.question,
             "resolved": resolved_question,
@@ -150,7 +162,12 @@ class Harness:
         return self.proof
 
     async def _prepare(self, *args, **kwargs):
-        request = SimpleNamespace(execution=None, max_output_tokens=64)
+        request = SimpleNamespace(
+            execution=None,
+            max_output_tokens=64,
+            output_schema=None,
+            frequency_penalty=None,
+        )
         budget = SimpleNamespace(total_reserved_tokens=64)
         return self.runtime, request, budget
 

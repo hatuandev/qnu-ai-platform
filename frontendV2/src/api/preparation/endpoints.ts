@@ -9,4 +9,6 @@ export const preparationPaths = {
     `/workspaces/${workspaceId}/collections/${collectionId}/preparation-intents/${intentId}`,
   cancel: (workspaceId: string, collectionId: string, intentId: string) =>
     `/workspaces/${workspaceId}/collections/${collectionId}/preparation-intents/${intentId}/cancel`,
+  batchStatus: (workspaceId: string) =>
+    `/workspaces/${workspaceId}/preparation-intents/batch-status`,
 } as const;

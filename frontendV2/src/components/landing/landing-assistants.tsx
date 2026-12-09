@@ -60,12 +60,12 @@ function AssistantCard({
               {bot.display_name}
             </h3>
             {bot.available ? (
-              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-success/10 px-2 py-0.5 text-[10px] font-semibold text-success">
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-success/10 px-2 py-0.5 text-xs font-semibold text-success">
                 <span className="size-1.5 rounded-full bg-success" />
                 Sẵn sàng
               </span>
             ) : (
-              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-warning/10 px-2 py-0.5 text-[10px] font-semibold text-warning">
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-warning/10 px-2 py-0.5 text-xs font-semibold text-warning">
                 <span className="size-1.5 rounded-full bg-warning" />
                 Tạm ngưng
               </span>
@@ -187,7 +187,7 @@ export function AssistantDirectory({
               <span className="type-metadata font-semibold tracking-wide text-primary uppercase">
                 Trợ lý xuất bản công khai
               </span>
-              <span className="inline-flex items-center rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-semibold text-primary">
+              <span className="inline-flex items-center rounded-full bg-primary/10 px-2 py-0.5 text-xs font-semibold text-primary">
                 {chatbots.length} trợ lý
               </span>
             </div>

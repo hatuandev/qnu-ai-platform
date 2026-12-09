@@ -141,7 +141,7 @@ export function TurnFeedback({
         variant="ghost"
         size="sm"
         className={cn(
-          "h-6 px-1.5 text-[11px] gap-1 hover:text-foreground cursor-pointer text-muted-foreground",
+          "h-6 px-1.5 text-xs gap-1 hover:text-foreground cursor-pointer text-muted-foreground",
           feedback?.rating === "like" &&
             "text-primary font-medium bg-primary/10 hover:bg-primary/15",
         )}
@@ -150,7 +150,7 @@ export function TurnFeedback({
       >
         <ThumbsUp className="size-3" />
         {feedback?.rating === "like" ? (
-          <span className="text-[10px]">Hữu ích</span>
+          <span className="text-xs">Hữu ích</span>
         ) : null}
       </Button>
 
@@ -161,7 +161,7 @@ export function TurnFeedback({
             variant="ghost"
             size="sm"
             className={cn(
-              "h-6 px-1.5 text-[11px] gap-1 hover:text-foreground cursor-pointer text-muted-foreground",
+              "h-6 px-1.5 text-xs gap-1 hover:text-foreground cursor-pointer text-muted-foreground",
               feedback?.rating === "dislike" &&
                 "text-destructive font-medium bg-destructive/10 hover:bg-destructive/15",
             )}
@@ -169,14 +169,14 @@ export function TurnFeedback({
           >
             <ThumbsDown className="size-3" />
             {feedback?.rating === "dislike" ? (
-              <span className="text-[10px] text-destructive">
+              <span className="text-xs text-destructive">
                 {feedback.reason ? "Đã góp ý" : "Chưa hài lòng"}
               </span>
             ) : null}
           </Button>
         </PopoverTrigger>
         <PopoverContent className="w-68 p-2.5 text-xs space-y-2" align="end">
-          <p className="font-semibold text-foreground text-[11px]">
+          <p className="font-semibold text-foreground text-xs">
             Đóng góp ý kiến cho kiểm thử:
           </p>
           <div className="flex flex-col gap-1">
@@ -185,7 +185,7 @@ export function TurnFeedback({
                 key={reason}
                 type="button"
                 className={cn(
-                  "flex items-center justify-between rounded px-2 py-1 text-left text-[11px] transition-colors cursor-pointer text-muted-foreground hover:bg-muted hover:text-foreground",
+                  "flex items-center justify-between rounded px-2 py-1 text-left text-xs transition-colors cursor-pointer text-muted-foreground hover:bg-muted hover:text-foreground",
                   feedback?.reason === reason &&
                     "bg-primary/10 text-primary font-medium",
                 )}

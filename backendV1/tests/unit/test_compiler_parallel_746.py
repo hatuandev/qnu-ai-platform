@@ -266,3 +266,31 @@ def test_coverage_completes_only_when_every_part_completed():
     assert coverage["segments_received"] == 1
     assert coverage["segments_running"] == 1
     assert execution._coverage([segment(1, "completed")])["state"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_run_slots_requeues_transient_and_degrades_broken_provider():
+    seen: list[tuple[str, str | None]] = []
+
+    async def worker(item: str, provider_id: str | None) -> str:
+        seen.append((item, provider_id))
+        if provider_id == "prv_gemini":
+            return "requeue_degrade" if item == "seg_0" else "requeue"
+        await asyncio.sleep(0.01)
+        return "completed"
+
+    slots = [
+        scheduler.Slot(provider_id="prv_gemini", limit=1),
+        scheduler.Slot(provider_id="prv_qwen", limit=1),
+    ]
+    failures = await scheduler.run_slots(
+        ["seg_0", "seg_1", "seg_2"],
+        worker,
+        slots,
+        requeue_delay_seconds=0.0,
+    )
+
+    assert failures == []
+    completed = {item for item, p in seen if p == "prv_qwen"}
+    assert completed == {"seg_0", "seg_1", "seg_2"}
+    assert sum(1 for _, p in seen if p == "prv_gemini") <= 2

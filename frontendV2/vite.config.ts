@@ -1,3 +1,4 @@
+import http from "node:http";
 import { fileURLToPath, URL } from "node:url";
 import tailwindcss from "@tailwindcss/vite";
 import { tanstackRouter } from "@tanstack/router-plugin/vite";
@@ -9,6 +10,13 @@ import {
 } from "./dev/dev-auto-login.ts";
 
 const API_V1_PREFIX = "/platform/v1alpha1";
+
+const apiProxyAgent = new http.Agent({
+  keepAlive: true,
+  maxSockets: 32,
+  maxFreeSockets: 8,
+  timeout: 60_000,
+});
 
 export default defineConfig(({ command, mode, isPreview }) => {
   const env = loadEnv(mode, process.cwd(), "");
@@ -42,6 +50,22 @@ export default defineConfig(({ command, mode, isPreview }) => {
           target: apiTarget,
           changeOrigin: false,
           secure: false,
+          agent: apiProxyAgent,
+          proxyTimeout: 120_000,
+          timeout: 120_000,
+          configure: (proxy) => {
+            proxy.on("error", (err, _req, res) => {
+              if (res && "headersSent" in res && !res.headersSent) {
+                res.writeHead(502, { "Content-Type": "application/json" });
+                res.end(
+                  JSON.stringify({
+                    detail: "Backend tạm thời gián đoạn kết nối.",
+                    error: err.message,
+                  }),
+                );
+              }
+            });
+          },
         },
       },
     },

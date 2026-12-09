@@ -13,6 +13,7 @@ from qnu.domains.knowledge.compilation.table_year import (
     table_year_headers,
     year_mentions,
 )
+from qnu.domains.knowledge.document_identity import document_number_key
 from qnu.domains.knowledge.index.table_dependencies import multitier_header, typed_header
 from qnu.domains.knowledge.index.table_layout import (
     can_inherit_headers,
@@ -31,7 +32,7 @@ MetadataScalar = (
 )
 MetadataAttributes = Annotated[
     dict[Annotated[str, Field(min_length=1, max_length=80)], MetadataScalar],
-    Field(min_length=1, max_length=20),
+    Field(min_length=1, max_length=100),
 ]
 
 
@@ -363,7 +364,7 @@ class MetadataValues(BaseModel):
     program: str | None = Field(None, min_length=1, max_length=160)
     intake: str | None = Field(None, min_length=1, max_length=160)
     attributes: MetadataAttributes | None = None
-    events: list[EventValue] | None = Field(None, min_length=1, max_length=20)
+    events: list[EventValue] | None = Field(None, min_length=1, max_length=200)
     lifecycle: LifecycleMetadata | None = None
     scope_facets: MetadataAttributes | None = None
 
@@ -392,6 +393,9 @@ class MetadataFilter(BaseModel):
     effective_on: Date | None = None
     program: str | None = Field(None, min_length=1, max_length=160)
     intake: str | None = Field(None, min_length=1, max_length=160)
+    document_number: str | None = Field(
+        None, min_length=1, max_length=120, exclude_if=lambda value: value is None
+    )
 
     attributes: MetadataAttributes | None = Field(None, exclude_if=lambda value: value is None)
     lifecycle_status: LifecycleStatus | None = Field(None, exclude_if=lambda value: value is None)
@@ -409,7 +413,7 @@ class RetrievalAnnotation(BaseModel):
     model_config = ConfigDict(extra="forbid")
     target: str = Field(min_length=1, max_length=260)
     values: MetadataValues
-    evidence: list[MetadataEvidence] = Field(min_length=1, max_length=20)
+    evidence: list[MetadataEvidence] = Field(min_length=1, max_length=100)
 
     @model_validator(mode="after")
     def nonempty(self):
@@ -984,6 +988,13 @@ def chunk_metadata(annotations: list[dict], targets: set[str]) -> list[dict]:
 
 def matches_metadata(structure: dict | None, scope: MetadataFilter) -> bool:
     wanted = scope.model_dump(mode="json", exclude_none=True)
+    document_number = wanted.pop("document_number", None)
+    if document_number is not None:
+        ctx_doc_num = ((structure or {}).get("context") or {}).get("document_number")
+        if not ctx_doc_num or document_number_key(str(ctx_doc_num)) != document_number_key(
+            str(document_number)
+        ):
+            return False
     event_kind = wanted.pop("event_kind", None)
     event_year = wanted.pop("event_year", None)
     event_method = wanted.pop("event_method", None)

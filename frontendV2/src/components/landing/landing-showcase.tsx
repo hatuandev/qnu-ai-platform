@@ -89,7 +89,7 @@ export function LandingShowcase({
                     {item.label}
                   </p>
                 </div>
-                <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+                <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
                   {item.desc}
                 </p>
               </div>

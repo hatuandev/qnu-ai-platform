@@ -11,8 +11,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from qnu.domains.identity.actor import AuthActor
 from qnu.domains.knowledge.compilation.artifacts import read
-from qnu.domains.knowledge.compilation.models import utcnow
+from qnu.domains.knowledge.compilation.models import CompilationInput, utcnow
 from qnu.domains.knowledge.compilation.service import get_run as get_compilation_run
+from qnu.domains.knowledge.document_identity import extract_document_identity
 from qnu.domains.knowledge.index import abbreviations
 from qnu.domains.knowledge.index.chunking import CHUNKER_VERSION, build_chunks
 from qnu.domains.knowledge.index.contextual import VERSION, contextual_size, enrich
@@ -20,11 +21,13 @@ from qnu.domains.knowledge.index.models import IndexChunk, IndexInput, IndexRun
 from qnu.domains.knowledge.index.row_cards import build_row_card_chunks
 from qnu.domains.knowledge.index.schemas import IndexRequest
 from qnu.domains.knowledge.index.snapshots import current_snapshot, publication_identity
+from qnu.domains.knowledge.models import KBSource, KBSourceRevision
 from qnu.domains.knowledge.publication.access import authorize
 from qnu.domains.knowledge.publication.evidence import digest
 from qnu.domains.knowledge.source_sections import source_sections
 from qnu.domains.modelops.embedding.runtime import resolve_embedding_runtime
 from qnu.domains.ocr.ids import new_id
+from qnu.domains.ocr.models import OcrProcessingRun
 from qnu.domains.workspaces.access import actor_ref
 from qnu.domains.workspaces.public_api import record_workspace_event
 from qnu.platform.config import get_settings
@@ -165,6 +168,7 @@ async def request_index(
         }
     await db.flush()
     catalogs = []
+    all_run_chunks: list[IndexChunk] = []
     for publication in published:
         binding = IndexInput(
             id=new_id("iin"),
@@ -181,25 +185,47 @@ async def request_index(
         _, payload = await read(db, blob, compilation, "input_snapshot")
         documents = json.loads(payload)["documents"]
         catalogs.append(abbreviations.mine(publication.content, documents))
-        sizing = (
-            {"size": contextual_size(publication.content, documents)}
-            if req.contextual_search
-            else {}
-        )
         annotations = [
             a.model_dump(mode="json", exclude_none=True)
             for a in publication.version.retrieval_metadata
         ]
+        explicit_doc_num: str | None = None
+        if len(documents) == 1:
+            explicit_doc_num = await db.scalar(
+                select(KBSource.document_number)
+                .join(KBSourceRevision, KBSourceRevision.source_id == KBSource.id)
+                .join(OcrProcessingRun, OcrProcessingRun.revision_id == KBSourceRevision.id)
+                .join(CompilationInput, CompilationInput.ocr_run_id == OcrProcessingRun.id)
+                .where(CompilationInput.run_id == compilation.id)
+                .limit(1)
+            )
+        doc_identity = extract_document_identity(
+            annotations,
+            publication.content,
+            documents,
+            explicit_document_number=explicit_doc_num,
+        )
+        identity_fields = doc_identity.as_context_fields()
+        sizing = (
+            {
+                "size": contextual_size(
+                    publication.content, documents, maximum, doc_identity=doc_identity
+                )
+            }
+            if req.contextual_search
+            else {}
+        )
         chunks = build_chunks(
             publication.content,
             documents,
             maximum,
             annotations,
+            doc_identity=doc_identity,
             **sizing,
         )
         source_outline = source_sections(documents)
         table_headings = {
-            cit: s.heading for cit, s in source_outline.items() if s and s.heading
+            cit: s.breadcrumb() for cit, s in source_outline.items() if s and s.heading
         }
         table_section_citations = {
             cit: s.citation for cit, s in source_outline.items() if s and s.citation
@@ -216,14 +242,19 @@ async def request_index(
             headings=table_headings,
             max_chunk_bytes=maximum,
             section_citations=table_section_citations,
+            doc_identity=doc_identity,
         )
         for chunk in card_chunks:
             source = source_outline.get(chunk.structure["source_table_citation"])
             if source and (context := source.context()):
-                chunk.structure["context"] = context
+                chunk.structure["context"] = {**context, **identity_fields}
+            elif identity_fields:
+                chunk.structure.setdefault("context", {}).update(identity_fields)
         chunks.extend(card_chunks)
         if req.contextual_search:
-            chunks = enrich(chunks, publication.content, documents, maximum)
+            chunks = enrich(
+                chunks, publication.content, documents, maximum, doc_identity=doc_identity
+            )
         reports = [
             c.structure["reading_quality"]
             for c in chunks
@@ -240,6 +271,7 @@ async def request_index(
                 },
             ],
         }
+        created_chunks: list[IndexChunk] = []
         for chunk in chunks:
             ordinal = run.chunks_total
             point_id = str(
@@ -248,27 +280,52 @@ async def request_index(
                     f"{run.id}:{publication.version.id}:{ordinal}:{chunk.sha256}",
                 )
             )
-            db.add(
-                IndexChunk(
-                    id=new_id("ich"),
-                    input_id=binding.id,
-                    run_id=run.id,
-                    workspace_id=workspace_id,
-                    collection_id=collection_id,
-                    ordinal=ordinal,
-                    point_id=point_id,
-                    kind=chunk.kind,
-                    text=chunk.text,
-                    text_sha256=chunk.sha256,
-                    citations=chunk.citations,
-                    structure=chunk.structure,
-                    vector=None,
-                )
+            chunk_row = IndexChunk(
+                id=new_id("ich"),
+                input_id=binding.id,
+                run_id=run.id,
+                workspace_id=workspace_id,
+                collection_id=collection_id,
+                ordinal=ordinal,
+                point_id=point_id,
+                kind=chunk.kind,
+                text=chunk.text,
+                text_sha256=chunk.sha256,
+                citations=chunk.citations,
+                structure=chunk.structure,
+                vector=None,
             )
+            db.add(chunk_row)
+            created_chunks.append(chunk_row)
             run.chunks_total += 1
             if run.chunks_total > settings.INDEX_MAX_CHUNKS:
                 raise Conflict("Generation vượt số chunk cho phép.", code="index_too_many_chunks")
-    run.config = {**run.config, "abbreviations": abbreviations.merge(catalogs)}
+        all_run_chunks.extend(created_chunks)
+    await db.flush()
+    from qnu.domains.knowledge.index.edges import build_chunk_edges_for_run
+    from qnu.domains.knowledge.index.relations import persist_run_relations
+
+    doc_identities, chunk_metas, _relations_stats = await persist_run_relations(
+        db,
+        run.id,
+        workspace_id,
+        collection_id,
+        chunks=all_run_chunks,
+    )
+    edge_count = await build_chunk_edges_for_run(
+        db,
+        run.id,
+        workspace_id,
+        collection_id,
+        chunks=all_run_chunks,
+        doc_identities=doc_identities,
+        chunk_metas=chunk_metas,
+    )
+    run.config = {
+        **run.config,
+        "abbreviations": abbreviations.merge(catalogs),
+        "chunk_edges_count": edge_count,
+    }
     await record_workspace_event(
         db,
         workspace_id=workspace_id,

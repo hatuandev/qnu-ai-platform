@@ -247,19 +247,19 @@ function SsoSessionGateInner({ children }: { children: React.ReactNode }) {
 
           {devActor?.actor_id && (
             <div className="rounded-lg border border-border/60 bg-muted/30 p-3 space-y-1.5">
-              <p className="text-[11px] text-muted-foreground leading-relaxed">
+              <p className="text-xs text-muted-foreground leading-relaxed">
                 Liên hệ quản trị viên đơn vị để được thêm vào. Gửi kèm mã định
                 danh QNU SSO của bạn:
               </p>
               <div className="flex items-center gap-2">
-                <span className="flex-1 truncate font-mono text-[11px] text-foreground">
+                <span className="flex-1 truncate font-mono text-xs text-foreground">
                   {devActor.actor_id}
                 </span>
                 <Button
                   type="button"
                   variant="outline"
                   size="sm"
-                  className="h-7 px-2 text-[11px] gap-1 shrink-0"
+                  className="h-7 px-2 text-xs gap-1 shrink-0"
                   onClick={() => void handleCopyIdentifier()}
                 >
                   <Copy className="size-3" />
@@ -319,7 +319,7 @@ function SsoSessionGateInner({ children }: { children: React.ReactNode }) {
                 <AlertTriangle className="size-3.5 shrink-0" />
                 <span>Chi tiết lỗi:</span>
               </div>
-              <p className="font-mono text-[11px] leading-relaxed break-words">
+              <p className="font-mono text-xs leading-relaxed break-words">
                 {error.message}
               </p>
             </div>
@@ -330,7 +330,7 @@ function SsoSessionGateInner({ children }: { children: React.ReactNode }) {
                   <KeyRound className="size-3.5 text-primary" />
                   <span>Hướng dẫn xử lý:</span>
                 </div>
-                <p className="text-[11px] leading-relaxed">{hint}</p>
+                <p className="text-xs leading-relaxed">{hint}</p>
               </div>
             )}
 

@@ -1,19 +1,21 @@
 import { createFileRoute } from "@tanstack/react-router";
 import {
+  ArrowUp,
   Bot,
   Check,
   Copy,
   Cpu,
-  Info,
+  GraduationCap,
   Loader2,
   Menu,
   MessageSquare,
+  Moon,
   PanelLeftClose,
   PanelLeftOpen,
-  Plus,
-  RotateCcw,
-  Send,
   Sparkles,
+  Square,
+  SquarePen,
+  Sun,
   ThumbsDown,
   ThumbsUp,
   Trash2,
@@ -28,9 +30,11 @@ import {
   type PublicChatSession,
   type PublicCitation,
   type PublicDocumentDraft,
+  type PublicTurnResponse,
+  streamPublicTurn,
   useCreatePublicChatSessionMutation,
   usePublicChatbotInfoQuery,
-  useSendPublicTurnMutation,
+  usePublicChatbotListQuery,
 } from "@/api/publications";
 import {
   DocumentDraftCard,
@@ -39,7 +43,6 @@ import {
 } from "@/components/assistants/document-preview-pane";
 import { MarkdownContent } from "@/components/knowledge/markdown-content";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Popover,
@@ -55,7 +58,8 @@ import {
 } from "@/components/ui/select";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Textarea } from "@/components/ui/textarea";
+import { useSmoothStreamText } from "@/hooks/use-smooth-stream";
+import { useUiStore } from "@/lib/ui-store";
 import { cn } from "@/lib/utils";
 
 export const Route = createFileRoute("/chatbot/$slug")({
@@ -93,6 +97,8 @@ type StoredThread = {
 };
 
 const MAX_STORED_THREADS = 20;
+// Exactly 3 visible lines at text-sm leading-6 (24px * 3) + py-2 (16px) = 88px
+const COMPOSER_MAX_HEIGHT_PX = 88;
 
 function threadsStorageKey(slug: string): string {
   return `qnu_public_chat_threads_v1:${slug}`;
@@ -159,6 +165,9 @@ function turnErrorMessage(err: unknown): string {
     if (err.code === "public_chat_too_fast") {
       return "Bạn gửi tin quá nhanh. Vui lòng thử lại sau ít giây.";
     }
+    if (err.code === "public_chat_model_unavailable") {
+      return "Mô hình AI bạn chọn vừa ngừng hiển thị. Hệ thống đã chuyển về mô hình mặc định, bạn hãy gửi lại câu hỏi nhé.";
+    }
     if (err.code === "answer_context_budget_exceeded") {
       return "Nội dung liên quan đến câu hỏi quá dài để tổng hợp trong một lượt. Bạn hãy hỏi cụ thể hơn theo từng mục nhé.";
     }
@@ -179,7 +188,8 @@ function isRetryable(err: unknown): boolean {
     (err.status === 0 ||
       err.status >= 500 ||
       err.code === "public_chat_too_fast" ||
-      err.code === "public_chat_session_expired")
+      err.code === "public_chat_session_expired" ||
+      err.code === "public_chat_model_unavailable")
   );
 }
 
@@ -219,122 +229,189 @@ function MessageActionBar({ text }: { text: string }) {
   };
 
   return (
-    <div className="mt-2 flex items-center justify-between border-t border-border/40 pt-1.5 text-muted-foreground">
-      <div className="flex items-center gap-1">
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          className={cn(
-            "h-6 px-1.5 text-[11px] gap-1 hover:text-foreground cursor-pointer",
-            feedback === "like" && "text-primary font-medium",
-          )}
-          onClick={handleLike}
-          title="Câu trả lời hữu ích"
-        >
-          <ThumbsUp className="size-3" />
-          {feedback === "like" ? <span>Hữu ích</span> : null}
-        </Button>
-
-        <Popover>
-          <PopoverTrigger asChild>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className={cn(
-                "h-6 px-1.5 text-[11px] gap-1 hover:text-foreground cursor-pointer",
-                feedback === "dislike" && "text-destructive font-medium",
-              )}
-              title="Chưa hài lòng"
-            >
-              <ThumbsDown className="size-3" />
-              {feedback === "dislike" ? <span>Đã góp ý</span> : null}
-            </Button>
-          </PopoverTrigger>
-          <PopoverContent className="w-64 p-2.5 text-xs" align="start">
-            {dislikeSubmitted ? (
-              <p className="text-[11px] text-muted-foreground py-1 text-center">
-                ✓ Cảm ơn bạn. Ý kiến đóng góp sẽ được chuyển đến bộ phận chuyên
-                môn để cải thiện.
-              </p>
-            ) : (
-              <div className="space-y-1.5">
-                <p className="font-semibold text-foreground text-[11px]">
-                  Lý do chưa hài lòng:
-                </p>
-                <div className="flex flex-col gap-1">
-                  {[
-                    "Thông tin chưa chính xác",
-                    "Chưa trả lời đúng trọng tâm câu hỏi",
-                    "Thông tin quá vắn tắt hoặc khó hiểu",
-                  ].map((reason) => (
-                    <button
-                      key={reason}
-                      type="button"
-                      className="rounded px-2 py-1 text-left text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground transition-colors cursor-pointer"
-                      onClick={() => handleDislikeReason(reason)}
-                    >
-                      • {reason}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-          </PopoverContent>
-        </Popover>
-      </div>
-
+    <div className="mt-2 flex items-center gap-1 text-muted-foreground">
       <Button
         type="button"
         variant="ghost"
         size="sm"
-        className="h-6 px-1.5 text-[11px] gap-1 hover:text-foreground text-muted-foreground cursor-pointer"
+        className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground cursor-pointer"
         onClick={handleCopy}
         title="Sao chép nội dung"
       >
         {copied ? (
           <>
-            <Check className="size-3 text-emerald-600 dark:text-emerald-400" />
+            <Check className="size-3.5 text-emerald-600 dark:text-emerald-400" />
             <span className="text-emerald-600 dark:text-emerald-400">
               Đã chép
             </span>
           </>
         ) : (
           <>
-            <Copy className="size-3" />
+            <Copy className="size-3.5" />
             <span>Sao chép</span>
           </>
         )}
       </Button>
+
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        className={cn(
+          "h-7 gap-1 px-2 text-xs hover:text-foreground cursor-pointer",
+          feedback === "like" && "text-primary font-medium",
+        )}
+        onClick={handleLike}
+        title="Câu trả lời hữu ích"
+      >
+        <ThumbsUp className="size-3.5" />
+        {feedback === "like" ? <span>Hữu ích</span> : null}
+      </Button>
+
+      <Popover>
+        <PopoverTrigger asChild>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className={cn(
+              "h-7 gap-1 px-2 text-xs hover:text-foreground cursor-pointer",
+              feedback === "dislike" && "text-destructive font-medium",
+            )}
+            title="Chưa hài lòng"
+          >
+            <ThumbsDown className="size-3.5" />
+            {feedback === "dislike" ? <span>Đã góp ý</span> : null}
+          </Button>
+        </PopoverTrigger>
+        <PopoverContent className="w-64 p-2.5 text-xs" align="start">
+          {dislikeSubmitted ? (
+            <p className="py-1 text-center text-xs text-muted-foreground">
+              Cảm ơn bạn. Ý kiến đóng góp sẽ giúp trợ lý cải thiện tốt hơn.
+            </p>
+          ) : (
+            <div className="space-y-1.5">
+              <p className="text-xs font-semibold text-foreground">
+                Lý do chưa hài lòng:
+              </p>
+              <div className="flex flex-col gap-1">
+                {[
+                  "Thông tin chưa chính xác",
+                  "Chưa trả lời đúng trọng tâm câu hỏi",
+                  "Thông tin quá vắn tắt hoặc khó hiểu",
+                ].map((reason) => (
+                  <button
+                    key={reason}
+                    type="button"
+                    className="rounded px-2 py-1 text-left text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground cursor-pointer"
+                    onClick={() => handleDislikeReason(reason)}
+                  >
+                    • {reason}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </PopoverContent>
+      </Popover>
     </div>
   );
 }
 
-function SendingProgress() {
-  const [stageIndex, setStageIndex] = useState(0);
+const STREAM_STAGE_LABELS: Record<string, string> = {
+  retrieval: "Đang tìm thông tin trong tài liệu...",
+  context: "Đang tổng hợp tài liệu liên quan...",
+  rerank: "Đang chọn lọc dẫn chứng phù hợp...",
+  generation: "Đang soạn câu trả lời...",
+  validation: "Đang kiểm tra độ chính xác...",
+  verification: "Đang kiểm tra độ chính xác...",
+  appeal: "Đang đối chiếu bổ sung tài liệu...",
+};
+
+function SendingProgress({
+  stage,
+  streamedText,
+}: {
+  stage?: string | null;
+  streamedText?: string;
+}) {
+  const [fallbackIndex, setFallbackIndex] = useState(0);
+  const [streamPaused, setStreamPaused] = useState(false);
 
   useEffect(() => {
-    const timer1 = setTimeout(() => setStageIndex(1), 2200);
-    const timer2 = setTimeout(() => setStageIndex(2), 5200);
+    const timer1 = setTimeout(() => setFallbackIndex(1), 2200);
+    const timer2 = setTimeout(() => setFallbackIndex(2), 5200);
     return () => {
       clearTimeout(timer1);
       clearTimeout(timer2);
     };
   }, []);
 
-  const stages = [
+  useEffect(() => {
+    if (!streamedText) {
+      setStreamPaused(false);
+      return;
+    }
+    setStreamPaused(false);
+    const pauseTimer = setTimeout(() => setStreamPaused(true), 2400);
+    return () => clearTimeout(pauseTimer);
+  }, [streamedText]);
+
+  const fallbackStages = [
     "Đang tìm thông tin phù hợp...",
     "Đang kiểm tra chi tiết...",
     "Đang hoàn thiện câu trả lời...",
   ];
 
+  const cleanStream = streamedText
+    ? stripDocumentMarkers(stripPublicCitations(streamedText))
+    : "";
+
+  if (cleanStream.trim()) {
+    return (
+      <div className="flex items-start gap-3">
+        <div className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full border border-primary/20 bg-primary/10 text-primary">
+          <Bot className="size-3.5" />
+        </div>
+        <div className="min-w-0 flex-1 pt-0.5">
+          <MarkdownContent
+            content={cleanStream}
+            suffix={
+              <span
+                aria-hidden="true"
+                className="ml-1 inline-block h-3.5 w-1.5 animate-pulse rounded-xs bg-primary/70 align-middle"
+              />
+            }
+          />
+          {stage === "validation" ||
+          stage === "verification" ||
+          streamPaused ? (
+            <div className="mt-1.5 flex items-center gap-1.5 text-xs text-muted-foreground">
+              <span className="inline-block size-1.5 animate-pulse rounded-full bg-primary" />
+              <span>
+                {stage === "validation" || stage === "verification"
+                  ? "Đang kiểm tra độ chính xác..."
+                  : "Đang đối chiếu số liệu & hoàn thiện..."}
+              </span>
+            </div>
+          ) : null}
+        </div>
+      </div>
+    );
+  }
+
+  const label =
+    (stage && STREAM_STAGE_LABELS[stage]) || fallbackStages[fallbackIndex];
+
   return (
-    <div className="flex items-center gap-2 rounded-lg border border-border/40 bg-card/50 px-3.5 py-2.5 text-xs text-muted-foreground shadow-2xs">
-      <Loader2 className="size-3.5 animate-spin text-primary shrink-0" />
-      <span className="transition-opacity duration-300">
-        {stages[stageIndex]}
-      </span>
+    <div className="flex items-start gap-3">
+      <div className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full border border-primary/20 bg-primary/10 text-primary">
+        <Bot className="size-3.5" />
+      </div>
+      <div className="flex items-center gap-2 pt-1.5 text-xs text-muted-foreground">
+        <Loader2 className="size-3.5 shrink-0 animate-spin text-primary" />
+        <span className="transition-opacity duration-300">{label}</span>
+      </div>
     </div>
   );
 }
@@ -409,7 +486,7 @@ function SuggestedPromptChips({
   if (prompts.length === 0) return null;
   return (
     <div className="space-y-1.5 pt-1 animate-in fade-in-50 duration-300">
-      <p className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+      <p className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
         <Sparkles className="size-3 text-primary" />
         <span>Gợi ý câu hỏi tiếp theo:</span>
       </p>
@@ -450,7 +527,7 @@ function MessageBubble({
   if (message.role === "user") {
     return (
       <div className="flex justify-end">
-        <div className="max-w-[82%] rounded-2xl rounded-tr-xs bg-primary px-4 py-2.5 text-sm leading-relaxed text-primary-foreground shadow-2xs">
+        <div className="max-w-[78%] rounded-3xl bg-muted/85 px-4 py-2.5 text-sm leading-relaxed text-foreground">
           <p className="whitespace-pre-wrap">{message.text}</p>
         </div>
       </div>
@@ -459,11 +536,11 @@ function MessageBubble({
 
   if (message.tone === "error") {
     return (
-      <div className="flex items-start gap-2.5">
-        <div className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg border border-destructive/30 bg-destructive/10 text-destructive">
+      <div className="flex items-start gap-3">
+        <div className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full border border-destructive/30 bg-destructive/10 text-destructive">
           <TriangleAlert className="size-3.5" />
         </div>
-        <div className="max-w-[88%] rounded-2xl rounded-tl-xs border border-destructive/30 bg-destructive/5 px-3.5 py-2.5 text-xs leading-relaxed text-destructive">
+        <div className="max-w-[88%] rounded-2xl border border-destructive/30 bg-destructive/5 px-3.5 py-2.5 text-sm leading-relaxed text-destructive">
           <p className="whitespace-pre-wrap">{message.text}</p>
         </div>
       </div>
@@ -471,32 +548,30 @@ function MessageBubble({
   }
 
   const cleanText = stripDocumentMarkers(stripPublicCitations(message.text));
+  const docDraft = message.documentDraft;
 
   return (
-    <div className="flex items-start gap-2.5">
-      <div className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg border border-primary/20 bg-primary/10 text-primary">
+    <div className="flex items-start gap-3">
+      <div className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full border border-primary/20 bg-primary/10 text-primary">
         <Bot className="size-3.5" />
       </div>
-      <div className="min-w-0 flex-1 max-w-[90%] rounded-2xl rounded-tl-xs border border-border/60 bg-card px-4 py-3 shadow-2xs">
+      <div className="min-w-0 flex-1 pt-0.5">
         <MarkdownContent
           content={cleanText}
-          compact
           className={
             message.tone === "insufficient"
               ? "italic text-muted-foreground"
               : undefined
           }
         />
-        {message.documentDraft && enabledExportFormats.length > 0 ? (
+        {docDraft && enabledExportFormats.length > 0 ? (
           <DocumentDraftCard
-            draft={message.documentDraft}
+            draft={docDraft}
             enabledFormats={enabledExportFormats}
             isActivePreview={isActivePreview}
             downloadingFormat={downloadingFormat}
-            onOpenPreview={() => onOpenPreview?.(message.documentDraft!)}
-            onDownload={(fmt) =>
-              onDownloadExport?.(fmt, message.documentDraft!)
-            }
+            onOpenPreview={() => onOpenPreview?.(docDraft)}
+            onDownload={(fmt) => onDownloadExport?.(fmt, docDraft)}
           />
         ) : null}
         <MessageActionBar text={cleanText} />
@@ -510,8 +585,8 @@ function PublicChatbotPage() {
   const { embed = false, q } = Route.useSearch();
   const navigate = Route.useNavigate();
   const infoQuery = usePublicChatbotInfoQuery(slug);
+  const publicListQuery = usePublicChatbotListQuery();
   const createSessionMutation = useCreatePublicChatSessionMutation(slug);
-  const sendTurnMutation = useSendPublicTurnMutation(slug);
 
   const [messages, setMessages] = useState<PublicMessage[]>([]);
   const [threads, setThreads] = useState<StoredThread[]>(() =>
@@ -526,20 +601,33 @@ function PublicChatbotPage() {
   const [honeypot, setHoneypot] = useState("");
   const [blockedReason, setBlockedReason] = useState<string | null>(null);
   const [isSending, setIsSending] = useState(false);
+  const [streamStage, setStreamStage] = useState<string | null>(null);
+  const [streamedText, setStreamedText] = useState("");
+  const { theme, setTheme } = useUiStore();
   // Synchronous lock: isSending state updates a render late, so two rapid sends
   // (double-click, Enter, prefill + click) could both pass canAsk before re-render.
   const isSendingRef = useRef(false);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const streamedTextRef = useRef("");
   const hasSentInitialQuestion = useRef(false);
   const sessionInitPromiseRef = useRef<Promise<PublicChatSession> | null>(null);
   const sessionCreatedAtRef = useRef<number>(0);
 
   const info = infoQuery.data;
 
-  // Reload stored threads if slug changes
+  // Reload stored threads and reset active session when switching assistants
   useEffect(() => {
     setThreads(loadStoredThreads(slug));
     setActiveThreadId(null);
     setMessages([]);
+    setSession(null);
+    setTurnsRemaining(null);
+    setBlockedReason(null);
+    setPreviewDraft(null);
+    setIsPreviewExpanded(false);
+    setDraft("");
+    sessionInitPromiseRef.current = null;
+    sessionCreatedAtRef.current = 0;
   }, [slug]);
 
   // Persist active conversation messages to localStorage (guest browser-only)
@@ -615,16 +703,38 @@ function PublicChatbotPage() {
     };
   }, [info?.display_name]);
 
-  const availableModels = useMemo(
-    () => info?.models ?? [],
-    [info?.models],
-  );
+  const availableModels = useMemo(() => info?.models ?? [], [info?.models]);
+  const assistantOptions = useMemo(() => {
+    const listed = publicListQuery.data?.chatbots ?? [];
+    if (listed.some((item) => item.slug === slug)) {
+      return listed;
+    }
+    if (!info) return listed;
+    return [
+      {
+        slug,
+        display_name: info.display_name,
+        welcome_message: info.welcome_message,
+        available: info.available,
+        unavailable_reason: info.unavailable_reason,
+      },
+      ...listed,
+    ];
+  }, [publicListQuery.data?.chatbots, slug, info]);
   const enabledExportFormats = useMemo<ExportFormat[]>(
     () => info?.export_formats ?? [],
     [info?.export_formats],
   );
   const hasKnowledge = info?.has_knowledge !== false;
-  const [selectedModel, setSelectedModel] = useState<string>("");
+  const [modelOverride, setModelOverride] = useState<{
+    slug: string;
+    name: string;
+  } | null>(null);
+  const requestedModel = availableModels.find(
+    (item) =>
+      modelOverride?.slug === slug && item.model_name === modelOverride.name,
+  )?.model_name;
+  const selectedModel = requestedModel ?? info?.default_model_name ?? "";
   const [previewDraft, setPreviewDraft] = useState<PublicDocumentDraft | null>(
     null,
   );
@@ -634,27 +744,37 @@ function PublicChatbotPage() {
     format: ExportFormat;
   } | null>(null);
 
-  useEffect(() => {
-    if (availableModels.length === 0) {
-      setSelectedModel("");
-      return;
-    }
-    const stillValid = availableModels.some(
-      (item) => item.model_name === selectedModel,
-    );
-    if (!stillValid) {
-      setSelectedModel(
-        info?.default_model_name ?? availableModels[0]?.model_name ?? "",
-      );
-    }
-  }, [availableModels, info?.default_model_name, selectedModel]);
-
+  const hasTurnLimit =
+    info?.max_turns_per_session !== null &&
+    info?.max_turns_per_session !== undefined;
   const remaining = useMemo(
-    () => turnsRemaining ?? info?.max_turns_per_session ?? null,
-    [turnsRemaining, info?.max_turns_per_session],
+    () =>
+      hasTurnLimit
+        ? (turnsRemaining ?? info?.max_turns_per_session ?? null)
+        : null,
+    [hasTurnLimit, turnsRemaining, info?.max_turns_per_session],
   );
 
+  const scrollAreaRef = useRef<HTMLDivElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const smoothStreamedText = useSmoothStreamText(streamedText, isSending);
+  const isEmptyChat = messages.length === 0 && !isSending;
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    if (!draft) {
+      el.style.height = "auto";
+      el.style.overflowY = "hidden";
+      return;
+    }
+    el.style.height = "auto";
+    const nextHeight = Math.min(el.scrollHeight, COMPOSER_MAX_HEIGHT_PX);
+    el.style.height = `${nextHeight}px`;
+    el.style.overflowY =
+      el.scrollHeight > COMPOSER_MAX_HEIGHT_PX ? "auto" : "hidden";
+  }, [draft]);
 
   const lastAssistantMessage = useMemo(() => {
     if (messages.length === 0) return null;
@@ -677,7 +797,12 @@ function PublicChatbotPage() {
       info?.starter_prompts ?? [],
       hasKnowledge,
     );
-  }, [lastAssistantMessage, lastUserQuestion, info?.starter_prompts, hasKnowledge]);
+  }, [
+    lastAssistantMessage,
+    lastUserQuestion,
+    info?.starter_prompts,
+    hasKnowledge,
+  ]);
 
   useEffect(() => {
     if (messages.length > 0 || isSending) {
@@ -685,12 +810,28 @@ function PublicChatbotPage() {
     }
   }, [messages.length, isSending]);
 
+  useEffect(() => {
+    if (!smoothStreamedText) return;
+    const container = scrollAreaRef.current;
+    if (!container) return;
+    const distanceFromBottom =
+      container.scrollHeight - container.scrollTop - container.clientHeight;
+    if (distanceFromBottom < 140) {
+      container.scrollTop = container.scrollHeight;
+    }
+  }, [smoothStreamedText]);
+
   const canAsk =
     Boolean(info?.available) &&
     !blockedReason &&
     !embedOriginViolation &&
     !isSending &&
     remaining !== 0;
+
+  const createSessionAsyncRef = useRef(createSessionMutation.mutateAsync);
+  useEffect(() => {
+    createSessionAsyncRef.current = createSessionMutation.mutateAsync;
+  });
 
   // Pre-warm public session as soon as the chatbot is available so the first
   // human turn does not immediately collide with the server's 800ms anti-bot gate.
@@ -705,8 +846,8 @@ function PublicChatbotPage() {
       return;
     }
     let cancelled = false;
-    const promise = createSessionMutation
-      .mutateAsync({ website: honeypot || undefined })
+    const promise = createSessionAsyncRef
+      .current({})
       .then((created) => {
         if (!cancelled) {
           sessionCreatedAtRef.current = Date.now();
@@ -730,6 +871,8 @@ function PublicChatbotPage() {
   }, [info?.available, session, embedOriginViolation, blockedReason]);
 
   const handleResetSession = () => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
     setMessages([]);
     setActiveThreadId(null);
     setSession(null);
@@ -742,6 +885,11 @@ function PublicChatbotPage() {
     setDraft("");
     setMobileSidebarOpen(false);
     void infoQuery.refetch();
+    window.requestAnimationFrame(() => textareaRef.current?.focus());
+  };
+
+  const handleStopStreaming = () => {
+    abortControllerRef.current?.abort();
   };
 
   const handleDownloadDraft = async (
@@ -749,7 +897,9 @@ function PublicChatbotPage() {
     docDraft: PublicDocumentDraft,
   ) => {
     if (!session?.session_id) {
-      toast.error("Phiên trò chuyện đã hết hạn. Vui lòng tạo phiên mới để tải tệp.");
+      toast.error(
+        "Phiên trò chuyện đã hết hạn. Vui lòng tạo phiên mới để tải tệp.",
+      );
       return;
     }
     if (downloadingState !== null) return;
@@ -798,6 +948,11 @@ function PublicChatbotPage() {
     if (!question || !canAsk || isSendingRef.current) return;
     isSendingRef.current = true;
     setDraft("");
+    setStreamStage(null);
+    setStreamedText("");
+    streamedTextRef.current = "";
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
     setMessages((prev) => [
       ...prev,
       { id: newMessageId(), role: "user", text: question },
@@ -830,26 +985,38 @@ function PublicChatbotPage() {
           await new Promise((resolve) => setTimeout(resolve, 850 - elapsed));
         }
       }
-      let reply;
+      const streamOptions = {
+        signal: controller.signal,
+        onStage: (nextStage: string) => setStreamStage(nextStage),
+        onDelta: (piece: string) => {
+          streamedTextRef.current += piece;
+          setStreamedText(streamedTextRef.current);
+        },
+        onReset: (nextStage: string) => {
+          setStreamStage(nextStage);
+          streamedTextRef.current = "";
+          setStreamedText("");
+        },
+      };
+      const turnPayload = {
+        session_id: activeSession.session_id,
+        question,
+        website: honeypot || undefined,
+        model_name: requestedModel,
+      };
+      let reply: PublicTurnResponse;
       try {
-        reply = await sendTurnMutation.mutateAsync({
-          session_id: activeSession.session_id,
-          question,
-          website: honeypot || undefined,
-          model_name: selectedModel || undefined,
-        });
+        reply = await streamPublicTurn(slug, turnPayload, streamOptions);
       } catch (firstErr: unknown) {
         if (
           firstErr instanceof ApiProblemError &&
           firstErr.code === "public_chat_too_fast"
         ) {
+          setStreamStage(null);
+          streamedTextRef.current = "";
+          setStreamedText("");
           await new Promise((resolve) => setTimeout(resolve, 900));
-          reply = await sendTurnMutation.mutateAsync({
-            session_id: activeSession.session_id,
-            question,
-            website: honeypot || undefined,
-            model_name: selectedModel || undefined,
-          });
+          reply = await streamPublicTurn(slug, turnPayload, streamOptions);
         } else {
           throw firstErr;
         }
@@ -874,6 +1041,21 @@ function PublicChatbotPage() {
         },
       ]);
     } catch (err: unknown) {
+      if (controller.signal.aborted) {
+        const partial = streamedTextRef.current.trim();
+        if (partial) {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: newMessageId(),
+              role: "assistant",
+              text: partial,
+              tone: "normal",
+            },
+          ]);
+        }
+        return;
+      }
       if (
         err instanceof ApiProblemError &&
         err.code === "public_chat_session_expired"
@@ -885,6 +1067,7 @@ function PublicChatbotPage() {
         err instanceof ApiProblemError &&
         err.code === "public_chat_model_unavailable"
       ) {
+        setModelOverride(null);
         void infoQuery.refetch();
       }
       if (
@@ -909,8 +1092,12 @@ function PublicChatbotPage() {
         },
       ]);
     } finally {
+      abortControllerRef.current = null;
       isSendingRef.current = false;
       setIsSending(false);
+      setStreamStage(null);
+      streamedTextRef.current = "";
+      setStreamedText("");
     }
   };
 
@@ -984,22 +1171,104 @@ function PublicChatbotPage() {
     );
   }
 
+  const composerBlock = (
+    <div className="mx-auto w-full max-w-3xl">
+      <input
+        type="text"
+        name="website"
+        value={honeypot}
+        onChange={(event) => setHoneypot(event.target.value)}
+        tabIndex={-1}
+        autoComplete="off"
+        aria-hidden="true"
+        className="pointer-events-none absolute -left-[9999px] -top-[9999px] opacity-0"
+      />
+      <div className="flex items-end gap-2 rounded-[26px] border border-border/80 bg-card px-3.5 py-2 shadow-sm transition-all focus-within:border-primary/50 focus-within:shadow-md">
+        <textarea
+          ref={textareaRef}
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && !event.shiftKey) {
+              event.preventDefault();
+              void handleSend(draft);
+            }
+          }}
+          maxLength={1000}
+          rows={1}
+          placeholder={
+            info.available
+              ? "Hỏi bất kỳ điều gì..."
+              : "Trợ lý đang tạm ngưng phục vụ."
+          }
+          className="min-h-[40px] max-h-[88px] flex-1 resize-none border-0 bg-transparent px-1.5 py-2 text-sm leading-6 text-foreground outline-none [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50"
+          disabled={!canAsk}
+          aria-label="Câu hỏi của bạn"
+        />
+        {isSending ? (
+          <Button
+            type="button"
+            size="icon"
+            variant="secondary"
+            className="mb-0.5 size-9 shrink-0 rounded-full shadow-2xs cursor-pointer"
+            onClick={handleStopStreaming}
+            aria-label="Dừng trả lời"
+            title="Dừng trả lời"
+          >
+            <Square className="size-3.5 fill-current" />
+          </Button>
+        ) : (
+          <Button
+            type="button"
+            size="icon"
+            className="mb-0.5 size-9 shrink-0 rounded-full shadow-2xs cursor-pointer"
+            disabled={!canAsk || !draft.trim()}
+            onClick={() => void handleSend(draft)}
+            aria-label="Gửi câu hỏi"
+            title="Gửi câu hỏi"
+          >
+            <ArrowUp className="size-4" />
+          </Button>
+        )}
+      </div>
+      {embed &&
+      remaining !== null &&
+      info.max_turns_per_session !== null &&
+      info.available ? (
+        <p className="mt-1.5 text-right text-xs text-muted-foreground">
+          Còn {remaining}/{info.max_turns_per_session} lượt
+        </p>
+      ) : (
+        <p className="mt-2 text-center text-xs text-muted-foreground/80">
+          QNU AI Chat đang trong giai đoạn phát triển nên có thể có sai sót.
+        </p>
+      )}
+    </div>
+  );
+
+  const handleSwitchAssistant = (nextSlug: string) => {
+    if (!nextSlug || nextSlug === slug || isSending) return;
+    setMobileSidebarOpen(false);
+    void navigate({
+      to: "/chatbot/$slug",
+      params: { slug: nextSlug },
+      search: { embed },
+    });
+  };
+
   const sidebarContent = (
-    <div className="flex h-full flex-col bg-card">
-      {/* Sidebar Header */}
-      <div className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-3.5">
+    <div className="flex h-full flex-col bg-muted/30">
+      {/* Sidebar Brand Header */}
+      <div className="flex shrink-0 items-center justify-between gap-2 px-3 pb-2 pt-3">
         <div className="flex min-w-0 items-center gap-2.5">
           <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground shadow-2xs">
-            <Bot className="size-4" />
+            <GraduationCap className="size-4" />
           </div>
           <div className="min-w-0">
-            <p
-              className="truncate text-xs font-semibold text-foreground"
-              title={info.display_name}
-            >
-              {info.display_name}
+            <p className="truncate text-sm font-semibold leading-tight text-foreground">
+              QNU AI Chat
             </p>
-            <p className="truncate text-[10px] text-muted-foreground">
+            <p className="truncate text-xs text-muted-foreground">
               Đại học Quy Nhơn
             </p>
           </div>
@@ -1008,7 +1277,7 @@ function PublicChatbotPage() {
           type="button"
           variant="ghost"
           size="sm"
-          className="hidden size-7 p-0 text-muted-foreground hover:text-foreground lg:inline-flex"
+          className="hidden size-8 p-0 text-muted-foreground hover:text-foreground lg:inline-flex cursor-pointer"
           onClick={() => setSidebarOpen(false)}
           title="Thu gọn thanh bên"
           aria-label="Thu gọn thanh bên"
@@ -1017,40 +1286,75 @@ function PublicChatbotPage() {
         </Button>
       </div>
 
-      {/* Primary CTA: Hội thoại mới */}
-      <div className="p-3">
+      {/* Assistant Switcher + New Chat */}
+      <div className="space-y-1.5 px-2.5 pb-2 pt-1">
+        <Select
+          value={slug}
+          onValueChange={handleSwitchAssistant}
+          disabled={isSending}
+        >
+          <SelectTrigger
+            className="h-9 w-full justify-between gap-2 rounded-lg border-border/70 bg-background px-2.5 text-xs font-medium text-foreground shadow-2xs hover:bg-muted/40"
+            aria-label="Chọn trợ lý AI"
+            title="Chuyển đổi trợ lý AI"
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <Bot className="size-3.5 shrink-0 text-primary" />
+              <SelectValue placeholder={info.display_name} />
+            </span>
+          </SelectTrigger>
+          <SelectContent align="start" className="w-[236px]">
+            {assistantOptions.map((item) => (
+              <SelectItem key={item.slug} value={item.slug} className="text-xs">
+                <span className="flex items-center gap-2">
+                  <span
+                    className={cn(
+                      "size-1.5 shrink-0 rounded-full",
+                      item.available
+                        ? "bg-emerald-500"
+                        : "bg-muted-foreground/45",
+                    )}
+                  />
+                  <span className="truncate">{item.display_name}</span>
+                </span>
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+
         <Button
           type="button"
+          variant="ghost"
           size="sm"
-          className="h-9 w-full justify-start gap-2 text-xs font-medium shadow-2xs cursor-pointer"
+          className="h-9 w-full justify-start gap-2.5 rounded-lg px-2.5 text-sm font-medium text-foreground hover:bg-muted/80 cursor-pointer"
           disabled={isSending}
           onClick={handleResetSession}
         >
-          <Plus className="size-4" />
+          <SquarePen className="size-4 text-muted-foreground" />
           <span>Hội thoại mới</span>
         </Button>
       </div>
 
       {/* Recent Threads */}
-      <div className="flex-1 min-h-0 overflow-y-auto px-2.5 pb-3">
-        <p className="px-2 pb-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+      <div className="flex-1 min-h-0 overflow-y-auto px-2.5 pb-3 pt-2">
+        <p className="px-2.5 pb-1.5 text-xs font-medium text-muted-foreground">
           Gần đây
         </p>
         {threads.length === 0 ? (
-          <p className="px-2 py-3 text-xs text-muted-foreground/80">
+          <p className="px-2.5 py-2 text-xs text-muted-foreground/75">
             Chưa có hội thoại nào.
           </p>
         ) : (
-          <div className="space-y-1">
+          <div className="space-y-0.5">
             {threads.map((thread) => {
               const isActive = thread.id === activeThreadId;
               return (
                 <div
                   key={thread.id}
                   className={cn(
-                    "group flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs transition-colors",
+                    "group flex items-center gap-1 rounded-lg px-2.5 py-2 text-xs transition-colors",
                     isActive
-                      ? "bg-primary/10 font-medium text-primary"
+                      ? "bg-muted font-medium text-foreground"
                       : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
                   )}
                 >
@@ -1061,7 +1365,7 @@ function PublicChatbotPage() {
                     className="flex min-w-0 flex-1 items-center gap-2 text-left cursor-pointer"
                     title={thread.title}
                   >
-                    <MessageSquare className="size-3.5 shrink-0 opacity-75" />
+                    <MessageSquare className="size-3.5 shrink-0 opacity-70" />
                     <span className="truncate">{thread.title}</span>
                   </button>
                   <Button
@@ -1070,11 +1374,11 @@ function PublicChatbotPage() {
                     size="sm"
                     disabled={isSending}
                     onClick={() => handleDeleteThread(thread.id)}
-                    className="size-6 shrink-0 p-0 text-muted-foreground opacity-0 transition-opacity hover:text-destructive group-hover:opacity-100 focus-visible:opacity-100"
+                    className="size-6 shrink-0 p-0 text-muted-foreground opacity-0 transition-opacity hover:text-destructive group-hover:opacity-100 focus-visible:opacity-100 cursor-pointer"
                     aria-label={`Xóa hội thoại ${thread.title}`}
                     title="Xóa hội thoại"
                   >
-                    <Trash2 className="size-3" />
+                    <Trash2 className="size-3.5" />
                   </Button>
                 </div>
               );
@@ -1083,32 +1387,25 @@ function PublicChatbotPage() {
         )}
       </div>
 
-      {/* Info Footer */}
-      <div className="shrink-0 space-y-2 border-t border-border/60 bg-muted/20 p-3.5 text-[11px] text-muted-foreground">
-        <div className="flex items-center justify-between gap-2">
-          <span className="flex items-center gap-1.5 font-medium text-foreground">
-            <Info className="size-3.5 text-primary shrink-0" />
-            <span>Kênh công khai</span>
+      {/* Compact Status Footer */}
+      <div className="shrink-0 border-t border-border/50 px-3.5 py-2.5">
+        <p className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+          <span
+            className={cn(
+              "size-1.5 shrink-0 rounded-full",
+              info.available ? "bg-emerald-500" : "bg-muted-foreground/50",
+            )}
+          />
+          <span className="truncate">
+            {info.available
+              ? remaining !== null && info.max_turns_per_session !== null
+                ? `Còn ${remaining}/${info.max_turns_per_session} lượt hỏi`
+                : "Hỗ trợ trực tuyến"
+              : "Đang tạm ngưng"}
           </span>
-          <Badge
-            variant={info.available ? "success" : "secondary"}
-            className="h-4 px-1.5 text-[10px] font-normal"
-          >
-            {info.available ? "Sẵn sàng" : "Tạm ngưng"}
-          </Badge>
-        </div>
-        {remaining !== null && info.available ? (
-          <p className="text-[11px] text-muted-foreground">
-            Còn{" "}
-            <strong className="font-semibold text-foreground">
-              {remaining}/{info.max_turns_per_session}
-            </strong>{" "}
-            lượt hỏi trong phiên này.
-          </p>
-        ) : null}
-        <p className="leading-relaxed text-[10.5px] text-muted-foreground/85">
-          Không cần đăng nhập. Lịch sử hội thoại chỉ lưu cục bộ trên trình duyệt
-          của bạn.
+        </p>
+        <p className="mt-0.5 truncate text-xs text-muted-foreground">
+          Lưu hội thoại cục bộ trên thiết bị
         </p>
       </div>
     </div>
@@ -1118,7 +1415,7 @@ function PublicChatbotPage() {
     <div className="relative flex h-dvh w-full overflow-hidden bg-background text-foreground antialiased">
       {/* Desktop Sidebar (ẩn khi embed=1) */}
       {!embed && sidebarOpen ? (
-        <aside className="hidden h-full w-72 shrink-0 border-r border-border/60 lg:block">
+        <aside className="hidden h-full w-64 shrink-0 border-r border-border/50 lg:block">
           {sidebarContent}
         </aside>
       ) : null}
@@ -1128,7 +1425,7 @@ function PublicChatbotPage() {
         <Sheet open={mobileSidebarOpen} onOpenChange={setMobileSidebarOpen}>
           <SheetContent
             side="left"
-            className="w-72 p-0 sm:max-w-xs"
+            className="w-64 p-0 sm:max-w-xs"
             aria-describedby={undefined}
           >
             <SheetTitle className="sr-only">{info.display_name}</SheetTitle>
@@ -1139,67 +1436,60 @@ function PublicChatbotPage() {
 
       {/* Main Chat Area */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-background">
-        {/* Top Header */}
-        <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border/60 bg-card/85 px-3.5 backdrop-blur sm:px-5">
-          <div className="flex min-w-0 items-center gap-2.5">
+        {/* Minimal ChatGPT Top Bar */}
+        <header className="flex h-13 shrink-0 items-center justify-between gap-2 px-3 sm:px-4">
+          <div className="flex min-w-0 items-center gap-1.5">
             {!embed ? (
               <>
                 <Button
                   type="button"
                   variant="ghost"
                   size="sm"
-                  className="size-8 p-0 text-muted-foreground hover:text-foreground lg:hidden"
+                  className="size-8 p-0 text-muted-foreground hover:text-foreground lg:hidden cursor-pointer"
                   onClick={() => setMobileSidebarOpen(true)}
                   aria-label="Mở danh sách hội thoại"
                 >
                   <Menu className="size-4" />
                 </Button>
                 {!sidebarOpen ? (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    className="hidden size-8 p-0 text-muted-foreground hover:text-foreground lg:inline-flex"
-                    onClick={() => setSidebarOpen(true)}
-                    title="Mở thanh bên"
-                    aria-label="Mở thanh bên"
-                  >
-                    <PanelLeftOpen className="size-4" />
-                  </Button>
+                  <>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="hidden size-8 p-0 text-muted-foreground hover:text-foreground lg:inline-flex cursor-pointer"
+                      onClick={() => setSidebarOpen(true)}
+                      title="Mở thanh bên"
+                      aria-label="Mở thanh bên"
+                    >
+                      <PanelLeftOpen className="size-4" />
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="hidden size-8 p-0 text-muted-foreground hover:text-foreground lg:inline-flex cursor-pointer"
+                      disabled={isSending}
+                      onClick={handleResetSession}
+                      title="Hội thoại mới"
+                      aria-label="Hội thoại mới"
+                    >
+                      <SquarePen className="size-4" />
+                    </Button>
+                  </>
                 ) : null}
               </>
             ) : null}
 
-            <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary lg:hidden">
-              <Bot className="size-4" />
-            </div>
-
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <h1 className="truncate text-sm font-semibold tracking-tight text-foreground">
-                  {info.display_name}
-                </h1>
-                <Badge
-                  variant={info.available ? "success" : "secondary"}
-                  className="hidden h-4 px-1.5 text-[10px] font-normal sm:inline-flex"
-                >
-                  {info.available ? "Trực tuyến" : "Tạm ngưng"}
-                </Badge>
-              </div>
-              {embed ? (
-                <p className="truncate text-[10.5px] text-muted-foreground">
-                  Trợ lý công khai · Không cần đăng nhập
-                </p>
-              ) : null}
-            </div>
-          </div>
-
-          <div className="flex shrink-0 items-center gap-1.5">
             {availableModels.length > 0 ? (
               <Select
                 value={selectedModel}
                 onValueChange={(value) => {
-                  setSelectedModel(value);
+                  setModelOverride(
+                    value === info.default_model_name
+                      ? null
+                      : { slug, name: value },
+                  );
                   const chosen = availableModels.find(
                     (item) => item.model_name === value,
                   );
@@ -1210,39 +1500,39 @@ function PublicChatbotPage() {
                 disabled={isSending || !info.available}
               >
                 <SelectTrigger
-                  className="h-8 w-[155px] gap-1.5 px-2.5 text-xs sm:w-[195px]"
+                  className="h-9 w-auto max-w-[260px] gap-1.5 rounded-lg border-transparent bg-transparent px-2.5 text-sm font-semibold text-foreground shadow-none hover:bg-muted/70 focus:ring-0"
                   aria-label="Chọn mô hình AI"
                   title="Chọn mô hình AI trả lời"
                 >
                   <Cpu className="size-3.5 shrink-0 text-primary" />
-                  <SelectValue placeholder="Chọn mô hình" />
+                  <SelectValue placeholder={info.display_name} />
                 </SelectTrigger>
-                <SelectContent align="end">
+                <SelectContent align="start">
                   {availableModels.map((item) => (
                     <SelectItem
                       key={item.model_name}
                       value={item.model_name}
                       className="text-xs"
                     >
-                      <span className="flex items-center gap-1.5">
-                        <span className="truncate">{item.label}</span>
-                        {item.is_default ? (
-                          <span className="rounded bg-muted px-1 py-0.5 text-[10px] text-muted-foreground">
-                            Mặc định
-                          </span>
-                        ) : null}
-                      </span>
+                      <span className="truncate">{item.label}</span>
                     </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
-            ) : null}
+            ) : (
+              <h1 className="truncate px-1.5 text-sm font-semibold tracking-tight text-foreground">
+                {info.display_name}
+              </h1>
+            )}
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1">
             {messages.length > 0 && activeThreadId && !embed ? (
               <Button
                 type="button"
                 variant="ghost"
                 size="sm"
-                className="h-8 gap-1.5 px-2 text-xs text-muted-foreground hover:text-destructive cursor-pointer"
+                className="h-8 gap-1.5 px-2.5 text-xs text-muted-foreground hover:text-destructive cursor-pointer"
                 disabled={isSending}
                 onClick={() => handleDeleteThread(activeThreadId)}
                 title="Xóa hội thoại này"
@@ -1251,17 +1541,34 @@ function PublicChatbotPage() {
                 <span className="hidden sm:inline">Xóa</span>
               </Button>
             ) : null}
+            {embed ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-8 gap-1.5 px-2.5 text-xs text-muted-foreground hover:text-foreground cursor-pointer"
+                disabled={isSending}
+                onClick={handleResetSession}
+                title="Hội thoại mới"
+              >
+                <SquarePen className="size-3.5" />
+                <span className="hidden sm:inline">Mới</span>
+              </Button>
+            ) : null}
             <Button
               type="button"
-              variant="outline"
+              variant="ghost"
               size="sm"
-              className="h-8 gap-1.5 px-2.5 text-xs cursor-pointer"
-              disabled={isSending}
-              onClick={handleResetSession}
-              title="Bắt đầu phiên hội thoại mới"
+              className="size-8 p-0 text-muted-foreground hover:text-foreground cursor-pointer"
+              onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+              title={theme === "dark" ? "Giao diện sáng" : "Giao diện tối"}
+              aria-label={theme === "dark" ? "Giao diện sáng" : "Giao diện tối"}
             >
-              <RotateCcw className="size-3.5" />
-              <span className="hidden sm:inline">Làm mới</span>
+              {theme === "dark" ? (
+                <Sun className="size-4" />
+              ) : (
+                <Moon className="size-4" />
+              )}
             </Button>
           </div>
         </header>
@@ -1270,175 +1577,166 @@ function PublicChatbotPage() {
           <div
             className={cn(
               "flex min-h-0 flex-1 flex-col overflow-hidden",
-              previewDraft && enabledExportFormats.length > 0 && "hidden lg:flex",
+              previewDraft &&
+                enabledExportFormats.length > 0 &&
+                "hidden lg:flex",
             )}
           >
-        {/* Scrollable Message Viewport */}
-        <div
-          className="relative min-h-0 flex-1 overflow-y-auto px-4 py-6"
-          role="log"
-          aria-live="polite"
-          aria-label="Hội thoại"
-        >
-          <div className="mx-auto w-full max-w-3xl space-y-5">
-            {!info.available ? (
-              <Alert variant="warning">
-                <AlertTitle>Trợ lý đang tạm ngưng phục vụ</AlertTitle>
-                <AlertDescription>
-                  {info.unavailable_reason ??
-                    "Đơn vị đang cập nhật nội dung. Vui lòng quay lại sau."}
-                </AlertDescription>
-              </Alert>
-            ) : null}
+            {isEmptyChat ? (
+              /* Centered ChatGPT Empty State */
+              <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-4 pb-12 pt-4">
+                <div className="w-full max-w-3xl space-y-6">
+                  {!info.available ? (
+                    <Alert variant="warning">
+                      <AlertTitle>Trợ lý đang tạm ngưng phục vụ</AlertTitle>
+                      <AlertDescription>
+                        {info.unavailable_reason ??
+                          "Đơn vị đang cập nhật nội dung. Vui lòng quay lại sau."}
+                      </AlertDescription>
+                    </Alert>
+                  ) : null}
 
-            {embedOriginViolation ? (
-              <Alert variant="destructive">
-                <AlertTitle>Tên miền chưa được cấp phép nhúng</AlertTitle>
-                <AlertDescription>
-                  Trang web hiện tại ({embedOriginViolation}) chưa được cấu hình
-                  trong danh sách tên miền được phép nhúng của trợ lý này. Vui
-                  lòng liên hệ quản trị viên để được cấp phép.
-                </AlertDescription>
-              </Alert>
-            ) : null}
+                  {embedOriginViolation ? (
+                    <Alert variant="destructive">
+                      <AlertTitle>Tên miền chưa được cấp phép nhúng</AlertTitle>
+                      <AlertDescription>
+                        Trang web hiện tại ({embedOriginViolation}) chưa được
+                        cấu hình trong danh sách tên miền được phép nhúng của
+                        trợ lý này. Vui lòng liên hệ quản trị viên để được cấp
+                        phép.
+                      </AlertDescription>
+                    </Alert>
+                  ) : null}
 
-            {blockedReason ? (
-              <Alert variant="destructive">
-                <AlertTitle>Trợ lý tạm ngưng nhận câu hỏi</AlertTitle>
-                <AlertDescription>{blockedReason}</AlertDescription>
-              </Alert>
-            ) : null}
+                  {blockedReason ? (
+                    <Alert variant="destructive">
+                      <AlertTitle>Trợ lý tạm ngưng nhận câu hỏi</AlertTitle>
+                      <AlertDescription>{blockedReason}</AlertDescription>
+                    </Alert>
+                  ) : null}
 
-            {messages.length === 0 ? (
-              <div className="mx-auto max-w-2xl space-y-6 py-8 sm:py-12">
-                <div className="space-y-2.5 text-center">
-                  <div className="mx-auto flex size-12 items-center justify-center rounded-2xl border border-primary/20 bg-primary/10 text-primary shadow-2xs">
-                    <Bot className="size-6" />
-                  </div>
-                  <div className="space-y-1">
-                    <h2 className="text-lg font-semibold tracking-tight text-foreground">
+                  <div className="space-y-2 text-center">
+                    <div className="mx-auto flex size-11 items-center justify-center rounded-2xl bg-primary/10 text-primary">
+                      <Bot className="size-6" />
+                    </div>
+                    <h2 className="text-2xl font-semibold tracking-tight text-foreground sm:text-3xl">
                       {info.display_name}
                     </h2>
-                    <p className="mx-auto max-w-lg text-xs leading-relaxed text-muted-foreground">
+                    <p className="mx-auto max-w-xl text-sm leading-relaxed text-muted-foreground">
                       {info.welcome_message ||
-                        "Đặt câu hỏi về thông tin do đơn vị cung cấp để được hỗ trợ nhanh chóng."}
+                        "Tôi có thể giúp gì cho bạn hôm nay?"}
                     </p>
+                  </div>
+
+                  {composerBlock}
+
+                  {info.available && info.starter_prompts.length > 0 ? (
+                    <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                      {info.starter_prompts.map((prompt) => (
+                        <button
+                          key={prompt}
+                          type="button"
+                          disabled={!canAsk}
+                          onClick={() => void handleSend(prompt)}
+                          className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-border/70 bg-card px-3.5 py-2 text-left text-xs text-foreground transition-colors hover:border-primary/40 hover:bg-muted/50 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+                        >
+                          <Sparkles className="size-3.5 shrink-0 text-primary" />
+                          <span className="truncate">{prompt}</span>
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            ) : (
+              <>
+                {/* Scrollable Message Viewport */}
+                <div
+                  ref={scrollAreaRef}
+                  className="relative min-h-0 flex-1 overflow-y-auto px-4 py-6"
+                  role="log"
+                  aria-live="polite"
+                  aria-label="Hội thoại"
+                >
+                  <div className="mx-auto w-full max-w-3xl space-y-6">
+                    {!info.available ? (
+                      <Alert variant="warning">
+                        <AlertTitle>Trợ lý đang tạm ngưng phục vụ</AlertTitle>
+                        <AlertDescription>
+                          {info.unavailable_reason ??
+                            "Đơn vị đang cập nhật nội dung. Vui lòng quay lại sau."}
+                        </AlertDescription>
+                      </Alert>
+                    ) : null}
+
+                    {embedOriginViolation ? (
+                      <Alert variant="destructive">
+                        <AlertTitle>
+                          Tên miền chưa được cấp phép nhúng
+                        </AlertTitle>
+                        <AlertDescription>
+                          Trang web hiện tại ({embedOriginViolation}) chưa được
+                          cấu hình trong danh sách tên miền được phép nhúng của
+                          trợ lý này. Vui lòng liên hệ quản trị viên để được cấp
+                          phép.
+                        </AlertDescription>
+                      </Alert>
+                    ) : null}
+
+                    {blockedReason ? (
+                      <Alert variant="destructive">
+                        <AlertTitle>Trợ lý tạm ngưng nhận câu hỏi</AlertTitle>
+                        <AlertDescription>{blockedReason}</AlertDescription>
+                      </Alert>
+                    ) : null}
+
+                    {messages.map((message) => (
+                      <MessageBubble
+                        key={message.id}
+                        message={message}
+                        enabledExportFormats={enabledExportFormats}
+                        isActivePreview={Boolean(
+                          message.documentDraft &&
+                            previewDraft?.draft_id ===
+                              message.documentDraft.draft_id,
+                        )}
+                        downloadingFormat={
+                          message.documentDraft &&
+                          downloadingState?.draftId ===
+                            message.documentDraft.draft_id
+                            ? downloadingState.format
+                            : null
+                        }
+                        onOpenPreview={(docDraft) => setPreviewDraft(docDraft)}
+                        onDownloadExport={(fmt, docDraft) =>
+                          void handleDownloadDraft(fmt, docDraft)
+                        }
+                      />
+                    ))}
+
+                    {isSending ? (
+                      <SendingProgress
+                        stage={streamStage}
+                        streamedText={smoothStreamedText}
+                      />
+                    ) : null}
+                    {!isSending && lastAssistantMessage ? (
+                      <SuggestedPromptChips
+                        prompts={suggestedPrompts}
+                        onSelect={(prompt) => void handleSend(prompt)}
+                        disabled={!canAsk}
+                      />
+                    ) : null}
+                    <div ref={messagesEndRef} />
                   </div>
                 </div>
 
-                {info.available && info.starter_prompts.length > 0 ? (
-                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                    {info.starter_prompts.map((prompt) => (
-                      <button
-                        key={prompt}
-                        type="button"
-                        disabled={!canAsk}
-                        onClick={() => void handleSend(prompt)}
-                        className="group flex items-start gap-2.5 rounded-xl border border-border/60 bg-card p-3.5 text-left text-xs leading-relaxed text-foreground transition-colors hover:border-primary/50 hover:bg-muted/30 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer shadow-2xs"
-                      >
-                        <Sparkles className="mt-0.5 size-3.5 shrink-0 text-primary" />
-                        <span className="line-clamp-3">{prompt}</span>
-                      </button>
-                    ))}
-                  </div>
-                ) : null}
-              </div>
-            ) : (
-              messages.map((message) => (
-                <MessageBubble
-                  key={message.id}
-                  message={message}
-                  enabledExportFormats={enabledExportFormats}
-                  isActivePreview={
-                    Boolean(
-                      message.documentDraft &&
-                        previewDraft?.draft_id ===
-                          message.documentDraft.draft_id,
-                    )
-                  }
-                  downloadingFormat={
-                    message.documentDraft &&
-                    downloadingState?.draftId ===
-                      message.documentDraft.draft_id
-                      ? downloadingState.format
-                      : null
-                  }
-                  onOpenPreview={(docDraft) => setPreviewDraft(docDraft)}
-                  onDownloadExport={(fmt, docDraft) =>
-                    void handleDownloadDraft(fmt, docDraft)
-                  }
-                />
-              ))
+                {/* Floating-style Bottom Composer */}
+                <div className="shrink-0 bg-background px-4 pb-3 pt-2">
+                  {composerBlock}
+                </div>
+              </>
             )}
-
-            {isSending ? <SendingProgress /> : null}
-            {!isSending && lastAssistantMessage ? (
-              <SuggestedPromptChips
-                prompts={suggestedPrompts}
-                onSelect={(prompt) => void handleSend(prompt)}
-                disabled={!canAsk}
-              />
-            ) : null}
-            <div ref={messagesEndRef} />
-          </div>
-        </div>
-
-        {/* Fixed Bottom Composer */}
-        <div className="shrink-0 border-t border-border/60 bg-card/85 px-4 py-3 backdrop-blur">
-          <div className="mx-auto w-full max-w-3xl">
-            <input
-              type="text"
-              name="website"
-              value={honeypot}
-              onChange={(event) => setHoneypot(event.target.value)}
-              tabIndex={-1}
-              autoComplete="off"
-              aria-hidden="true"
-              className="pointer-events-none absolute -left-[9999px] -top-[9999px] opacity-0"
-            />
-            <div className="flex items-end gap-2 rounded-2xl border border-border/70 bg-muted/35 p-1.5 shadow-2xs transition-colors focus-within:border-primary/60 focus-within:bg-background">
-              <Textarea
-                value={draft}
-                onChange={(event) => setDraft(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" && !event.shiftKey) {
-                    event.preventDefault();
-                    void handleSend(draft);
-                  }
-                }}
-                maxLength={1000}
-                rows={1}
-                placeholder={
-                  info.available
-                    ? "Nhập câu hỏi của bạn..."
-                    : "Trợ lý đang tạm ngưng phục vụ."
-                }
-                className="max-h-32 min-h-[38px] flex-1 resize-none border-0 bg-transparent px-3 py-2 text-sm leading-relaxed shadow-none placeholder:text-muted-foreground focus-visible:ring-0"
-                disabled={!canAsk}
-                aria-label="Câu hỏi của bạn"
-              />
-              <Button
-                type="button"
-                size="sm"
-                className="h-8 shrink-0 gap-1.5 rounded-xl px-3 text-xs font-medium shadow-2xs cursor-pointer"
-                disabled={!canAsk || !draft.trim()}
-                onClick={() => void handleSend(draft)}
-              >
-                {isSending ? (
-                  <Loader2 className="size-3.5 animate-spin" />
-                ) : (
-                  <Send className="size-3.5" />
-                )}
-                <span className="hidden sm:inline">Gửi</span>
-              </Button>
-            </div>
-            {embed && remaining !== null && info.available ? (
-              <p className="mt-1.5 text-right text-[10px] text-muted-foreground">
-                Còn {remaining}/{info.max_turns_per_session} lượt
-              </p>
-            ) : null}
-          </div>
-        </div>
           </div>
 
           {previewDraft && enabledExportFormats.length > 0 ? (

@@ -6,6 +6,11 @@ export type SpellingDefaults = {
   pdf_text: boolean;
   word_text: boolean;
   total_passes: number;
+  domain_glossary: string[];
+  spelling_provider_ids?: string[];
+  visual_verification_enabled?: boolean;
+  visual_provider_id?: string | null;
+  visual_provider_ids?: string[];
 };
 
 const path = "/settings/spelling";

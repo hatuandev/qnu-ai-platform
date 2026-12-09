@@ -5,6 +5,52 @@ from pydantic import ValidationError
 from qnu.domains.knowledge.compilation.schemas import DraftContent
 from qnu.platform.errors import AppException
 
+LIMITATIONS_SECTION_HEADING = "Giới hạn dữ liệu trích xuất"
+_MIN_EXTRACTED_PAGE_CHARS = 150
+_TINY_FIGURE_MAX_AREA = 0.03
+_BACKGROUND_FIGURE_MIN_AREA = 0.30
+_BACKGROUND_FIGURE_MIN_WIDTH = 0.85
+_BACKGROUND_FIGURE_MIN_HEIGHT = 0.65
+
+
+def _page_extracted_chars(page: dict) -> int:
+    total = 0
+    for other in page.get("blocks") or []:
+        text = str(other.get("text") or "").strip()
+        if text:
+            total += len(text)
+            continue
+        table = other.get("table")
+        if table and table.get("status") == "parsed":
+            for row in table.get("rows") or []:
+                for cell in row:
+                    total += len(str(cell.get("text") or "").strip())
+    return total
+
+
+def _is_decorative_or_background_figure(block: dict, page: dict, page_chars: int) -> bool:
+    """Ignore scan background wrappers and tiny stamps/signatures on readable pages.
+
+    Keep every unreadable block without normalized bbox, every non-figure block,
+    every substantive mid-sized figure, and every figure on sparse/blank pages.
+    """
+    if block.get("type") != "figure" or page_chars < _MIN_EXTRACTED_PAGE_CHARS:
+        return False
+    bounds = block.get("bbox")
+    if not isinstance(bounds, dict) or bounds.get("units") != "normalized_0_1":
+        return False
+    x0, y0, x1, y1 = (bounds.get(k) for k in ("x0", "y0", "x1", "y1"))
+    if None in (x0, y0, x1, y1) or not (0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1):
+        return False
+    width = x1 - x0
+    height = y1 - y0
+    area = width * height
+    if area < _TINY_FIGURE_MAX_AREA:
+        return True
+    return area >= _BACKGROUND_FIGURE_MIN_AREA and (
+        width >= _BACKGROUND_FIGURE_MIN_WIDTH or height >= _BACKGROUND_FIGURE_MIN_HEIGHT
+    )
+
 
 def _linked_image_text(block: dict, page: dict) -> list[dict]:
     asset = (block.get("image") or {}).get("asset_no")
@@ -51,6 +97,7 @@ def limitation_paragraphs(documents: list[dict]) -> list[dict]:
     paragraphs = []
     for doc in documents:
         for page in doc["pages"]:
+            page_chars = _page_extracted_chars(page)
             for block in page["blocks"]:
                 table = block.get("table")
                 if (
@@ -61,6 +108,8 @@ def limitation_paragraphs(documents: list[dict]) -> list[dict]:
                     continue
                 if notes := _image_limits(block, page, doc["ocr_run_id"]):
                     paragraphs.extend(notes)
+                    continue
+                if _is_decorative_or_background_figure(block, page, page_chars):
                     continue
                 paragraphs.append(
                     {
@@ -92,7 +141,7 @@ def retain_limitations(draft: DraftContent, documents: list[dict]) -> DraftConte
     for offset in range(0, len(missing), 100):
         content["sections"].append(
             {
-                "heading": "Giới hạn dữ liệu trích xuất",
+                "heading": LIMITATIONS_SECTION_HEADING,
                 "paragraphs": missing[offset : offset + 100],
             }
         )

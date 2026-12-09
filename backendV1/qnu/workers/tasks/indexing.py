@@ -1,8 +1,6 @@
 """Index work and expired-delivery recovery on the existing v1 queue."""
 
-from datetime import timedelta
-
-from sqlalchemy import select, update
+from sqlalchemy import select
 
 from qnu.domains.knowledge.compilation.models import utcnow
 from qnu.domains.knowledge.index.execution import execute_run
@@ -10,23 +8,57 @@ from qnu.domains.knowledge.index.models import IndexRun, IndexSync
 from qnu.domains.knowledge.index.retirement import retire_vectors, retirement_candidates
 from qnu.domains.knowledge.index.service import dispatch
 from qnu.domains.knowledge.index.sync import synchronize, wake
+from qnu.domains.operations.jobs.live_logs import emit_job_log
 from qnu.platform.config import get_settings
 from qnu.platform.database import AsyncSessionFactory
 from qnu.platform.logging import get_logger
+from qnu.workers.reconcile import reconcile_stale_runs
 
 logger = get_logger(__name__)
 
 
 async def index_run(ctx: dict, run_id: str) -> str:
     container = ctx["container"]
+    worker_id = ctx.get("worker_id", "arq")
+    await emit_job_log(
+        "index",
+        run_id,
+        f"Worker ({worker_id}) bắt đầu lập chỉ mục tìm kiếm.",
+        step="start",
+        meta={"worker_id": worker_id},
+    )
     async with AsyncSessionFactory() as db:
-        status = await execute_run(
-            db,
-            container.blob_store,
+        try:
+            status = await execute_run(
+                db,
+                container.blob_store,
+                run_id,
+                worker_id=worker_id,
+                model=container.embedding_model,
+                vectors=container.vector_store,
+            )
+        except Exception as exc:
+            await emit_job_log(
+                "index",
+                run_id,
+                f"Lập chỉ mục gặp lỗi ngoại lệ ({type(exc).__name__}): {str(exc)[:240]}",
+                level="error",
+                step="fatal",
+                meta={"exception": type(exc).__name__, "error_code": getattr(exc, "code", None)},
+            )
+            raise
+        lvl = (
+            "success"
+            if status == "completed"
+            else ("info" if status in {"queued", "not_claimed"} else "error")
+        )
+        await emit_job_log(
+            "index",
             run_id,
-            worker_id=ctx.get("worker_id", "arq"),
-            model=container.embedding_model,
-            vectors=container.vector_store,
+            f"Kết thúc lập chỉ mục với trạng thái: {status}.",
+            level=lvl,
+            step="finished",
+            meta={"status": status},
         )
         run = await db.get(IndexRun, run_id)
         if run:
@@ -71,40 +103,15 @@ async def index_maintenance(ctx: dict) -> int:
 
 
 async def index_reconcile(ctx: dict) -> int:
-    now = utcnow()
-    cutoff = now - timedelta(seconds=get_settings().INDEX_LEASE_SECONDS)
-    count = 0
     async with AsyncSessionFactory() as db:
-        rows = list(
-            (
-                await db.scalars(
-                    select(IndexRun.id)
-                    .where(
-                        (
-                            (IndexRun.status == "queued")
-                            & (IndexRun.dispatched_at.is_(None) | (IndexRun.dispatched_at < cutoff))
-                        )
-                        | ((IndexRun.status == "running") & (IndexRun.lease_expires_at < now))
-                    )
-                    .order_by(IndexRun.requested_at)
-                    .limit(50)
-                )
-            ).all()
+        return await reconcile_stale_runs(
+            db,
+            ctx["container"].job_queue,
+            model=IndexRun,
+            order_col=IndexRun.requested_at,
+            now=utcnow(),
+            lease_seconds=get_settings().INDEX_LEASE_SECONDS,
+            task_name="index_run",
+            job_id_fn=lambda row, bucket: f"qnu:v1:index:{row.id}:reconcile:{bucket}",
+            failure_event="index_reconcile_failed",
         )
-        for run_id in rows:
-            try:
-                queued = await ctx["container"].job_queue.enqueue(
-                    "index_run",
-                    run_id,
-                    job_id=f"qnu:v1:index:{run_id}:reconcile:{int(now.timestamp()) // 300}",
-                )
-            except Exception:
-                logger.warning("index_reconcile_failed", run_id=run_id)
-                continue
-            if queued:
-                await db.execute(
-                    update(IndexRun).where(IndexRun.id == run_id).values(dispatched_at=now)
-                )
-                count += 1
-        await db.commit()
-    return count

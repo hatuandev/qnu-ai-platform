@@ -124,7 +124,7 @@ export function Calendar({
         {weekDays.map((wd) => (
           <div
             key={wd}
-            className="flex size-8 items-center justify-center text-[11px] font-medium text-muted-foreground"
+            className="flex size-8 items-center justify-center text-xs font-medium text-muted-foreground"
           >
             {wd}
           </div>
@@ -172,14 +172,14 @@ export function Calendar({
           <button
             type="button"
             onClick={handleClear}
-            className="rounded px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-destructive"
+            className="rounded px-1.5 py-0.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-destructive"
           >
             Xóa chọn
           </button>
           <button
             type="button"
             onClick={handleToday}
-            className="rounded px-1.5 py-0.5 text-[11px] font-medium text-primary transition-colors hover:bg-primary/10 hover:text-primary/90"
+            className="rounded px-1.5 py-0.5 text-xs font-medium text-primary transition-colors hover:bg-primary/10 hover:text-primary/90"
           >
             Hôm nay
           </button>

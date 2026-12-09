@@ -6,6 +6,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   cancelPreparationIntent,
   createPreparationIntent,
+  getPreparationBatchStatus,
   getPreparationIntent,
   listPreparationIntents,
 } from "./requests";
@@ -13,6 +14,9 @@ import type { PreparationRequestInput } from "./types";
 
 export const preparationKeys = {
   all: ["v1", "preparation"] as const,
+
+  batchStatus: (workspaceId: string, intentIds: readonly string[]) =>
+    [...preparationKeys.all, "batch-status", workspaceId, intentIds] as const,
 
   intents: (workspaceId: string, collectionId: string, sourceId: string) =>
     [
@@ -37,7 +41,7 @@ export function usePreparationIntentQuery(
   workspaceId?: string | null,
   collectionId?: string | null,
   intentId?: string | null,
-  options?: { enabled?: boolean },
+  options?: { enabled?: boolean; refetchIntervalMs?: number },
 ) {
   return useQuery({
     queryKey:
@@ -56,12 +60,12 @@ export function usePreparationIntentQuery(
     ),
     refetchInterval: (query) => {
       const data = query.state.data;
-      if (!data) return 2000;
+      if (!data) return options?.refetchIntervalMs ?? 2000;
       const isRunning =
         data.status === "queued" ||
         data.status === "waiting_ocr" ||
         data.status === "compiling";
-      return isRunning ? 2500 : false;
+      return isRunning ? (options?.refetchIntervalMs ?? 2500) : false;
     },
   });
 }
@@ -87,6 +91,47 @@ export function usePreparationIntentsQuery(
   });
 }
 
+export function usePreparationBatchStatusQuery(
+  workspaceId?: string | null,
+  intentIds: readonly string[] = [],
+  options?: { enabled?: boolean; refetchIntervalMs?: number | false },
+) {
+  const normalizedIds = intentIds.slice(0, 100);
+  const baseInterval = options?.refetchIntervalMs ?? 3000;
+  return useQuery({
+    queryKey: workspaceId
+      ? preparationKeys.batchStatus(workspaceId, normalizedIds)
+      : [...preparationKeys.all, "batch-status", "empty"],
+    queryFn: ({ signal }) => {
+      if (!workspaceId || normalizedIds.length === 0) {
+        return Promise.resolve({ items: [] });
+      }
+      return getPreparationBatchStatus(workspaceId, normalizedIds, { signal });
+    },
+    enabled: Boolean(
+      workspaceId && normalizedIds.length > 0 && (options?.enabled ?? true),
+    ),
+    refetchInterval: (query) => {
+      if (baseInterval === false) return false;
+      const items = query.state.data?.items;
+      if (items && items.length > 0) {
+        const hasActive = items.some(
+          (entry) =>
+            entry.intent.status === "queued" ||
+            entry.intent.status === "waiting_ocr" ||
+            entry.intent.status === "compiling",
+        );
+        if (!hasActive) return false;
+      }
+      return Math.min(
+        30000,
+        baseInterval * 2 ** Math.min(query.state.fetchFailureCount, 3),
+      );
+    },
+    retry: false,
+  });
+}
+
 export function useCreatePreparationIntentMutation(
   workspaceId?: string | null,
   collectionId?: string | null,
@@ -97,10 +142,12 @@ export function useCreatePreparationIntentMutation(
       sourceId,
       input,
       idempotencyKey,
+      signal,
     }: {
       sourceId: string;
       input: PreparationRequestInput;
       idempotencyKey?: string;
+      signal?: AbortSignal;
     }) => {
       if (!workspaceId || !collectionId)
         throw new Error("workspaceId and collectionId are required");
@@ -110,6 +157,7 @@ export function useCreatePreparationIntentMutation(
         sourceId,
         input,
         idempotencyKey,
+        { signal },
       );
     },
     onSuccess: (data, variables) => {

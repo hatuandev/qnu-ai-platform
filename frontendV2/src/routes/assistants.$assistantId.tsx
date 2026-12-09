@@ -1,6 +1,7 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import {
   Bot,
+  Cpu,
   Database,
   Globe,
   KeyRound,
@@ -26,8 +27,8 @@ import {
 import { ApiProblemError } from "@/api/client";
 import { useAssistantPublicationQuery } from "@/api/publications";
 import { ConfirmDialog } from "@/components/admin/confirm-dialog";
+import { DetailBackNav } from "@/components/admin/detail-back-nav";
 import { EmptyState } from "@/components/admin/empty-state";
-import { PageBreadcrumbs } from "@/components/admin/page-breadcrumbs";
 import { PageHeader } from "@/components/admin/page-header";
 import { AnswerReviewHistory } from "@/components/assistants/answer-review-history";
 import { AskTestPanel } from "@/components/assistants/ask-test-panel";
@@ -36,6 +37,7 @@ import { AssistantIntegrationsTab } from "@/components/assistants/assistant-inte
 import { AssistantLogs } from "@/components/assistants/assistant-logs";
 import { AssistantOverview } from "@/components/assistants/assistant-overview";
 import { AssistantPublicationTab } from "@/components/assistants/assistant-publication-tab";
+import { AssistantVisibleModelsTab } from "@/components/assistants/assistant-visible-models-tab";
 import {
   READINESS_MAP,
   readinessHeroLabel,
@@ -60,6 +62,7 @@ const assistantDetailSearchSchema = z.object({
     .enum([
       "overview",
       "config",
+      "models",
       "ask",
       "reviews",
       "logs",
@@ -114,7 +117,7 @@ function AssistantDetailPage() {
 
   if (!workspaceId) {
     return (
-      <div className="mx-auto max-w-7xl space-y-6 p-6">
+      <div className="mx-auto w-full max-w-[1600px] space-y-6 px-4 py-6 sm:px-6 sm:py-7 lg:px-8">
         <EmptyState
           icon={Bot}
           title="Chưa chọn đơn vị"
@@ -128,7 +131,7 @@ function AssistantDetailPage() {
     const isNotFound =
       error instanceof ApiProblemError && error.kind === "not_found";
     return (
-      <div className="mx-auto max-w-7xl space-y-6 p-6">
+      <div className="mx-auto w-full max-w-[1600px] space-y-6 px-4 py-6 sm:px-6 sm:py-7 lg:px-8">
         <EmptyState
           icon={Bot}
           title={
@@ -156,7 +159,7 @@ function AssistantDetailPage() {
 
   if (!assistant) {
     return (
-      <div className="mx-auto max-w-7xl space-y-6 p-6">
+      <div className="mx-auto w-full max-w-[1600px] space-y-6 px-4 py-6 sm:px-6 sm:py-7 lg:px-8">
         <Skeleton className="h-4 w-56" />
         <Skeleton className="h-16 w-full rounded-lg" />
         <Skeleton className="h-40 w-full rounded-lg" />
@@ -190,12 +193,11 @@ function AssistantDetailPage() {
   };
 
   return (
-    <div className="mx-auto max-w-7xl space-y-6 p-6">
-      <PageBreadcrumbs
-        items={[
-          { label: "Trợ lý AI", to: "/assistants", icon: Bot },
-          { label: assistant.name },
-        ]}
+    <div className="mx-auto w-full max-w-[1600px] space-y-6 px-4 py-6 sm:px-6 sm:py-7 lg:px-8">
+      <DetailBackNav
+        backLabel="Trợ lý AI"
+        to="/assistants"
+        currentLabel={assistant.name}
       />
 
       <PageHeader
@@ -206,7 +208,7 @@ function AssistantDetailPage() {
             {readinessBadge ? (
               <Badge
                 variant={readinessBadge.variant}
-                className="h-5 px-1.5 text-[11px] font-normal"
+                className="h-5 px-1.5 text-xs font-normal"
               >
                 {boundCollectionCount === 0
                   ? UNBOUND_LABEL
@@ -216,7 +218,7 @@ function AssistantDetailPage() {
             {publication?.enabled ? (
               <Badge
                 variant="outline"
-                className="h-5 gap-1 border-primary/30 bg-primary/10 px-1.5 text-[11px] font-normal text-primary"
+                className="h-5 gap-1 border-primary/30 bg-primary/10 px-1.5 text-xs font-normal text-primary"
               >
                 <Globe className="size-3" />
                 <span>Công khai</span>
@@ -225,7 +227,7 @@ function AssistantDetailPage() {
             {!assistant.is_active ? (
               <Badge
                 variant="warning"
-                className="h-5 px-1.5 text-[11px] font-normal"
+                className="h-5 px-1.5 text-xs font-normal"
               >
                 Tạm dừng
               </Badge>
@@ -326,6 +328,10 @@ function AssistantDetailPage() {
             <SlidersHorizontal className="size-3.5" />
             <span>Cấu hình</span>
           </TabsTrigger>
+          <TabsTrigger value="models" className="gap-1.5 text-xs">
+            <Cpu className="size-3.5" />
+            <span>Mô hình hiển thị</span>
+          </TabsTrigger>
           <TabsTrigger value="ask" className="gap-1.5 text-xs">
             <MessageSquare className="size-3.5" />
             <span>Hỏi thử</span>
@@ -367,6 +373,13 @@ function AssistantDetailPage() {
             workspaceId={workspaceId}
             assistant={assistant}
             readiness={readiness}
+          />
+        </TabsContent>
+
+        <TabsContent value="models">
+          <AssistantVisibleModelsTab
+            workspaceId={workspaceId}
+            assistant={assistant}
           />
         </TabsContent>
 

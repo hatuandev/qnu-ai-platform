@@ -73,7 +73,7 @@ export function AnswerReviewCard({
                     Kiểm thử lúc{" "}
                     {dateFormatter.format(new Date(review.created_at))}
                   </CardTitle>
-                  <p className="truncate text-[11px] text-muted-foreground">
+                  <p className="truncate text-xs text-muted-foreground">
                     {review.question_count} câu hỏi · Phiên bản trợ lý{" "}
                     {review.assistant_revision}
                     {labelled > 0
@@ -86,7 +86,7 @@ export function AnswerReviewCard({
                 {headerExtra}
                 <Badge
                   variant={status.variant}
-                  className="h-4 px-1.5 text-[10px] font-normal"
+                  className="h-5 px-1.5 text-xs font-normal"
                 >
                   {status.label}
                 </Badge>

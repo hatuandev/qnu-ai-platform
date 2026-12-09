@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from qnu.domains.knowledge.index.schemas import IndexReadiness
 from qnu.domains.knowledge.policies.capabilities import SummaryCapabilities
+from qnu.domains.knowledge.preparation.schemas import PreparationResponse
 from qnu.domains.ocr.schemas import ProcessingRunResponse
 
 
@@ -23,6 +25,19 @@ class RevisionResponse(BaseModel):
     created_at: datetime
 
 
+class SourceReviewOverview(BaseModel):
+    spelling: Literal[
+        "waiting", "running", "failed", "partial", "pending", "skipped", "complete", "selected"
+    ]
+    text_version: int = 0
+    pending_count: int = 0
+    preparation_status: str | None = None
+    compilation_run_id: str | None = None
+    compilation_review_status: str | None = None
+    version_status: str | None = None
+    can_approve: bool = False
+
+
 class SourceResponse(BaseModel):
     """Current view of a logical source, resolved from its latest revision."""
 
@@ -31,6 +46,8 @@ class SourceResponse(BaseModel):
     collection_id: str
     folder_id: str | None = None
     title: str
+    document_number: str | None = None
+    document_number_source: Literal["manual", "auto"] | None = None
     status: str
     revision_count: int
     current_revision_no: int
@@ -43,11 +60,13 @@ class SourceResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
     processing: ProcessingRunResponse | None = None
+    review: SourceReviewOverview | None = None
 
 
 class SourceUploadResponse(BaseModel):
     source: SourceResponse
     revision: RevisionResponse
+    preparation: PreparationResponse | None = None
 
 
 class SourceMoveRequest(BaseModel):
@@ -56,6 +75,7 @@ class SourceMoveRequest(BaseModel):
 
 class SourceRenameRequest(BaseModel):
     title: str
+    document_number: str | None = Field(None, max_length=120)
 
 
 class SourceTextVersionRef(BaseModel):

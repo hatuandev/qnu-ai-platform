@@ -1,5 +1,64 @@
+import type { BlobResponse } from "../client";
 import { v1Client } from "../v1-client";
 import { ocrPaths } from "./endpoints";
+
+export type BundleImportResponse = {
+  run: {
+    id: string;
+    generation: number;
+    status: string;
+    pages_total: number | null;
+    pages_done: number;
+  };
+  imported_reviewed_text: boolean;
+  text_version: number;
+  spelling_reviewed: boolean;
+  images_imported: number;
+  bundle_sha256: string;
+};
+
+export function downloadOcrBundle(
+  workspaceId: string,
+  collectionId: string,
+  sourceId: string,
+  revisionId: string,
+  runId: string,
+  options?: { includeImages?: boolean; signal?: AbortSignal },
+): Promise<BlobResponse> {
+  return v1Client.requestBlob(
+    ocrPaths.bundle(
+      workspaceId,
+      collectionId,
+      sourceId,
+      revisionId,
+      runId,
+      options?.includeImages ?? false,
+    ),
+    { signal: options?.signal },
+  );
+}
+
+export function importOcrBundle(
+  workspaceId: string,
+  collectionId: string,
+  sourceId: string,
+  revisionId: string,
+  file: File,
+  idempotencyKey?: string,
+  options?: { signal?: AbortSignal },
+): Promise<BundleImportResponse> {
+  const formData = new FormData();
+  formData.append("file", file);
+  return v1Client.upload<BundleImportResponse>(
+    ocrPaths.importBundle(workspaceId, collectionId, sourceId, revisionId),
+    formData,
+    {
+      idempotencyKey,
+      signal: options?.signal,
+      timeoutMs: 180_000,
+    },
+  );
+}
 
 export type ProcessingProgressResponse = {
   id: string;
@@ -8,26 +67,6 @@ export type ProcessingProgressResponse = {
   pages_done: number;
   pagination: "page" | "document";
 };
-
-export function getProcessingProgress(
-  workspaceId: string,
-  collectionId: string,
-  sourceId: string,
-  revisionId: string,
-  runId: string,
-  options?: { signal?: AbortSignal },
-) {
-  return v1Client.get<ProcessingProgressResponse>(
-    ocrPaths.processingRun(
-      workspaceId,
-      collectionId,
-      sourceId,
-      revisionId,
-      runId,
-    ),
-    options,
-  );
-}
 
 export type WarningsAcknowledgement = {
   fingerprint: string;
@@ -106,6 +145,7 @@ export type TextChange = {
   before: string;
   after: string;
   spelling_edits?: { start: number; end: number; replacement: string }[];
+  allow_delete?: boolean;
 };
 
 export type SaveReview = {
@@ -142,12 +182,26 @@ export type SpellingDispositionBatch = {
   suggestions: IgnoredSuggestion[];
 };
 
-export type TextVersionSummary = {
-  version: number;
-  version_id: string | null;
-  saved_at: string | null;
-  change_count: number;
-  is_current: boolean;
+export type VisualVerificationSummary = {
+  status?: "running" | "completed" | "deferred" | "skipped" | string;
+  reason?: string | null;
+  stage?: "preparing" | "reading" | "deciding" | string | null;
+  selected?: number | null;
+  crops_total?: number | null;
+  done_count?: number | null;
+  read_count?: number | null;
+  candidate_count?: number | null;
+  promoted_count?: number | null;
+  skipped_count?: number | null;
+  remaining_count?: number | null;
+  ocr_provider_id?: string | null;
+  model_name?: string | null;
+  fallback_trace?: {
+    from_provider_id?: string | null;
+    to_provider_id?: string | null;
+    reason?: string | null;
+    at_crop?: number | null;
+  }[];
 };
 
 export type DetectionResponse = {
@@ -164,7 +218,7 @@ export type DetectionResponse = {
   suggestions: Suggestion[];
   withheld_suggestions?: Suggestion[];
   rejected_suggestions?: {
-    evidence_id: string;
+    evidence_id: string | null;
     reason: string;
     start?: number | null;
     end?: number | null;
@@ -185,6 +239,7 @@ export type DetectionResponse = {
   pass_name?: string;
   parent_run_id?: string | null;
   batch_group_id?: string | null;
+  visual_verification?: VisualVerificationSummary | null;
 };
 
 export type SpellingStatusSummary = {
@@ -203,21 +258,19 @@ export type SpellingStatusSummary = {
     pass_number?: number;
     total_passes?: number;
     pass_name?: string;
+    visual_verification?: VisualVerificationSummary | null;
   } | null;
 };
 
-export type DetectRequest = {
-  source_version?: number | null;
-  expected_version: number;
-  expected_sha256: string;
-  evidence_ids: string[];
-  provider_id?: string | null;
-  max_output_tokens?: number | null;
+export type CancelReviewRequest = {
+  version: number;
 };
 
 export type RerunReviewRequest = {
   version: number;
   retry?: boolean;
+  force?: boolean;
+  cancel_running?: boolean;
 };
 
 export type RerunReviewResponse = {
@@ -264,38 +317,6 @@ export function saveTextReview(
   );
 }
 
-export function getTextReviewMarkdown(
-  workspaceId: string,
-  collectionId: string,
-  sourceId: string,
-  revisionId: string,
-  runId: string,
-  version?: number,
-  options?: { signal?: AbortSignal },
-) {
-  const query = version !== undefined ? `?version=${version}` : "";
-  return v1Client.get<string>(
-    `${ocrPaths.textReviewMarkdown(workspaceId, collectionId, sourceId, revisionId, runId)}${query}`,
-    options,
-  );
-}
-
-export function getTextReviewJson(
-  workspaceId: string,
-  collectionId: string,
-  sourceId: string,
-  revisionId: string,
-  runId: string,
-  version?: number,
-  options?: { signal?: AbortSignal },
-) {
-  const query = version !== undefined ? `?version=${version}` : "";
-  return v1Client.get<Record<string, unknown>>(
-    `${ocrPaths.textReviewDocument(workspaceId, collectionId, sourceId, revisionId, runId)}${query}`,
-    options,
-  );
-}
-
 export function listTextReviewChecks(
   workspaceId: string,
   collectionId: string,
@@ -308,28 +329,6 @@ export function listTextReviewChecks(
   const query = version !== undefined ? `?version=${version}` : "";
   return v1Client.get<DetectionResponse[]>(
     `${ocrPaths.textReviewChecks(workspaceId, collectionId, sourceId, revisionId, runId)}${query}`,
-    options,
-  );
-}
-
-export function getTextReviewCheck(
-  workspaceId: string,
-  collectionId: string,
-  sourceId: string,
-  revisionId: string,
-  runId: string,
-  checkId: string,
-  options?: { signal?: AbortSignal },
-) {
-  return v1Client.get<DetectionResponse>(
-    ocrPaths.textReviewCheck(
-      workspaceId,
-      collectionId,
-      sourceId,
-      revisionId,
-      runId,
-      checkId,
-    ),
     options,
   );
 }
@@ -352,26 +351,6 @@ export function getSpellingStatus(
   );
   return v1Client.get<SpellingStatusSummary>(
     `${checksPath}/summary?version=${version}`,
-    options,
-  );
-}
-
-export function listTextReviewVersions(
-  workspaceId: string,
-  collectionId: string,
-  sourceId: string,
-  revisionId: string,
-  runId: string,
-  options?: { signal?: AbortSignal },
-) {
-  return v1Client.get<TextVersionSummary[]>(
-    ocrPaths.textReviewVersions(
-      workspaceId,
-      collectionId,
-      sourceId,
-      revisionId,
-      runId,
-    ),
     options,
   );
 }
@@ -424,6 +403,28 @@ export function bulkIgnoreTextReviewSuggestions(
   );
 }
 
+export function cancelTextReview(
+  workspaceId: string,
+  collectionId: string,
+  sourceId: string,
+  revisionId: string,
+  runId: string,
+  body: CancelReviewRequest,
+  options?: { signal?: AbortSignal },
+) {
+  return v1Client.post<RerunReviewResponse>(
+    ocrPaths.textReviewChecksCancel(
+      workspaceId,
+      collectionId,
+      sourceId,
+      revisionId,
+      runId,
+    ),
+    body,
+    options,
+  );
+}
+
 export function rerunTextReview(
   workspaceId: string,
   collectionId: string,
@@ -443,33 +444,5 @@ export function rerunTextReview(
     ),
     body,
     options,
-  );
-}
-
-export function detectTextReview(
-  workspaceId: string,
-  collectionId: string,
-  sourceId: string,
-  revisionId: string,
-  runId: string,
-  body: DetectRequest,
-  idempotencyKey: string,
-  options?: { signal?: AbortSignal },
-) {
-  return v1Client.post<DetectionResponse>(
-    ocrPaths.textReviewChecks(
-      workspaceId,
-      collectionId,
-      sourceId,
-      revisionId,
-      runId,
-    ),
-    body,
-    {
-      ...options,
-      headers: {
-        "idempotency-key": idempotencyKey,
-      },
-    },
   );
 }

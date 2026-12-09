@@ -230,10 +230,14 @@ def provider(client, workspace):
 
 
 class ImageEngine:
-    def __init__(self, fail_image=False, reject_image=False):
+    def __init__(
+        self, fail_image=False, reject_image=False, *, figure_document=False, blank_crop=False
+    ):
         self.requests, self.input_pages, self.modes = [], [], []
         self.fail_image = fail_image
         self.reject_image = reject_image
+        self.figure_document = figure_document
+        self.blank_crop = blank_crop
 
     async def extract_document(self, pdf, request, **kwargs):
         with pymupdf.open(stream=pdf, filetype="pdf") as document:
@@ -275,6 +279,13 @@ class ImageEngine:
                 }
                 for i in range(count)
             ]
+            if crop and self.blank_crop:
+                pages = [{"page_idx": i, "blocks": []} for i in range(count)]
+            elif not crop and self.figure_document:
+                pages = [
+                    {"page_idx": i, "blocks": [{"type": "image", "bbox": [0, 0, 1, 1]}]}
+                    for i in range(count)
+                ]
             return (
                 httpx.Response(200, content=archive(pages))
                 if req.url.path.endswith("/content")
@@ -284,6 +295,36 @@ class ImageEngine:
         return await MineruOcrEngine(transport=httpx.MockTransport(handler)).extract_document(
             pdf, replace(request, execution=None), **kwargs
         )
+
+
+@pytest.mark.parametrize("blank_crop", [False, True])
+def test_figure_only_scan_retries_just_the_embedded_image(client, blank_crop):
+    with pymupdf.open() as document:
+        document.new_page().insert_text((60, 60), "Native first page 0012")
+        scan = document.new_page()
+        scan.insert_image(scan.rect, stream=panel_picture(), keep_proportion=False)
+        payload = document.tobytes()
+    ws, _, _, run, url, _ = setup(client, payload)
+    provider(client, ws["id"])
+    engine = ImageEngine(figure_document=True, blank_crop=blank_crop)
+
+    outcome = execute_now(client, run["id"], engine=engine)
+
+    assert engine.input_pages == [1, 3] and engine.modes == ["auto", "ocr"]
+    assert outcome.status == ("completed_with_warnings" if blank_crop else "completed")
+    result = client.get(url + "/document")
+    assert result.status_code == 200, result.text
+    doc = result.json()
+    first, scan = doc["pages"]
+    assert first["blocks"][0]["text"] == "Native first page 0012"
+    assert scan["page_number"] == 2 and any(b.get("image") for b in scan["blocks"])
+    if blank_crop:
+        [failure] = doc["image_ocr_failures"]
+        assert failure["page"] == 2 and failure["error_code"] == "image_text_unresolved"
+        assert all(not b["text"] for b in scan["blocks"])
+    else:
+        assert not doc.get("image_ocr_failures")
+        assert any(b["text"] == "Image panel 0: 0012" for b in scan["blocks"])
 
 
 @pytest.mark.parametrize("fail_image", [False, True])

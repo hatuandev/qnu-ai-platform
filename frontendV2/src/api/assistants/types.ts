@@ -20,6 +20,7 @@ export type RagPolicy = {
   allow_export_docx?: boolean;
   allow_export_pdf?: boolean;
   allow_export_xlsx?: boolean;
+  visible_chat_provider_ids?: string[] | null;
 };
 
 export type AssistantResponse = {

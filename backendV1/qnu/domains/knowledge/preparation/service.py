@@ -154,6 +154,7 @@ async def create_intent(
             **({"policy": policy} if policy is not None else {}),
             # An explicit choice is pinned; otherwise the document group applies.
             **({"provider_explicit": True} if req.provider_id else {}),
+            **({"force": True} if req.force else {}),
         },
         ocr_run_id=req.ocr_run_id,
     )
@@ -250,6 +251,139 @@ async def list_intents(
             )
         ).all()
     )
+
+
+async def batch_status(
+    db: AsyncSession,
+    actor: AuthActor,
+    workspace_id: str,
+    intent_ids: list[str],
+) -> list[dict]:
+    """Return status + live OCR/compilation progress for up to 100 intents in constant SQL queries."""
+    from qnu.domains.knowledge.compilation.models import CompilationSegment
+    from qnu.domains.knowledge.preparation.schemas import (
+        PreparationBatchStatusItem,
+        PreparationCompilationProgress,
+        PreparationOcrProgress,
+        preparation_response,
+    )
+
+    await resolve_workspace_access(db, actor, workspace_id, required_roles=READ_ROLES)
+    ordered_ids = list(dict.fromkeys(intent_ids))[:100]
+    if not ordered_ids:
+        return []
+
+    rows = (
+        await db.scalars(
+            select(PreparationIntent).where(
+                PreparationIntent.workspace_id == workspace_id,
+                PreparationIntent.id.in_(ordered_ids),
+            )
+        )
+    ).all()
+    intents_by_id = {row.id: row for row in rows}
+
+    ocr_ids = list(
+        {
+            row.ocr_run_id
+            for row in rows
+            if row.status == "waiting_ocr" and row.ocr_run_id
+        }
+    )
+    ocr_by_id: dict[str, OcrProcessingRun] = {}
+    if ocr_ids:
+        ocr_rows = (
+            await db.scalars(
+                select(OcrProcessingRun).where(
+                    OcrProcessingRun.workspace_id == workspace_id,
+                    OcrProcessingRun.id.in_(ocr_ids),
+                )
+            )
+        ).all()
+        ocr_by_id = {r.id: r for r in ocr_rows}
+
+    cmp_ids = list(
+        {
+            row.compilation_run_id
+            for row in rows
+            if row.status == "compiling" and row.compilation_run_id
+        }
+    )
+    cmp_by_id: dict[str, CompilationRun] = {}
+    seg_counts: dict[str, tuple[int, int]] = {}
+    if cmp_ids:
+        cmp_rows = (
+            await db.scalars(
+                select(CompilationRun).where(
+                    CompilationRun.workspace_id == workspace_id,
+                    CompilationRun.id.in_(cmp_ids),
+                )
+            )
+        ).all()
+        cmp_by_id = {r.id: r for r in cmp_rows}
+        seg_rows = (
+            await db.execute(
+                select(
+                    CompilationSegment.run_id,
+                    func.count(),
+                    func.count().filter(CompilationSegment.status == "completed"),
+                )
+                .where(
+                    CompilationSegment.run_id.in_(cmp_ids),
+                    CompilationSegment.parent_segment_id.is_(None),
+                )
+                .group_by(CompilationSegment.run_id)
+            )
+        ).all()
+        seg_counts = {run_id: (int(total), int(done)) for run_id, total, done in seg_rows}
+
+    now = utcnow()
+    items: list[PreparationBatchStatusItem] = []
+    for intent_id in ordered_ids:
+        row = intents_by_id.get(intent_id)
+        if row is None:
+            continue
+        ocr_prog: PreparationOcrProgress | None = None
+        if row.status == "waiting_ocr" and row.ocr_run_id and row.ocr_run_id in ocr_by_id:
+            run = ocr_by_id[row.ocr_run_id]
+            pagination = (
+                "document" if (run.config or {}).get("extraction", {}).get("docx") else "page"
+            )
+            ocr_prog = PreparationOcrProgress(
+                pages_done=run.pages_done,
+                pages_total=run.pages_total,
+                pagination=pagination,
+            )
+
+        cmp_prog: PreparationCompilationProgress | None = None
+        if (
+            row.status == "compiling"
+            and row.compilation_run_id
+            and row.compilation_run_id in cmp_by_id
+        ):
+            run = cmp_by_id[row.compilation_run_id]
+            total, done = seg_counts.get(run.id, (0, 0))
+            if not total and not (run.config or {}).get("segmentation"):
+                total, done = 1, int(run.status == "completed")
+            elapsed: float | None = None
+            if run.started_at is not None:
+                end = run.finished_at or now
+                elapsed = max(0.0, (end - run.started_at).total_seconds())
+            cmp_prog = PreparationCompilationProgress(
+                completed=done,
+                total=total,
+                segmented=total > 1,
+                elapsed_seconds=elapsed,
+            )
+
+        items.append(
+            PreparationBatchStatusItem(
+                intent=preparation_response(row),
+                ocr_progress=ocr_prog,
+                compilation_progress=cmp_prog,
+            )
+        )
+    return items
 
 
 async def cancel(
@@ -596,6 +730,8 @@ async def _advance(
     if intent.mode == "auto":
         await preparation_plan.verify_auto_policy(db, intent, workspace_id)
 
+    force_refresh = bool((intent.config or {}).get("force"))
+
     if intent.ocr_run_id:
         run = await _pinned_run(db, intent, workspace_id, collection_id)
     else:
@@ -610,7 +746,7 @@ async def _advance(
                 provider_id=None,
                 job_queue=None,
                 strategy="auto",
-                force=False,
+                force=force_refresh,
             )
         except Conflict as exc:
             if exc.code != "processing_run_active":
@@ -658,7 +794,7 @@ async def _advance(
     else:
         compilation = None
         reuse_key = None
-        if intent.mode == "auto":
+        if intent.mode == "auto" and not force_refresh:
             reuse_key = preparation_plan.reuse_key(intent, run)
             compilation = await preparation_plan.reusable_compilation(db, intent, reuse_key)
         if compilation is not None:

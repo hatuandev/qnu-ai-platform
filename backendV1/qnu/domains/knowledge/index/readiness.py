@@ -21,7 +21,7 @@ async def document_readiness(
     collection_id: str,
     document_id: str,
 ) -> IndexReadiness:
-    await resolve_workspace_access(db, actor, workspace_id, for_update=True)
+    await resolve_workspace_access(db, actor, workspace_id, for_share=True)
     await authorize(db, actor, workspace_id, collection_id)
     await document(db, workspace_id, collection_id, document_id)
     run = await db.scalar(

@@ -43,14 +43,15 @@ def _normalized(text: str) -> str:
 
 def question_needs(question: str, resolved_question: str | None = None) -> dict:
     """Deterministic cues only; never a per-question model plan or corpus vocabulary."""
+    q_nfc = unicodedata.normalize("NFC", question or "")
     resolved = resolved_question or ""
-    follow_up = bool(resolved.strip()) and _normalized(resolved) != _normalized(question)
+    follow_up = bool(resolved.strip()) and _normalized(resolved) != _normalized(q_nfc)
     needs = {
-        "single_value": bool(_SINGLE_VALUE.search(question)),
-        "condition": bool(_CONDITION.search(question)),
-        "enumeration": bool(_ENUMERATION.search(question)),
-        "comparison": bool(_COMPARISON.search(question)),
-        "count": bool(_COUNT.search(question)) and not _METRIC.search(question),
+        "single_value": bool(_SINGLE_VALUE.search(q_nfc)),
+        "condition": bool(_CONDITION.search(q_nfc)),
+        "enumeration": bool(_ENUMERATION.search(q_nfc)),
+        "comparison": bool(_COMPARISON.search(q_nfc)),
+        "count": bool(_COUNT.search(q_nfc)) and not _METRIC.search(q_nfc),
         "follow_up": follow_up,
     }
     needs["kind"] = next(

@@ -21,7 +21,7 @@ from qnu.domains.knowledge.index.artifact_cache import (
     set_version_bundle,
 )
 from qnu.domains.knowledge.models import KBSource
-from qnu.domains.knowledge.public_api import read_revision_bytes, resolve_revision_scope
+from qnu.domains.knowledge.public_api import resolve_revision_scope, verify_revision_bytes
 from qnu.domains.knowledge.publication.models import CompiledVersion
 from qnu.domains.ocr.models import OcrProcessingRun
 from qnu.domains.ocr.warnings import acknowledged
@@ -102,7 +102,7 @@ async def load_bundle(
         scope = await resolve_revision_scope(
             db, workspace_id, collection_id, identity["source_id"], identity["revision_id"]
         )
-        await read_revision_bytes(blob, scope)
+        await verify_revision_bytes(blob, scope)
     source_rows = {d["ocr_run_id"]: d for d in documents}
     if any(
         (b.canonical_sha256, b.manifest_sha256)
@@ -227,7 +227,7 @@ async def assert_current_sources(
                 KBSource.workspace_id == workspace_id,
                 KBSource.collection_id == collection_id,
             )
-            .with_for_update()
+            .with_for_update(read=serving)
             .execution_options(populate_existing=True)
         )
         valid = (
@@ -247,12 +247,21 @@ async def assert_current_sources(
 def registered_bundle_hash(bundle: VersionBundle, annotations: list[dict]) -> str:
     if not annotations:
         return bundle.bundle_sha256
+    from qnu.domains.knowledge.index.artifact_cache import (
+        get_validated_bundle_annotations,
+        set_validated_bundle_annotations,
+    )
+
+    computed = digest(
+        {"compiler_bundle_sha256": bundle.bundle_sha256, "retrieval_metadata": annotations}
+    )
+    if get_validated_bundle_annotations(id(bundle), bundle.bundle_sha256, computed):
+        return computed
     from qnu.domains.knowledge.metadata import validate_annotations
 
     validate_annotations(annotations, bundle.content, bundle.documents)
-    return digest(
-        {"compiler_bundle_sha256": bundle.bundle_sha256, "retrieval_metadata": annotations}
-    )
+    set_validated_bundle_annotations(id(bundle), bundle.bundle_sha256, computed)
+    return computed
 
 
 # Registration adds audit-only provenance; the compiler identity is every other key.

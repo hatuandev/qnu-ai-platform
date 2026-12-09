@@ -8,13 +8,14 @@ if TYPE_CHECKING:
     from qnu.domains.rag.answer.schemas import EvidenceSource, ModelAnswer
 
 VERSION = "qnu.rag.coverage/v2"
+MAX_REQUIREMENT_EVIDENCE_IDS = 200
 
 
 class Requirement(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    label: str = Field(min_length=1, max_length=500)
+    label: str = Field(min_length=1, max_length=1000)
     status: Literal["covered", "missing", "conflicting"]
-    evidence_ids: list[str] = Field(max_length=20)
+    evidence_ids: list[str] = Field(max_length=MAX_REQUIREMENT_EVIDENCE_IDS)
 
 
 class StructuralCoverage(BaseModel):
@@ -72,10 +73,19 @@ def plan_ready(plan: dict) -> bool:
     )
 
 
+def _used_evidence_ids(answer: "ModelAnswer") -> set[str]:
+    used = {eid for statement in answer.statements for eid in statement.evidence_ids}
+    for lookup in getattr(answer, "lookups", None) or ():
+        cell_id = getattr(lookup, "cell_id", "") or ""
+        if ":" in cell_id:
+            used.add(cell_id.split(":", 1)[0])
+    return used
+
+
 def referenced_ids(answer: "ModelAnswer", coverage: CoverageReport) -> set[str]:
     """Keep every public coverage witness in the revalidated response snapshot."""
     return (
-        {eid for statement in answer.statements for eid in statement.evidence_ids}
+        _used_evidence_ids(answer)
         | {eid for item in coverage.requirements for eid in item.evidence_ids}
         | {eid for group in coverage.structures for eid in group.uncovered_evidence_ids}
     )
@@ -85,7 +95,7 @@ def _requirements(
     answer: "ModelAnswer", sources: list["EvidenceSource"], issues: list[dict]
 ) -> list[Requirement]:
     allowed = {s.evidence_id for s in sources}
-    used = {eid for statement in answer.statements for eid in statement.evidence_ids}
+    used = _used_evidence_ids(answer)
     requirements = []
     for index, item in enumerate(answer.assessment):
         ids = list(dict.fromkeys(item.evidence_ids))
@@ -107,7 +117,7 @@ def _requirements(
 def _structures(
     answer: "ModelAnswer", sources: list["EvidenceSource"], context: dict
 ) -> list[StructuralCoverage]:
-    used = {eid for statement in answer.statements for eid in statement.evidence_ids}
+    used = _used_evidence_ids(answer)
     structures = []
     by_chunk = {s.chunk_id: s.evidence_id for s in sources}
     for group in context.get("structure", {}).get("groups", []):

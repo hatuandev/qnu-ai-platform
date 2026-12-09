@@ -52,7 +52,10 @@ function sourceLocation(source: AnswerSource): string | undefined {
 function sourceDocumentTitle(source: AnswerSource): string {
   const citations = asRecord(source.citations);
   if (citations) {
-    if (typeof citations.document_title === "string" && citations.document_title.trim()) {
+    if (
+      typeof citations.document_title === "string" &&
+      citations.document_title.trim()
+    ) {
       return citations.document_title.trim();
     }
     if (typeof citations.title === "string" && citations.title.trim()) {
@@ -78,7 +81,10 @@ function sourceFullText(source: AnswerSource): string {
 function sourceKindBadge(kind: string) {
   if (kind === "table") {
     return (
-      <Badge variant="outline" className="h-4 px-1.5 text-[10px] gap-1 font-medium border-primary/30 bg-primary/10 text-primary">
+      <Badge
+        variant="outline"
+        className="h-5 px-1.5 text-xs gap-1 font-medium border-primary/30 bg-primary/10 text-primary"
+      >
         <Table className="size-2.5" />
         <span>Bảng dữ liệu</span>
       </Badge>
@@ -86,14 +92,20 @@ function sourceKindBadge(kind: string) {
   }
   if (kind === "row_card") {
     return (
-      <Badge variant="outline" className="h-4 px-1.5 text-[10px] gap-1 font-medium border-teal-500/30 bg-teal-500/10 text-teal-700 dark:text-teal-300">
+      <Badge
+        variant="outline"
+        className="h-5 px-1.5 text-xs gap-1 font-medium border-teal-500/30 bg-teal-500/10 text-teal-700 dark:text-teal-300"
+      >
         <Layers className="size-2.5" />
         <span>Thẻ dòng dữ liệu</span>
       </Badge>
     );
   }
   return (
-    <Badge variant="outline" className="h-4 px-1.5 text-[10px] gap-1 font-medium text-muted-foreground">
+    <Badge
+      variant="outline"
+      className="h-5 px-1.5 text-xs gap-1 font-medium text-muted-foreground"
+    >
       <FileText className="size-2.5" />
       <span>Đoạn văn</span>
     </Badge>
@@ -115,7 +127,8 @@ export function EvidenceDrawer({
 
   useEffect(() => {
     if (!open) return;
-    const targetKey = selectedEvidenceId || (selectedIndex ? `index-${selectedIndex}` : null);
+    const targetKey =
+      selectedEvidenceId || (selectedIndex ? `index-${selectedIndex}` : null);
     if (!targetKey) return;
 
     const timer = setTimeout(() => {
@@ -178,11 +191,14 @@ export function EvidenceDrawer({
               <div>
                 <SheetTitle className="text-sm font-semibold flex items-center gap-2">
                   <span>Nguồn dẫn chứng & Đối soát</span>
-                  <Badge variant="secondary" className="h-4 px-1.5 text-[10px] font-mono">
+                  <Badge
+                    variant="secondary"
+                    className="h-5 px-1.5 text-xs font-mono"
+                  >
                     {sources.length} căn cứ
                   </Badge>
                 </SheetTitle>
-                <SheetDescription className="text-[11px] text-muted-foreground truncate max-w-[340px]">
+                <SheetDescription className="text-xs text-muted-foreground truncate max-w-[340px]">
                   {turnNo ? `Lượt hỏi ${turnNo}` : "Câu trả lời hiện tại"}
                   {question ? `: "${question}"` : ""}
                 </SheetDescription>
@@ -193,7 +209,7 @@ export function EvidenceDrawer({
                 variant="ghost"
                 size="sm"
                 onClick={handleCopyAll}
-                className="h-7 px-2 text-[11px] gap-1 text-muted-foreground hover:text-foreground cursor-pointer"
+                className="h-7 px-2 text-xs gap-1 text-muted-foreground hover:text-foreground cursor-pointer"
                 title="Sao chép toàn bộ căn cứ"
               >
                 {copiedAll ? (
@@ -211,18 +227,22 @@ export function EvidenceDrawer({
           {sources.length === 0 ? (
             <div className="flex flex-col items-center justify-center h-48 text-center text-muted-foreground space-y-2">
               <Quote className="size-8 stroke-1 text-muted-foreground/40" />
-              <p className="text-xs">Không có nguồn dẫn chứng nào được ghi nhận cho lượt hỏi này.</p>
+              <p className="text-xs">
+                Không có nguồn dẫn chứng nào được ghi nhận cho lượt hỏi này.
+              </p>
             </div>
           ) : (
             sources.map((source, index) => {
               const idx = index + 1;
               const isTarget =
-                (selectedEvidenceId && source.evidence_id === selectedEvidenceId) ||
+                (selectedEvidenceId &&
+                  source.evidence_id === selectedEvidenceId) ||
                 (selectedIndex && selectedIndex === idx);
               const docTitle = sourceDocumentTitle(source);
               const location = sourceLocation(source);
               const text = sourceFullText(source);
-              const isTable = source.kind === "table" || source.kind === "row_card";
+              const isTable =
+                source.kind === "table" || source.kind === "row_card";
 
               return (
                 <div
@@ -240,12 +260,15 @@ export function EvidenceDrawer({
                 >
                   <div className="flex items-start justify-between gap-2 border-b border-border/40 pb-2">
                     <div className="flex items-center gap-2 flex-wrap">
-                      <span className="inline-flex items-center justify-center font-mono text-[11px] font-bold text-primary bg-primary/10 px-2 py-0.5 rounded-md">
+                      <span className="inline-flex items-center justify-center font-mono text-xs font-bold text-primary bg-primary/10 px-2 py-0.5 rounded-md">
                         [{idx}]
                       </span>
                       {sourceKindBadge(source.kind)}
                       {location && (
-                        <span className="text-[11px] font-medium text-foreground/80 truncate max-w-[220px]" title={location}>
+                        <span
+                          className="text-xs font-medium text-foreground/80 truncate max-w-[220px]"
+                          title={location}
+                        >
                           {location}
                         </span>
                       )}
@@ -267,10 +290,13 @@ export function EvidenceDrawer({
                     </Button>
                   </div>
 
-                  <div className="text-[11px] space-y-1">
+                  <div className="text-xs space-y-1">
                     <div className="flex items-center gap-1.5 text-muted-foreground">
                       <FileText className="size-3 text-primary/70 shrink-0" />
-                      <span className="font-semibold text-foreground line-clamp-1" title={docTitle}>
+                      <span
+                        className="font-semibold text-foreground line-clamp-1"
+                        title={docTitle}
+                      >
                         {docTitle}
                       </span>
                     </div>
@@ -279,7 +305,7 @@ export function EvidenceDrawer({
                       className={cn(
                         "mt-1.5 p-2.5 rounded-lg border leading-relaxed select-text",
                         isTable
-                          ? "font-mono text-[10.5px] bg-muted/40 border-border/50 max-h-64 overflow-y-auto whitespace-pre-wrap"
+                          ? "font-mono text-xs bg-muted/40 border-border/50 max-h-64 overflow-y-auto whitespace-pre-wrap"
                           : "text-xs italic bg-muted/20 border-border/30 whitespace-pre-wrap text-foreground/90",
                       )}
                     >
@@ -287,8 +313,11 @@ export function EvidenceDrawer({
                     </div>
                   </div>
 
-                  <div className="flex items-center justify-between text-[10px] text-muted-foreground/75 pt-1">
-                    <span className="font-mono truncate max-w-[200px]" title={source.evidence_id}>
+                  <div className="flex items-center justify-between text-xs text-muted-foreground/75 pt-1">
+                    <span
+                      className="font-mono truncate max-w-[200px]"
+                      title={source.evidence_id}
+                    >
                       Mã căn cứ: {source.evidence_id.slice(0, 16)}...
                     </span>
                     {typeof source.score === "number" && (
@@ -303,8 +332,9 @@ export function EvidenceDrawer({
           )}
         </div>
 
-        <div className="p-3 border-t border-border/60 bg-muted/20 text-center text-[10px] text-muted-foreground shrink-0">
-          Căn cứ được đối chiếu nguyên văn từ bản xuất bản chính thức trong kho tri thức.
+        <div className="p-3 border-t border-border/60 bg-muted/20 text-center text-xs text-muted-foreground shrink-0">
+          Căn cứ được đối chiếu nguyên văn từ bản xuất bản chính thức trong kho
+          tri thức.
         </div>
       </SheetContent>
     </Sheet>

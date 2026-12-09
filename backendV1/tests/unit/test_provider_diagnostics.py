@@ -304,3 +304,90 @@ async def test_large_catalog_still_validates_every_row(tail):
     assert result.code == "provider_response_invalid"
     assert result.models == [] and result.model_metadata == []
     assert TARGET.api_key not in repr(result)
+
+
+async def test_cloudflare_moondream_ocr_diagnostic_passes_and_records_tokens():
+    cf_target = DiagnosticTarget(
+        "https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID}/ai/v1",
+        "@cf/moondream/moondream3.1-9B-A2B",
+        "openai_compatible",
+        10,
+        api_key="acc_cf:tok_cf_secret",
+    )
+    result, requests = await call(
+        "ocr",
+        {
+            "success": True,
+            "result": {
+                "result": {"answer": "QNU TEST 123", "finish_reason": "stop"},
+                "usage": {"total_tokens": 748},
+            },
+        },
+        target=cf_target,
+    )
+    assert result.outcome == "ok"
+    assert result.total_tokens == 748
+    assert str(requests[0].url) == (
+        "https://api.cloudflare.com/client/v4/accounts/acc_cf/ai/run/@cf/moondream/moondream3.1-9B-A2B"
+    )
+    assert requests[0].headers["authorization"] == "Bearer tok_cf_secret"
+    assert "tok_cf_secret" not in repr(result)
+
+
+async def test_cloudflare_rerank_diagnostic_routes_to_run_and_decodes_response():
+    cf_target = DiagnosticTarget(
+        "https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID}/ai/v1",
+        "@cf/baai/bge-reranker-base",
+        "openai_compatible",
+        10,
+        api_key="acc_cf:tok_cf_rerank",
+    )
+    result, requests = await call(
+        "rerank",
+        {
+            "success": True,
+            "result": {
+                "response": [{"id": 0, "score": 0.99}, {"id": 1, "score": 0.1}],
+                "meta": {"cost_metric_name_1": "input_tokens", "cost_metric_value_1": 18},
+            },
+        },
+        target=cf_target,
+    )
+    assert result.outcome == "ok"
+    assert result.total_tokens == 18
+    assert str(requests[0].url) == (
+        "https://api.cloudflare.com/client/v4/accounts/acc_cf/ai/run/@cf/baai/bge-reranker-base"
+    )
+    body = json.loads(requests[0].content)
+    assert body["contexts"] == [{"text": "QNU test"}, {"text": "Sample"}]
+    assert body["top_k"] == 2
+    assert "tok_cf_rerank" not in repr(result)
+
+
+async def test_gemini_discovery_strips_models_prefix():
+    gemini_target = DiagnosticTarget(
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        "",
+        "openai_compatible",
+        10,
+        api_key="AIza_secret_test",
+    )
+    result, _ = await call(
+        "discovery",
+        {
+            "object": "list",
+            "data": [
+                {"id": "models/gemini-3.1-flash-lite"},
+                {"id": "models/gemini-2.5-flash"},
+                {"id": "gemini-3.1-flash-lite"},
+            ],
+        },
+        target=gemini_target,
+    )
+    assert result.outcome == "ok"
+    assert result.models == ["gemini-2.5-flash", "gemini-3.1-flash-lite"]
+    assert [m.id for m in result.model_metadata] == [
+        "gemini-3.1-flash-lite",
+        "gemini-2.5-flash",
+    ]
+    assert "AIza_secret_test" not in repr(result)

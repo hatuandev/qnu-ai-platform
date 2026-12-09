@@ -254,6 +254,7 @@ async def test_spelling_reconcile_recovers_missing_passes():
                 batch_group_id="bg_123",
             )
         ],
+        [],
     ]
     db.scalars.return_value = scalars_mock
 
@@ -281,6 +282,78 @@ async def test_spelling_reconcile_recovers_missing_passes():
     assert call_p2.args[5] == 2  # pass_number = 2
     assert call_p2.args[6] == "pass1_run_id"  # parent_run_id
     assert call_p2.args[7] == "bg_123"  # batch_group_id
+
+
+@pytest.mark.asyncio
+async def test_spelling_reconcile_recovers_stale_running_force_rerun():
+    """Reconcile recovers stale 'running' document runs (including force Pass 2) past expires_at."""
+    from datetime import timedelta
+
+    from qnu.workers.tasks import ocr
+
+    db = AsyncMock()
+    container = SimpleNamespace(job_queue=AsyncMock())
+    container.job_queue.enqueue.return_value = True
+
+    stale_parent = SpellingRun(
+        id="spl_stale_p2",
+        run_id="ocr_force_363",
+        version=0,
+        pass_number=2,
+        total_passes=2,
+        parent_run_id="spl_p1_done",
+        batch_group_id="spl_p1_done",
+        canonical_sha256="hash_363",
+        status="running",
+        idempotency_key="auto:spl:document:ocr_force_363:0:p2:v10:force:spl_old:re_1",
+        trace={"automatic_document": False},
+        expires_at=datetime.now(UTC) - timedelta(minutes=5),
+    )
+    stuck_child = SpellingRun(
+        id="spl_child_stuck",
+        run_id="ocr_force_363",
+        version=0,
+        pass_number=2,
+        total_passes=2,
+        usage_id="use_stuck_1",
+        status="running",
+        trace={"automatic_parent": "spl_stale_p2"},
+    )
+
+    scalars_mock = MagicMock()
+    scalars_mock.all.side_effect = [
+        [],  # 1. pass1_missing
+        [],  # 2. pass_completed
+        [stale_parent],  # 3. stale_parents
+        [stuck_child],  # 4. stuck_children
+    ]
+    db.scalars.return_value = scalars_mock
+
+    with (
+        patch("qnu.workers.tasks.ocr.AsyncSessionFactory") as session_maker,
+        patch("qnu.workers.tasks.ocr.usage_service.settle", AsyncMock()) as settle_mock,
+    ):
+        session_maker.return_value.__aenter__.return_value = db
+        requeued = await ocr.spelling_reconcile({"container": container})
+
+    assert requeued == 1
+    assert stale_parent.status == "uncertain"
+    assert stale_parent.error_code == "ocr_spelling_interrupted"
+    assert stuck_child.status == "uncertain"
+    settle_mock.assert_awaited_once_with(db, "use_stuck_1", total_tokens=None, failed=True)
+    db.commit.assert_awaited_once()
+    call = container.job_queue.enqueue.call_args
+    assert call.args == (
+        "spelling_check_job",
+        "ocr_force_363",
+        0,
+        True,
+        False,
+        2,
+        "spl_p1_done",
+        "spl_p1_done",
+    )
+    assert ":p2:recover-stale:" in call.kwargs["job_id"]
 
 
 @pytest.mark.asyncio
@@ -485,13 +558,14 @@ async def test_automatic_review_document_uses_document_group_models():
         patch("qnu.domains.ocr.review.service.authorize", return_value=None),
         patch("qnu.domains.ocr.review.service.load_review", return_value=(doc, {"pages": [{"page_number": 1, "blocks": [{"evidence_id": "ev_01", "type": "paragraph", "text": "abc", "bbox": {}}]}]})),
         patch("qnu.domains.ocr.review.automatic.resolve_revision_scope", return_value=SimpleNamespace(extension=".pdf")),
+        patch("qnu.domains.ocr.review.service.document_metadata", return_value={"source_title": "Quy chế đào tạo"}),
         patch("qnu.domains.ocr.review.defaults.read", return_value=defaults.SpellingDefaults(ocr=True, pdf_text=True, word_text=True, total_passes=2)),
         patch("qnu.domains.ocr.review.automatic.resolve_document_group", return_value=mock_group),
         patch("qnu.domains.ocr.review.automatic.prepare_chat_limits", return_value=(mock_runtime, mock_budget)) as prep_mock,
         patch("qnu.domains.ocr.review.automatic._resume_results", return_value=[]),
         patch("qnu.domains.ocr.review.detection.check_running", return_value=SpellingRun(id="spl_new", canonical_sha256="hash_doc", trace={})),
         patch("qnu.domains.ocr.review.automatic._aggregate", return_value=None),
-        patch("qnu.domains.ocr.review.automatic._review_batches", return_value=("completed", "spl_new")),
+        patch("qnu.domains.ocr.review.automatic._review_batches", return_value=("completed", "spl_new")) as review_mock,
     ):
         status, check_id = await automatic.review_document(
             db,
@@ -510,6 +584,7 @@ async def test_automatic_review_document_uses_document_group_models():
     # Proves document_processing model was pinned instead of chat default
     prep_mock.assert_called_once()
     assert prep_mock.call_args.kwargs["provider_id"] == "doc_model_custom"
+    assert review_mock.call_args.kwargs["document_metadata"] == {"source_title": "Quy chế đào tạo"}
 
 
 @pytest.mark.asyncio
@@ -712,5 +787,872 @@ async def test_settings_spelling_endpoint_read_and_save():
         saved = await defaults_router.update_defaults(req, db)
         assert saved.total_passes == 4
         assert saved.pdf_text is True
+
+
+@pytest.mark.asyncio
+async def test_rerun_checks_force_queues_fresh_job_even_when_completed():
+    """force=True bypasses terminal completed cache and enqueues a new forced spelling job."""
+    from qnu.domains.ocr.review import router
+    from qnu.domains.ocr.review.schemas import RerunReviewRequest
+
+    db = AsyncMock()
+    run = SimpleNamespace(
+        id="ocr_1",
+        workspace_id="ws_1",
+        collection_id="col_1",
+        source_id="src_1",
+        revision_id="rev_1",
+    )
+    actor = AuthActor(
+        actor_type="user",
+        actor_id="user_1",
+        username="test_user",
+        system_role="admin",
+        permissions=frozenset(),
+        active_role="admin",
+    )
+    existing_completed = SimpleNamespace(
+        id="spl_old",
+        status="completed",
+        scope="full",
+    )
+    job_queue = AsyncMock()
+
+    with (
+        patch("qnu.domains.ocr.review.service.authorize", return_value=None),
+        patch("qnu.domains.ocr.review.service.version_row", return_value=None),
+        patch("qnu.domains.ocr.review.detection.list_checks", return_value=[existing_completed]),
+    ):
+        non_forced = await router.rerun_checks(
+            RerunReviewRequest(version=0, retry=True, force=False),
+            run=run,
+            db=db,
+            actor=actor,
+            job_queue=job_queue,
+        )
+        assert non_forced.status == "completed"
+        job_queue.enqueue.assert_not_called()
+
+        forced = await router.rerun_checks(
+            RerunReviewRequest(version=0, retry=False, force=True),
+            run=run,
+            db=db,
+            actor=actor,
+            job_queue=job_queue,
+        )
+        assert forced.status == "queued"
+        job_queue.enqueue.assert_awaited_once()
+        call = job_queue.enqueue.call_args
+        assert call.args[0] == "spelling_check_job"
+        assert call.args[1] == "ocr_1"
+        assert call.args[2] == 0
+        assert call.args[-1] is True
+        assert ":force:" in call.kwargs["job_id"]
+
+
+@pytest.mark.asyncio
+async def test_multi_pass_aggregate_drops_overlapping_suggestions():
+    """Pass 2 aggregate drops Pass 2 suggestions and withheld items that overlap Pass 1 spans."""
+    db = AsyncMock()
+    parent_pass1 = SpellingRun(
+        id="pass1_overlap",
+        canonical_sha256="hash_ov",
+        suggestions=[
+            {
+                "evidence_id": "ev_p001_b008",
+                "start": 60,
+                "end": 63,
+                "original": "bồi",
+                "replacement": "bởi",
+                "reason": "Sai chính tả",
+                "pass_number": 1,
+            }
+        ],
+    )
+    db.get.return_value = parent_pass1
+    current_pass2 = SpellingRun(
+        id="pass2_overlap",
+        pass_number=2,
+        parent_run_id="pass1_overlap",
+        canonical_sha256="hash_ov",
+        checked_evidence_ids=[],
+        suggestions=[],
+        trace={},
+    )
+    now = datetime.now(UTC)
+    raw_results = [
+        DetectionResponse(
+            id="det_ov",
+            status="completed",
+            version=0,
+            canonical_sha256="hash_ov",
+            checked_evidence_ids=["ev_p001_b008"],
+            suggestions=[
+                Suggestion(
+                    evidence_id="ev_p001_b008",
+                    start=60,
+                    end=68,
+                    original="bồi Luật",
+                    replacement="bởi Luật",
+                    reason="Ngữ cảnh",
+                ),
+                Suggestion(
+                    evidence_id="ev_p001_b008",
+                    start=75,
+                    end=80,
+                    original="giang",
+                    replacement="giảng",
+                    reason="Dấu thanh",
+                ),
+            ],
+            withheld_suggestions=[
+                Suggestion(
+                    evidence_id="ev_p001_b008",
+                    start=60,
+                    end=63,
+                    original="bồi",
+                    replacement="bởi",
+                    reason="Cần dò",
+                    review_reason="source_image_required",
+                ),
+            ],
+            rejected_suggestions=[],
+            error_code=None,
+            usage_id=None,
+            created_at=now,
+        )
+    ]
+
+    with patch("qnu.domains.ocr.review.detection.ignored_suggestions", return_value={}):
+        await automatic._aggregate(db, current_pass2, raw_results, {"ev_p001_b008": 0})
+
+    spans = [(s["start"], s["end"]) for s in current_pass2.suggestions]
+    assert spans == [(60, 63), (75, 80)]
+    assert current_pass2.trace["withheld_suggestions"] == []
+    overlap_rejects = [
+        r for r in current_pass2.trace["rejected_suggestions"] if r["reason"] == "overlap"
+    ]
+    assert len(overlap_rejects) == 2
+
+
+@pytest.mark.asyncio
+async def test_legacy_stored_overlap_filtered_on_read_and_approval():
+    """Already-stored overlapping suggestions in DB are pruned symmetrically on read and approval."""
+    from qnu.domains.ocr.review import service
+    from qnu.domains.ocr.review.schemas import SpellingEdit, TextChange
+
+    now = datetime.now(UTC)
+    legacy_run = SpellingRun(
+        id="spl_legacy",
+        run_id="ocr_legacy",
+        workspace_id="ws_1",
+        collection_id="col_1",
+        created_by="user_1",
+        idempotency_key="k",
+        request_hash="h",
+        status="completed",
+        version=0,
+        canonical_sha256="hash_leg",
+        pass_number=2,
+        total_passes=2,
+        pass_name="context_terminology",
+        parent_run_id="spl_p1",
+        checked_evidence_ids=["ev_p001_b008"],
+        suggestions=[
+            {
+                "evidence_id": "ev_p001_b008",
+                "start": 60,
+                "end": 63,
+                "original": "bồi",
+                "replacement": "bởi",
+                "reason": "Sai chính tả",
+                "pass_number": 1,
+            },
+            {
+                "evidence_id": "ev_p001_b008",
+                "start": 60,
+                "end": 68,
+                "original": "bồi Luật",
+                "replacement": "bởi Luật",
+                "reason": "Ngữ cảnh",
+                "pass_number": 2,
+            },
+        ],
+        trace={"withheld_suggestions": [], "rejected_suggestions": []},
+        created_at=now,
+        expires_at=now,
+    )
+
+    resp = detection.detection_response(legacy_run, ignored=[])
+    assert [(s.start, s.end) for s in resp.suggestions] == [(60, 63)]
+
+    db = AsyncMock()
+    scalars_res = MagicMock()
+    scalars_res.all.return_value = []
+    db.scalars.return_value = scalars_res
+
+    before_text = "x" * 60 + "bồi Luật giáo dục"
+    after_text = "x" * 60 + "bởi Luật giáo dục"
+    await service.require_all_handled(
+        db,
+        legacy_run,
+        [
+            TextChange(
+                evidence_id="ev_p001_b008",
+                before=before_text,
+                after=after_text,
+                spelling_edits=[SpellingEdit(start=60, end=63, replacement="bởi")],
+            )
+        ],
+    )
+
+
+@pytest.mark.asyncio
+async def test_status_summary_clears_pending_count_when_reviewed():
+    """Once a spelling check is approved, status_summary reports pending_count=0."""
+    db = AsyncMock()
+    exec_result = MagicMock()
+    now = datetime.now(UTC)
+    exec_result.one_or_none.return_value = SimpleNamespace(
+        status="completed",
+        running=False,
+        reviewed_at=now,
+        checked_evidence_ids=["ev_1", "ev_2"],
+        total_evidence_count=2,
+        scope="full",
+        ignored_count=1,
+        suggestions=99,
+        pass_number=2,
+        total_passes=2,
+        pass_name="context_terminology",
+    )
+    db.execute.return_value = exec_result
+
+    run = SimpleNamespace(
+        id="ocr_1",
+        workspace_id="ws_1",
+        collection_id="col_1",
+        status="completed",
+        finished_at=now,
+    )
+    summary = await detection.status_summary(db, run, version=1)
+    assert summary.check is not None
+    assert summary.check.reviewed_at == now
+    assert summary.check.pending_count == 0
+    assert summary.check.ignored_count == 1
+
+
+@pytest.mark.asyncio
+async def test_legacy_clamped_span_end_normalized_on_read_and_approval():
+    """Legacy stored spans with end > len(text) are clamped to start + len(original) cleanly."""
+    from qnu.domains.ocr.review import service
+    from qnu.domains.ocr.review.schemas import SpellingEdit, TextChange
+
+    now = datetime.now(UTC)
+    legacy_run = SpellingRun(
+        id="spl_clamped",
+        run_id="ocr_clamped",
+        workspace_id="ws_1",
+        collection_id="col_1",
+        created_by="user_1",
+        idempotency_key="k",
+        request_hash="h",
+        status="completed",
+        version=0,
+        canonical_sha256="hash_clamp",
+        pass_number=2,
+        total_passes=2,
+        pass_name="context_terminology",
+        parent_run_id="spl_p1",
+        checked_evidence_ids=["ev_p001_b006"],
+        suggestions=[
+            {
+                "evidence_id": "ev_p001_b006",
+                "start": 0,
+                "end": 11,
+                "original": "QUYÊT ĐỊNH",
+                "replacement": "QUYẾT ĐỊNH",
+                "reason": "Lỗi dấu",
+                "pass_number": 1,
+            }
+        ],
+        trace={"withheld_suggestions": [], "rejected_suggestions": []},
+        created_at=now,
+        expires_at=now,
+    )
+
+    resp = detection.detection_response(legacy_run, ignored=[])
+    assert [(s.start, s.end) for s in resp.suggestions] == [(0, 10)]
+
+    db = AsyncMock()
+    scalars_res = MagicMock()
+    scalars_res.all.return_value = []
+    db.scalars.return_value = scalars_res
+
+    await service.require_all_handled(
+        db,
+        legacy_run,
+        [
+            TextChange(
+                evidence_id="ev_p001_b006",
+                before="QUYÊT ĐỊNH",
+                after="QUYẾT ĐỊNH",
+                spelling_edits=[SpellingEdit(start=0, end=10, replacement="QUYẾT ĐỊNH")],
+            )
+        ],
+    )
+
+
+@pytest.mark.asyncio
+async def test_explicit_edit_can_supersede_prior_ignored_disposition():
+    """Applying or hand-editing a previously ignored suggestion validates cleanly and reports superseded spans."""
+    from qnu.domains.ocr.review import service
+    from qnu.domains.ocr.review.schemas import SpellingEdit, TextChange
+
+    now = datetime.now(UTC)
+    run = SpellingRun(
+        id="spl_sup",
+        run_id="ocr_sup",
+        workspace_id="ws_1",
+        collection_id="col_1",
+        created_by="user_1",
+        idempotency_key="k",
+        request_hash="h",
+        status="completed",
+        version=0,
+        canonical_sha256="hash_sup",
+        pass_number=2,
+        total_passes=2,
+        pass_name="context_terminology",
+        parent_run_id="spl_p1",
+        checked_evidence_ids=["ev_1"],
+        suggestions=[
+            {
+                "evidence_id": "ev_1",
+                "start": 0,
+                "end": 10,
+                "original": "biên bản h",
+                "replacement": "biên bản họp",
+                "reason": "Lỗi chính tả",
+                "pass_number": 1,
+            }
+        ],
+        trace={"withheld_suggestions": [], "rejected_suggestions": []},
+        created_at=now,
+        expires_at=now,
+    )
+
+    db = AsyncMock()
+    scalars_res = MagicMock()
+    scalars_res.all.return_value = [
+        SpellingDisposition(
+            id="ign_1",
+            check_id="spl_sup",
+            evidence_id="ev_1",
+            span_start=0,
+            span_end=10,
+        )
+    ]
+    db.scalars.return_value = scalars_res
+
+    superseded = await service.require_all_handled(
+        db,
+        run,
+        [
+            TextChange(
+                evidence_id="ev_1",
+                before="biên bản h",
+                after="biên bản họ",
+                spelling_edits=[SpellingEdit(start=0, end=10, replacement="biên bản họ")],
+            )
+        ],
+    )
+    assert superseded == {("ev_1", 0, 10)}
+
+
+def test_spelling_defaults_normalizes_domain_glossary():
+    policy = defaults.SpellingDefaults(
+        domain_glossary=["  ĐHQN ", "qnu", "ĐHQN", "Trường  Đại học   Quy Nhơn", "", "   "]
+    )
+    assert policy.domain_glossary == ["ĐHQN", "qnu", "Trường Đại học Quy Nhơn"]
+
+
+@pytest.mark.asyncio
+async def test_spelling_check_job_forwards_retry_when_chaining_to_pass_2():
+    from qnu.workers.tasks import ocr
+
+    container = MagicMock()
+    container.blob_store = AsyncMock()
+    container.chat_model = MagicMock()
+    container.ocr_engine = None
+    container.job_queue = MagicMock()
+    container.job_queue.enqueue = AsyncMock()
+
+    db = AsyncMock()
+    db.get = AsyncMock(
+        return_value=SimpleNamespace(
+            id="ocr_run_retry",
+            status="completed",
+            requested_by="user_1",
+        )
+    )
+    context = {"container": container}
+    with (
+        patch("qnu.workers.tasks.ocr.AsyncSessionFactory") as session_maker,
+        patch("qnu.workers.tasks.ocr.defaults.read", AsyncMock(return_value=SimpleNamespace(total_passes=2))),
+        patch("qnu.workers.tasks.ocr.review_document", AsyncMock(return_value=("completed", "spl_p1"))),
+    ):
+        session_maker.return_value.__aenter__.return_value = db
+        status = await ocr.spelling_check_job(
+            context,
+            "ocr_run_retry",
+            0,
+            True,
+            True,
+            1,
+        )
+
+    assert status == "completed"
+    container.job_queue.enqueue.assert_awaited_once()
+    call = container.job_queue.enqueue.call_args
+    assert call.args[0] == "spelling_check_job"
+    assert call.args[3] is True  # retry forwarded
+    assert ":p2:retry:" in call.kwargs["job_id"]
+
+
+@pytest.mark.asyncio
+async def test_list_checks_orders_newest_created_at_before_older_higher_pass():
+    from qnu.domains.ocr.review import detection
+
+    executed_queries = []
+    db = AsyncMock()
+
+    async def _scalars(query):
+        executed_queries.append(str(query))
+        result = MagicMock()
+        result.all.return_value = []
+        return result
+
+    db.scalars = _scalars
+    run = SimpleNamespace(id="ocr_order", workspace_id="ws_1", collection_id="col_1")
+    with (
+        patch("qnu.domains.ocr.review.detection.ignored_suggestions", AsyncMock(return_value={})),
+        patch("qnu.domains.ocr.review.detection.reviews_for", AsyncMock(return_value={})),
+    ):
+        await detection.list_checks(db, run, 0)
+
+    sql = executed_queries[0]
+    created_pos = sql.index("ocr_spelling_runs.created_at DESC")
+    pass_pos = sql.index("ocr_spelling_runs.pass_number DESC")
+    assert created_pos < pass_pos
+
+
+@pytest.mark.asyncio
+async def test_spelling_check_job_chains_pass_2_for_manual_full_review():
+    from qnu.workers.tasks import ocr
+
+    container = MagicMock()
+    container.blob_store = AsyncMock()
+    container.chat_model = MagicMock()
+    container.ocr_engine = None
+    container.job_queue = MagicMock()
+    container.job_queue.enqueue = AsyncMock()
+
+    db = AsyncMock()
+    db.get = AsyncMock(
+        return_value=SimpleNamespace(
+            id="ocr_manual_full",
+            status="completed",
+            requested_by="user_1",
+        )
+    )
+    context = {"container": container}
+    with (
+        patch("qnu.workers.tasks.ocr.AsyncSessionFactory") as session_maker,
+        patch("qnu.workers.tasks.ocr.defaults.read", AsyncMock(return_value=SimpleNamespace(total_passes=2))),
+        patch("qnu.workers.tasks.ocr.review_document", AsyncMock(return_value=("completed", "spl_p1_full"))),
+    ):
+        session_maker.return_value.__aenter__.return_value = db
+        status = await ocr.spelling_check_job(
+            context,
+            "ocr_manual_full",
+            0,
+            False,
+            False,
+            1,
+        )
+
+    assert status == "completed"
+    container.job_queue.enqueue.assert_awaited_once()
+    call = container.job_queue.enqueue.call_args
+    assert call.args[0] == "spelling_check_job"
+    assert call.args[4] is False  # automatic stays False for manual full review
+    assert call.args[5] == 2  # pass_number = 2
+    assert call.kwargs["job_id"] == "qnu:v1:spelling:ocr_manual_full:0:p2:full:spl_p1_full"
+
+
+@pytest.mark.asyncio
+async def test_rerun_checks_upgrades_selected_scope_with_manual_full_job():
+    from qnu.domains.ocr.review import router
+    from qnu.domains.ocr.review.schemas import RerunReviewRequest
+
+    run = SimpleNamespace(id="ocr_sel", workspace_id="ws_1", collection_id="col_1")
+    selected_check = SimpleNamespace(id="spl_sel_1", scope="selected", status="completed")
+    job_queue = MagicMock()
+    job_queue.enqueue = AsyncMock()
+
+    with (
+        patch("qnu.domains.ocr.review.router.service.authorize", AsyncMock()),
+        patch("qnu.domains.ocr.review.router.service.version_row", AsyncMock()),
+        patch("qnu.domains.ocr.review.router.detection.list_checks", AsyncMock(return_value=[selected_check])),
+    ):
+        res = await router.rerun_checks(
+            body=RerunReviewRequest(version=0, retry=False, force=False),
+            run=run,
+            db=AsyncMock(),
+            actor=MagicMock(),
+            job_queue=job_queue,
+        )
+
+    assert res.status == "queued"
+    job_queue.enqueue.assert_awaited_once_with(
+        "spelling_check_job",
+        "ocr_sel",
+        0,
+        False,
+        job_id="qnu:v1:spelling:ocr_sel:0:full:spl_sel_1",
+    )
+
+    job_queue.enqueue.reset_mock()
+    with (
+        patch("qnu.domains.ocr.review.router.service.authorize", AsyncMock()),
+        patch("qnu.domains.ocr.review.router.service.version_row", AsyncMock()),
+        patch("qnu.domains.ocr.review.router.detection.list_checks", AsyncMock(return_value=[selected_check])),
+    ):
+        res_force = await router.rerun_checks(
+            body=RerunReviewRequest(version=0, retry=False, force=True),
+            run=run,
+            db=AsyncMock(),
+            actor=MagicMock(),
+            job_queue=job_queue,
+        )
+
+    assert res_force.status == "queued"
+    call = job_queue.enqueue.call_args
+    assert call.args == ("spelling_check_job", "ocr_sel", 0, False, False, 1, None, None, True)
+    assert call.kwargs["job_id"].startswith("qnu:v1:spelling:ocr_sel:0:force:")
+
+
+def test_spelling_edit_allows_deleting_ocr_garbage_block():
+    from qnu.domains.ocr.artifacts.canonical import render_markdown
+    from qnu.domains.ocr.review import service, text
+    from qnu.domains.ocr.review.schemas import SpellingEdit, Suggestion, TextChange
+    from qnu.platform.errors import Conflict
+
+    doc = {
+        "identity": {"source_sha256": "abc", "run_id": "ocr_1", "generation": 1},
+        "processing": {},
+        "pages": [
+            {
+                "page_number": 15,
+                "status": "completed",
+                "blocks": [
+                    {
+                        "evidence_id": "ev_p015_b010",
+                        "type": "paragraph",
+                        "text": "虎",
+                        "bbox": {},
+                    }
+                ],
+            }
+        ],
+    }
+    suggestion = Suggestion(
+        evidence_id="ev_p015_b010",
+        start=0,
+        end=1,
+        original="虎",
+        replacement="đ",
+        reason="Lỗi OCR từ nét chữ ký nháy",
+    )
+    delete_change = TextChange(
+        evidence_id="ev_p015_b010",
+        before="虎",
+        after="",
+        spelling_edits=[SpellingEdit(start=0, end=1, replacement="")],
+    )
+    resolved = service._replay_spelling_edits(
+        delete_change,
+        delete_change.spelling_edits,
+        {(0, 1): suggestion},
+    )
+    assert resolved == {(0, 1)}
+
+    # Whitespace-only replacement is still rejected
+    whitespace_change = TextChange(
+        evidence_id="ev_p015_b010",
+        before="虎",
+        after="  ",
+        spelling_edits=[SpellingEdit(start=0, end=1, replacement="  ")],
+    )
+    assert (
+        service._replay_spelling_edits(
+            whitespace_change,
+            whitespace_change.spelling_edits,
+            {(0, 1): suggestion},
+        )
+        is None
+    )
+
+    revised = text.apply_changes(doc, [delete_change])
+    assert revised["pages"][0]["blocks"][0]["text"] == ""
+    md = render_markdown(revised)
+    assert "虎" not in md
+
+    # Free-form edit without spelling_edits still blocks blanking out a paragraph
+    free_blank = TextChange(evidence_id="ev_p015_b010", before="虎", after="")
+    with pytest.raises(Conflict) as exc_info:
+        text.apply_changes(doc, [free_blank])
+    assert exc_info.value.code == "ocr_text_empty"
+
+
+def test_allow_delete_clears_garbage_block_and_source_copy_skips_it():
+    from qnu.domains.knowledge.compilation.source_first import build_source_draft
+    from qnu.domains.ocr.review import text
+    from qnu.domains.ocr.review.schemas import TextChange
+    from qnu.platform.errors import Conflict
+
+    bbox = {"x0": 0.1, "y0": 0.1, "x1": 0.5, "y1": 0.2, "units": "normalized_0_1"}
+    doc = {
+        "identity": {
+            "run_id": "ocr_685",
+            "generation": 1,
+            "source_id": "src_685",
+            "revision_id": "rev_685",
+            "revision_no": 1,
+            "source_sha256": "a" * 64,
+            "file_name": "685.pdf",
+        },
+        "evidence": {
+            "p1_b1": {"page": 1, "kind": "paragraph", "bbox": bbox},
+            "p1_b2": {"page": 1, "kind": "paragraph", "bbox": bbox},
+        },
+        "pages": [
+            {
+                "page_number": 1,
+                "status": "ok",
+                "blocks": [
+                    {
+                        "evidence_id": "p1_b1",
+                        "type": "paragraph",
+                        "text": "ĐẾN Số: 685 Ngày: 08/4/2026",
+                        "bbox": bbox,
+                        "requires_review": True,
+                    },
+                    {
+                        "evidence_id": "p1_b2",
+                        "type": "paragraph",
+                        "text": "Quy định về kiểm định chất lượng cơ sở giáo dục đại học.",
+                        "bbox": bbox,
+                    },
+                ],
+            }
+        ],
+    }
+
+    # Explicit allow_delete removes stamp garbage and clears requires_review
+    revised = text.apply_changes(
+        doc,
+        [
+            TextChange(
+                evidence_id="p1_b1",
+                before="ĐẾN Số: 685 Ngày: 08/4/2026",
+                after="",
+                allow_delete=True,
+            )
+        ],
+    )
+    assert doc["pages"][0]["blocks"][0]["text"] == "ĐẾN Số: 685 Ngày: 08/4/2026"
+    assert revised["pages"][0]["blocks"][0]["text"] == ""
+    assert revised["pages"][0]["blocks"][0]["requires_review"] is False
+
+    # Whitespace-only even with allow_delete=True is still rejected
+    with pytest.raises(Conflict) as exc_info:
+        text.apply_changes(
+            doc,
+            [
+                TextChange(
+                    evidence_id="p1_b1",
+                    before="ĐẾN Số: 685 Ngày: 08/4/2026",
+                    after="   ",
+                    allow_delete=True,
+                )
+            ],
+        )
+    assert exc_info.value.code == "ocr_text_empty"
+
+    # Packaging into source_copy draft cleanly skips the deleted stamp with no bogus warning
+    wrapped = [
+        {
+            "ocr_run_id": "ocr_685",
+            "canonical_sha256": "b" * 64,
+            "manifest_sha256": "c" * 64,
+            "identity": revised["identity"],
+            "evidence": revised["evidence"],
+            "pages": revised["pages"],
+        }
+    ]
+    draft = build_source_draft("685", wrapped, "cmp_test_1")
+    all_texts = [p["text"] for s in draft["sections"] for p in s["paragraphs"]]
+    assert all("ĐẾN Số: 685" not in t for t in all_texts)
+    assert any("Quy định về kiểm định" in t for t in all_texts)
+    assert not any(s["heading"] == "Giới hạn dữ liệu trích xuất" for s in draft["sections"])
+
+
+def test_foreign_cjk_detector_flags_stray_ocr_glitches_and_skips_chinese_docs():
+    from qnu.domains.ocr.review.preflight import (
+        build_foreign_cjk_withheld_suggestions,
+        build_preflight_hints,
+        find_foreign_cjk_spans,
+    )
+    from qnu.domains.ocr.review.schemas import TextUnit
+
+    vi_units = [
+        TextUnit(
+            evidence_id="ev_1",
+            page=1,
+            kind="text",
+            text="Hướng dẫn nhập học trực tuyến Trường Đại học Quy Nhơn năm 2026 dành cho tân sinh viên.",
+            original_text="Hướng dẫn nhập học trực tuyến Trường Đại học Quy Nhơn năm 2026 dành cho tân sinh viên.",
+            bbox={},
+        ),
+        TextUnit(
+            evidence_id="ev_2",
+            page=2,
+            kind="text",
+            text="Bước 2: Chọn hình thức thanh toán 三 trên giao diện cổng thanh toán trực tuyến.",
+            original_text="Bước 2: Chọn hình thức thanh toán 三 trên giao diện cổng thanh toán trực tuyến.",
+            bbox={},
+        ),
+        TextUnit(
+            evidence_id="ev_3",
+            page=3,
+            kind="text",
+            text="汉语水平考试 (Chứng chỉ năng lực Hán ngữ quốc tế)",
+            original_text="汉语水平考试 (Chứng chỉ năng lực Hán ngữ quốc tế)",
+            bbox={},
+        ),
+    ]
+
+    # Stray '三' in ev_2 is detected; legitimate >=4-char Chinese heading in ev_3 is NOT flagged.
+    spans = find_foreign_cjk_spans(vi_units)
+    assert list(spans.keys()) == ["ev_2"]
+    assert spans["ev_2"][0][2] == "三"
+
+    # build_preflight_hints surfaces the stray CJK hint for the spelling LLM.
+    hints = build_preflight_hints(vi_units)
+    assert any(h["suspect"] == "三" for h in hints.get("ev_2", []))
+
+    # Uncovered stray CJK is escalated to Cần dò (source_image_required) so Vision verifies it.
+    withheld = build_foreign_cjk_withheld_suggestions(vi_units, [], [], pass_number=2)
+    assert len(withheld) == 1
+    assert withheld[0]["evidence_id"] == "ev_2"
+    assert withheld[0]["original"] == "三"
+    assert withheld[0]["review_reason"] == "source_image_required"
+    assert withheld[0]["pass_number"] == 2
+
+    # If LLM already proposed a fix overlapping that span, do NOT duplicate into Cần dò.
+    start, end, _ = spans["ev_2"][0]
+    already_covered = [{"evidence_id": "ev_2", "start": start, "end": end}]
+    assert build_foreign_cjk_withheld_suggestions(vi_units, already_covered, []) == []
+    assert build_foreign_cjk_withheld_suggestions(
+        vi_units, [], [], ignored_spans={("ev_2", start, end)}
+    ) == []
+
+    # A genuine Chinese-language document (high CJK ratio) must NOT trigger false positives.
+    zh_units = [
+        TextUnit(
+            evidence_id="zh_1",
+            page=1,
+            kind="text",
+            text="规仁大学汉语国际教育专业招生简章 2026年课程设置与学费说明。",
+            original_text="规仁大学汉语国际教育专业招生简章 2026年课程设置与学费说明。",
+            bbox={},
+        ),
+        TextUnit(
+            evidence_id="zh_2",
+            page=1,
+            kind="text",
+            text="Trường Đại học Quy Nhơn - Khoa Ngoại ngữ.",
+            original_text="Trường Đại học Quy Nhơn - Khoa Ngoại ngữ.",
+            bbox={},
+        ),
+    ]
+    assert find_foreign_cjk_spans(zh_units) == {}
+    assert build_foreign_cjk_withheld_suggestions(zh_units, [], []) == []
+
+
+def test_foreign_cjk_detector_catches_isolated_hallucinated_chinese_sentence_in_vietnamese_doc():
+    from qnu.domains.ocr.review.preflight import (
+        build_foreign_cjk_withheld_suggestions,
+        find_foreign_cjk_spans,
+    )
+    from qnu.domains.ocr.review.schemas import TextUnit
+
+    vi_filler = (
+        "Trường Đại học Quy Nhơn ban hành quy chế đào tạo đại học chính quy theo hệ thống tín chỉ "
+        "áp dụng cho toàn bộ sinh viên các khóa tuyển sinh đại học và sau đại học tại cơ sở chính. "
+    ) * 8
+    units = [
+        TextUnit(
+            evidence_id="ev_vi_1",
+            page=1,
+            kind="text",
+            text=vi_filler,
+            original_text=vi_filler,
+            bbox={},
+        ),
+        TextUnit(
+            evidence_id="ev_cjk_hallucination",
+            page=11,
+            kind="text",
+            text="2. 本次发行的募集资金总额为人民币1,000万元，扣除发行费用后，公司以自有资金进行现金管理。",
+            original_text="2. 本次发行的募集资金总额为人民币1,000万元，扣除发行费用后，公司以自有资金进行现金管理。",
+            bbox={},
+        ),
+        TextUnit(
+            evidence_id="ev_bilingual",
+            page=12,
+            kind="text",
+            text="汉语水平考试 (Chứng chỉ năng lực Hán ngữ quốc tế)",
+            original_text="汉语水平考试 (Chứng chỉ năng lực Hán ngữ quốc tế)",
+            bbox={},
+        ),
+        TextUnit(
+            evidence_id="ev_lone_mu",
+            page=68,
+            kind="text",
+            text="μ",
+            original_text="μ",
+            bbox={},
+        ),
+        TextUnit(
+            evidence_id="ev_formula_mu",
+            page=69,
+            kind="text",
+            text="Kích thước mẫu đo là 10 μm theo tiêu chuẩn.",
+            original_text="Kích thước mẫu đo là 10 μm theo tiêu chuẩn.",
+            bbox={},
+        ),
+    ]
+    spans = find_foreign_cjk_spans(units)
+    assert list(spans.keys()) == ["ev_cjk_hallucination", "ev_lone_mu"]
+    assert spans["ev_cjk_hallucination"][0][2].startswith("2. 本次发行的募集资金")
+    assert spans["ev_lone_mu"][0][2] == "μ"
+    withheld = build_foreign_cjk_withheld_suggestions(units, [], [], pass_number=1)
+    assert len(withheld) == 2
+    assert {w["evidence_id"] for w in withheld} == {"ev_cjk_hallucination", "ev_lone_mu"}
+    assert all(w["review_reason"] == "source_image_required" for w in withheld)
+
 
 

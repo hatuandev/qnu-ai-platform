@@ -334,7 +334,7 @@ console.log(response.choices[0].message.content);`;
                 <Button
                   variant="ghost"
                   size="sm"
-                  className="h-6 px-1.5 text-[11px] gap-1 cursor-pointer"
+                  className="h-6 px-1.5 text-xs gap-1 cursor-pointer"
                   onClick={() =>
                     void handleCopyText(openaiEndpoint, "OpenAI Endpoint")
                   }
@@ -356,7 +356,7 @@ console.log(response.choices[0].message.content);`;
                 <Button
                   variant="ghost"
                   size="sm"
-                  className="h-6 px-1.5 text-[11px] gap-1 cursor-pointer"
+                  className="h-6 px-1.5 text-xs gap-1 cursor-pointer"
                   onClick={() =>
                     void handleCopyText(assistant.id, "Model ID trợ lý")
                   }
@@ -467,14 +467,14 @@ console.log(response.choices[0].message.content);`;
                           {isTargetAssistantOnly ? (
                             <Badge
                               variant="outline"
-                              className="text-[10px] font-normal"
+                              className="text-xs font-normal"
                             >
                               Chỉ định cụ thể
                             </Badge>
                           ) : (
                             <Badge
                               variant="secondary"
-                              className="text-[10px] font-normal"
+                              className="text-xs font-normal"
                             >
                               Tất cả trợ lý
                             </Badge>
@@ -484,18 +484,18 @@ console.log(response.choices[0].message.content);`;
                           {key.status === "active" ? (
                             <Badge
                               variant="default"
-                              className="bg-emerald-600/15 text-emerald-600 dark:bg-emerald-500/20 dark:text-emerald-400 border-transparent text-[10px]"
+                              className="bg-emerald-600/15 text-emerald-600 dark:bg-emerald-500/20 dark:text-emerald-400 border-transparent text-xs"
                             >
                               Hoạt động
                             </Badge>
                           ) : key.status === "suspended" ? (
-                            <Badge variant="warning" className="text-[10px]">
+                            <Badge variant="warning" className="text-xs">
                               Tạm dừng
                             </Badge>
                           ) : (
                             <Badge
                               variant="outline"
-                              className="border-destructive/30 bg-destructive/10 text-destructive text-[10px]"
+                              className="border-destructive/30 bg-destructive/10 text-destructive text-xs"
                             >
                               Đã thu hồi
                             </Badge>
@@ -506,7 +506,7 @@ console.log(response.choices[0].message.content);`;
                             ? `${key.rate_limit_rpm} RPM`
                             : "KGH"}
                         </TableCell>
-                        <TableCell className="text-muted-foreground text-[11px]">
+                        <TableCell className="text-muted-foreground text-xs">
                           {key.last_used_at
                             ? dateFormatter.format(new Date(key.last_used_at))
                             : "Chưa dùng"}
@@ -614,7 +614,7 @@ console.log(response.choices[0].message.content);`;
                 <Button
                   variant="ghost"
                   size="sm"
-                  className="absolute right-2 top-2 h-7 px-2 text-[11px] gap-1 cursor-pointer"
+                  className="absolute right-2 top-2 h-7 px-2 text-xs gap-1 cursor-pointer"
                   onClick={() => {
                     void handleCopyText(curlSnippet, "lệnh cURL");
                     setCopiedSnippet("curl");
@@ -628,7 +628,7 @@ console.log(response.choices[0].message.content);`;
                   )}
                   <span>Sao chép</span>
                 </Button>
-                <pre className="overflow-x-auto whitespace-pre-wrap leading-relaxed pr-16 text-[11px]">
+                <pre className="overflow-x-auto whitespace-pre-wrap leading-relaxed pr-16 text-xs">
                   {curlSnippet}
                 </pre>
               </div>
@@ -639,7 +639,7 @@ console.log(response.choices[0].message.content);`;
                 <Button
                   variant="ghost"
                   size="sm"
-                  className="absolute right-2 top-2 h-7 px-2 text-[11px] gap-1 cursor-pointer"
+                  className="absolute right-2 top-2 h-7 px-2 text-xs gap-1 cursor-pointer"
                   onClick={() => {
                     void handleCopyText(pythonSnippet, "mã nguồn Python");
                     setCopiedSnippet("python");
@@ -653,7 +653,7 @@ console.log(response.choices[0].message.content);`;
                   )}
                   <span>Sao chép</span>
                 </Button>
-                <pre className="overflow-x-auto whitespace-pre-wrap leading-relaxed pr-16 text-[11px]">
+                <pre className="overflow-x-auto whitespace-pre-wrap leading-relaxed pr-16 text-xs">
                   {pythonSnippet}
                 </pre>
               </div>
@@ -664,7 +664,7 @@ console.log(response.choices[0].message.content);`;
                 <Button
                   variant="ghost"
                   size="sm"
-                  className="absolute right-2 top-2 h-7 px-2 text-[11px] gap-1 cursor-pointer"
+                  className="absolute right-2 top-2 h-7 px-2 text-xs gap-1 cursor-pointer"
                   onClick={() => {
                     void handleCopyText(nodeSnippet, "mã nguồn Node.js");
                     setCopiedSnippet("node");
@@ -678,7 +678,7 @@ console.log(response.choices[0].message.content);`;
                   )}
                   <span>Sao chép</span>
                 </Button>
-                <pre className="overflow-x-auto whitespace-pre-wrap leading-relaxed pr-16 text-[11px]">
+                <pre className="overflow-x-auto whitespace-pre-wrap leading-relaxed pr-16 text-xs">
                   {nodeSnippet}
                 </pre>
               </div>
@@ -759,7 +759,7 @@ console.log(response.choices[0].message.content);`;
                   <span className="text-xs font-medium text-foreground">
                     Chỉ cho phép trợ lý này
                   </span>
-                  <p className="text-[11px] text-muted-foreground">
+                  <p className="text-xs text-muted-foreground">
                     Giới hạn khóa chỉ được hỏi trợ lý "{assistant.name}".
                   </p>
                 </div>
@@ -868,7 +868,7 @@ console.log(response.choices[0].message.content);`;
               <Button
                 size="sm"
                 variant="outline"
-                className="absolute right-2 top-2 h-7 px-2 text-[11px] gap-1 cursor-pointer"
+                className="absolute right-2 top-2 h-7 px-2 text-xs gap-1 cursor-pointer"
                 onClick={() => {
                   if (revealedSecret) {
                     void handleCopyText(revealedSecret, "Secret Key");

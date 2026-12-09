@@ -281,3 +281,109 @@ class IndexTableFact(Base):
     applicable_note_ids: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
     source_cell_refs: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
     cross_references: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+
+
+class IndexChunkEdge(Base):
+    """Run-scoped structural cross-document edges (lookup/appendix & document citations)."""
+
+    __tablename__ = "kb_chunk_edges"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["run_id", "workspace_id", "collection_id"],
+            ["kb_index_runs.id", "kb_index_runs.workspace_id", "kb_index_runs.collection_id"],
+            ondelete="CASCADE",
+            name="fk_kb_chunk_edge_run",
+        ),
+        ForeignKeyConstraint(
+            ["source_chunk_id"],
+            ["kb_index_chunks.id"],
+            ondelete="CASCADE",
+            name="fk_kb_chunk_edge_source",
+        ),
+        ForeignKeyConstraint(
+            ["target_chunk_id"],
+            ["kb_index_chunks.id"],
+            ondelete="CASCADE",
+            name="fk_kb_chunk_edge_target",
+        ),
+        UniqueConstraint(
+            "run_id",
+            "source_chunk_id",
+            "target_chunk_id",
+            "edge_type",
+            name="uq_kb_chunk_edge",
+        ),
+        CheckConstraint(
+            "edge_type IN ('lookup_appendix','document_citation')",
+            name="ck_kb_chunk_edge_type",
+        ),
+        CheckConstraint("rank_order >= 0", name="ck_kb_chunk_edge_rank"),
+        Index(
+            "ix_kb_chunk_edges_lookup",
+            "run_id",
+            "source_chunk_id",
+            "edge_type",
+            "rank_order",
+        ),
+        Index("ix_kb_chunk_edges_run", "run_id"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    run_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    workspace_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    collection_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_chunk_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    target_chunk_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    edge_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    attr_label: Mapped[str | None] = mapped_column(String(160))
+    match_key: Mapped[str | None] = mapped_column(String(160))
+    rank_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class IndexRelation(Base):
+    """Run-scoped sidecar storing Layer-1 DocumentIdentity and Layer-2 ChunkRelationMeta JSON.
+
+    Stored outside sealed ``kb_index_runs.config`` and ``kb_index_chunks.structure`` so
+    cryptographic manifest checksums remain immutable while supporting fast Postgres-only
+    backfill without re-indexing Qdrant vectors.
+    """
+
+    __tablename__ = "kb_index_relations"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["run_id", "workspace_id", "collection_id"],
+            ["kb_index_runs.id", "kb_index_runs.workspace_id", "kb_index_runs.collection_id"],
+            ondelete="CASCADE",
+            name="fk_kb_index_relation_run",
+        ),
+        UniqueConstraint(
+            "run_id",
+            "kind",
+            "target_id",
+            name="uq_kb_index_relation_target",
+        ),
+        CheckConstraint(
+            "kind IN ('document_identity','chunk_meta')",
+            name="ck_kb_index_relation_kind",
+        ),
+        Index(
+            "ix_kb_index_relations_lookup",
+            "run_id",
+            "kind",
+            "target_id",
+        ),
+        Index("ix_kb_index_relations_run", "run_id"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    run_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    workspace_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    collection_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    target_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    schema_version: Mapped[str] = mapped_column(String(48), nullable=False)
+    payload: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )

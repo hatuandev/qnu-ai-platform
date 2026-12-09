@@ -81,6 +81,14 @@ class Assistant(Base):
     def allow_export_xlsx(self) -> bool:
         return bool(isinstance(self.rag_policy, dict) and self.rag_policy.get("allow_export_xlsx"))
 
+    @property
+    def visible_chat_provider_ids(self) -> list[str] | None:
+        if isinstance(self.rag_policy, dict):
+            raw = self.rag_policy.get("visible_chat_provider_ids")
+            if isinstance(raw, list):
+                return [str(v).strip() for v in raw if isinstance(v, str) and v.strip()]
+        return None
+
 
 class AssistantCollection(Base):
     """Collections an assistant answers from; ``position`` keeps the request order.

@@ -30,7 +30,6 @@ from qnu.platform.config import get_settings
 from qnu.platform.errors import Conflict
 from qnu.ports.blob_store import BlobStore
 
-DEFAULT_TURNS = 15
 TOP_QUESTIONS_LIMIT = 10
 
 
@@ -45,7 +44,7 @@ def _view(row: AssistantPublication | None, readiness: str) -> PublicationRespon
         allowed_embed_origins=list(row.allowed_embed_origins)
         if row and row.allowed_embed_origins
         else [],
-        max_turns_per_session=row.max_turns_per_session if row else DEFAULT_TURNS,
+        max_turns_per_session=row.max_turns_per_session if row else None,
         daily_token_budget=row.daily_token_budget if row else None,
         revision=row.revision if row else 0,
         updated_by=row.updated_by if row else None,

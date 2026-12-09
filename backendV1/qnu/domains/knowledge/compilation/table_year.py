@@ -3,8 +3,16 @@
 import re
 import unicodedata
 
-from qnu.domains.knowledge.index.table_dependencies import multitier_header
-from qnu.domains.knowledge.index.table_layout import header_rows, layout, table_structure
+from qnu.domains.knowledge.index.table_dependencies import (
+    multitier_header,
+    resolve_table_headers,
+)
+from qnu.domains.knowledge.index.table_layout import (
+    classify_table_role,
+    header_rows,
+    layout,
+    table_structure,
+)
 
 DATA_YEAR = re.compile(r"(?:năm(?:\s+dữ\s+liệu)?|niên\s+độ)\s*[:–-]?\s*((?:19|20)\d{2})(?!\d)")
 LABELLED_YEAR = re.compile(
@@ -111,7 +119,9 @@ def table_year_headers(table: dict, shape: dict) -> tuple[list[int], bool]:
         return marked, False
     structural = multitier_header(table) or []
     allow_bare = bool(structural and (not marked or set(structural) <= set(marked)))
-    return marked or structural, allow_bare
+    if marked or structural:
+        return marked or structural, allow_bare
+    return resolve_table_headers(table), False
 
 
 def _has_data(positions: list, headers: list[int], column: int) -> bool:
@@ -129,7 +139,7 @@ def header_year_scopes(draft: dict) -> list[dict]:
     scopes = []
     for entry in draft.get("source_tables", []):
         table = entry.get("table") or {}
-        if table.get("status") != "parsed":
+        if table.get("status") != "parsed" or classify_table_role(table) == "layout_grid":
             continue
         shape = table_structure(table)
         positions, errors = layout(shape)

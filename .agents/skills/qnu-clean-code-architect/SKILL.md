@@ -10,18 +10,29 @@ Tài liệu này là cẩm nang bắt buộc dành cho mọi AI Agent và lập 
 
 > **Định nghĩa Tôn chỉ**: *Vibe Coding là sự thăng hoa về tốc độ và tư duy kiến trúc cùng AI, NHƯNG tuyệt đối KHÔNG ĐƯỢC để lại rác kỹ thuật. Tốc độ cao phải đi cùng sự chuẩn mực (Speed + Craftsmanship).*
 
-> **Nguồn tham khảo**: Skill này điều chỉnh bốn nguyên tắc từ [`multica-ai/andrej-karpathy-skills`](https://github.com/multica-ai/andrej-karpathy-skills) (MIT) cho kiến trúc, quality gates và nhịp Vibe Coding của QNU AI Platform.
+> **Nguồn tham khảo**: Skill này điều chỉnh bốn nguyên tắc từ [`multica-ai/andrej-karpathy-skills`](https://github.com/multica-ai/andrej-karpathy-skills) (MIT) cùng các nguyên tắc *Fix Root Causes* và *Prove It Works* từ [`cursor/plugins/pstack`](https://github.com/cursor/plugins/tree/main/pstack) (MIT) cho kiến trúc, quality gates và nhịp Vibe Coding của QNU AI Platform.
 
 ---
 
 ## 0. Fast Coding Loop — Chọn Độ Nghiêm Ngặt Theo Rủi Ro
 
-Luôn áp dụng bốn nguyên tắc:
+Luôn áp dụng sáu nguyên tắc:
 
 1. **Think Before Coding**: Làm rõ giả định có ảnh hưởng đến kết quả; không biến thay đổi hiển nhiên thành phiên lập kế hoạch dài.
 2. **Simplicity First**: Dùng lượng code tối thiểu đáp ứng yêu cầu, không tạo abstraction hoặc cấu hình cho nhu cầu chưa tồn tại.
 3. **Surgical Changes**: Mọi dòng diff phải phục vụ trực tiếp yêu cầu; chỉ dọn orphan/import/debug do chính thay đổi hiện tại tạo ra.
-4. **Goal-Driven Execution**: Xác định tiêu chí thành công quan sát được và tiếp tục đến khi kiểm chứng đạt.
+4. **Fix Root Causes**: Truy ngược triệu chứng tới nơi đầu tiên hệ thống quyết định sai và sửa đúng gốc (và mọi nơi lặp cùng lỗi mẫu). Chỉ thêm guard khi trạng thái đó là hợp lệ; tránh che lỗi bằng retry/clamp/catch nuốt lỗi.
+5. **Goal-Driven Execution**: Xác định tiêu chí thành công quan sát được và tiếp tục đến khi kiểm chứng đạt.
+6. **Prove It Works**: Trước khi báo xong, kiểm chứng trực tiếp trên hiện vật thật (chạy tính năng/API/test, đọc giá trị thật, soi diff) thay vì tin vào dấu hiệu gián tiếp (*"build xanh"*, output cache cũ hay tự suy luận). Khi kiểm tra lệch, rà lại cả cách đo trước khi kết luận.
+
+### Quy tắc dừng sau 2 lần sửa thất bại & Nghiên cứu hướng đi tốt nhất
+- **Chẩn đoán trước khi đụng code:** Khi gặp lỗi không hiển nhiên, tái hiện tối giản và cân nhắc hướng giải quyết đúng kiến trúc thay vì vội vá theo phản xạ đầu tiên.
+- **Ngưỡng dừng 2 lần (2-Strike Stop Rule):** Nếu đã sửa **2 lần** mà vẫn còn lỗi cũ hoặc đẻ ra lỗi mới, **DỪNG SỬA CODE NGAY** — tuyệt đối không chồng vá lần 3 theo kiểu đoán mò.
+- **4 bước bắt buộc khi chạm ngưỡng dừng:**
+  1. **Cô lập / hoàn tác vá trượt:** Giữ diff sạch, không đắp vá chồng lên nhau.
+  2. **Đo trạng thái thực tế (*instrument & read actual state*):** Đọc trực tiếp biến/payload/SQL/HTTP/stacktrace lúc chạy và kiểm tra lại xem chính cách tái hiện/test có bị lệch không.
+  3. **Nghiên cứu hướng đi tốt nhất:** Đối chiếu mẫu thiết kế có sẵn trong repo, hành vi thực tế/tài liệu chuẩn của framework/thư viện gốc, so sánh ít nhất 2 phương án (vá cục bộ vs sửa gốc/tái cấu trúc nhỏ) về vùng ảnh hưởng, độ đơn giản và độ bền lâu dài.
+  4. **Báo cáo & chốt hướng với người dùng:** Trình bày ngắn gọn 2 lần đã thử, dữ kiện đo được, phương án tốt nhất khuyến nghị (kèm lý do) và các lựa chọn thay thế để người dùng xác nhận trước khi sửa tiếp.
 
 Chọn chế độ thực thi:
 

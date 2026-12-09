@@ -14,6 +14,7 @@ export type CitationInfo = {
   index: number;
   rawKey: string;
   location?: string;
+  page?: number;
   sourceId?: string;
   revisionId?: string;
 };
@@ -25,16 +26,26 @@ function asRecord(value: unknown): Record<string, unknown> {
     : {};
 }
 
+export function parseCitationPage(value: unknown): number | undefined {
+  const citation = asRecord(value);
+  const locator = asRecord(citation.source_locator);
+  if (locator.format === "docx" || citation.pagination === "document") {
+    return undefined;
+  }
+  const page = citation.page;
+  return typeof page === "number" && Number.isInteger(page) && page > 0
+    ? page
+    : undefined;
+}
+
 export function parseCitationLocation(value: unknown): string | undefined {
   const citation = asRecord(value);
   const locator = asRecord(citation.source_locator);
   if (locator.format === "docx" || citation.pagination === "document") {
     return "Vị trí trong tài liệu Word";
   }
-  const page = citation.page;
-  return typeof page === "number" && Number.isInteger(page) && page > 0
-    ? `Trang ${page}`
-    : undefined;
+  const page = parseCitationPage(value);
+  return page !== undefined ? `Trang ${page}` : undefined;
 }
 
 export function findViewedDerivation(
@@ -46,6 +57,52 @@ export function findViewedDerivation(
 
 export function displayDocumentTitle(title: string): string {
   return title.replace(/_/g, " ").replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Generates collision-free deterministic React keys for arbitrary string bases
+ * even when headings, fallback messages, citations, or table cells repeat.
+ */
+export function createUniqueKeyTracker(): (base: string) => string {
+  const counts = new Map<string, number>();
+  return (base: string) => {
+    const count = (counts.get(base) ?? 0) + 1;
+    counts.set(base, count);
+    return `${base}::${count}`;
+  };
+}
+
+/**
+ * Prevents fetching `/draft` or `/edit-context` while compilation is still running
+ * or before an active preparation intent has resolved (avoids spurious HTTP 409s).
+ */
+export function canFetchCompilationRun(args: {
+  compilationRunId: string | null | undefined;
+  activeRunIdOverride: string | null | undefined;
+  isPreparing: boolean;
+  hasActiveIntent: boolean;
+  intentLoaded: boolean;
+  intentCompilationRunId: string | null | undefined;
+  currentDerivationStatus?: string | null;
+}): boolean {
+  if (!args.compilationRunId) return false;
+  if (
+    args.currentDerivationStatus != null &&
+    args.currentDerivationStatus !== "completed"
+  ) {
+    return false;
+  }
+  if (args.hasActiveIntent && !args.intentLoaded && !args.activeRunIdOverride) {
+    return false;
+  }
+  if (
+    args.isPreparing &&
+    (!args.activeRunIdOverride ||
+      args.activeRunIdOverride === args.intentCompilationRunId)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -68,6 +125,7 @@ export function buildCitationMap(
             index: counter++,
             rawKey: cit,
             location: parseCitationLocation(draft.citations?.[cit]),
+            page: parseCitationPage(draft.citations?.[cit]),
             sourceId: asRecord(draft.citations?.[cit]).source_id as
               | string
               | undefined,
@@ -86,6 +144,7 @@ export function buildCitationMap(
         index: counter++,
         rawKey: tbl.citation,
         location: parseCitationLocation(draft.citations?.[tbl.citation]),
+        page: parseCitationPage(draft.citations?.[tbl.citation]),
         sourceId: asRecord(draft.citations?.[tbl.citation]).source_id as
           | string
           | undefined,

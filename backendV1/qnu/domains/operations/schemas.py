@@ -1,7 +1,7 @@
 """Operations reveal identifiers and observed progress, never prompts or credentials."""
 
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -27,8 +27,41 @@ class JobView(BaseModel):
     progress_total: int | None = None
     usage_tokens: int | None = None
     provider_id: str | None = None
+    target_name: str | None = None
+    collection_name: str | None = None
+    turn_no: int | None = None
+    question: str | None = None
+    answer_text: str | None = None
+    answer_status: str | None = None
+    sources_count: int | None = None
     recovery_allowed: bool = False
     recovery_reason: str
+    detail_summary: str | None = None
+    group_key: str | None = None
+    spelling_group_id: str | None = None
+    pass_number: int | None = None
+    total_passes: int | None = None
+    suggestions_count: int | None = None
+    passes: list["JobView"] | None = None
+    diagnostics: dict[str, Any] | None = None
+
+
+class JobTargetGroup(BaseModel):
+    group_key: str
+    group_kind: Literal["source", "collection", "conversation", "backup", "other"]
+    title: str
+    collection_id: str | None = None
+    collection_name: str | None = None
+    source_id: str | None = None
+    status: str
+    latest_kind: JobKind
+    latest_error_code: str | None = None
+    latest_at: datetime
+    step_count: int
+    raw_job_count: int
+    active_count: int = 0
+    failed_count: int = 0
+    steps: list[JobView]
 
 
 class RecoveryPreviewRequest(BaseModel):

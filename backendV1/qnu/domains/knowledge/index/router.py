@@ -43,7 +43,7 @@ async def search_facets(
     db: DB,
     actor: Actor,
     blob: Blob,
-    document_ids: Annotated[list[str] | None, Query(max_length=100)] = None,
+    document_ids: Annotated[list[str] | None, Query(max_length=500)] = None,
 ) -> dict:
     response.headers["Cache-Control"] = "private, no-store"
     return await retrieval.metadata_facets(

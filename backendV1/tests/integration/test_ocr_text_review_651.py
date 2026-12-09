@@ -213,9 +213,16 @@ class FakeSpeller(FakeChat):
             suggestion["original"] = "không khớp"
         elif self.mode == "number":
             suggestion["replacement"] = "Phụ 2026"
+        elif self.mode == "protected_code":
+            suggestion["replacement"] = "B00"
+            suggestion["context_after"] = "B00" + unit["text"][3:]
+        elif self.mode == "duplicated_quote":
+            suggestion["context_before"] = suggestion["context_after"]
         elif self.mode == "overlap":
             pass
         suggestions = [suggestion] * (2 if self.mode == "overlap" else 1)
+        if self.mode == "bad_length":
+            suggestions.append({**suggestion, "context_before": ""})
         body = {
             "choices": [
                 {
@@ -247,7 +254,9 @@ def detect(client, data, current, key="check-one"):
     )
 
 
-@pytest.mark.parametrize("first_error", ["output_limit", "quarantined_suggestion"])
+@pytest.mark.parametrize(
+    "first_error", ["output_limit", "quarantined_suggestion", "invalid_suggestion"]
+)
 def test_automatic_review_preserves_coverage_after_batch_error(client, monkeypatch, first_error):
     from qnu.domains.ocr.review import automatic
     from qnu.main import app
@@ -284,7 +293,9 @@ def test_automatic_review_preserves_coverage_after_batch_error(client, monkeypat
                         "original": unit["text"][0],
                         "replacement": "1234",
                         "reason": "Invalid numeric change",
-                        "context_before": unit["text"],
+                        "context_before": ""
+                        if first_error == "invalid_suggestion"
+                        else unit["text"],
                         "context_after": "1234" + unit["text"][1:],
                     }
                 )
@@ -312,6 +323,21 @@ def test_automatic_review_preserves_coverage_after_batch_error(client, monkeypat
         if first_error == "output_limit":
             assert check["checked_evidence_ids"] == expected
             assert len(model.requests) == (len(expected) + 1) // 2 + 2
+        elif first_error == "invalid_suggestion":
+            assert check["error_code"] is None
+            assert check["checked_evidence_ids"] == [key for key in expected if key != expected[1]]
+            assert check["rejected_suggestions"] == [
+                {
+                    "evidence_id": expected[1],
+                    "reason": "invalid_suggestion",
+                    "start": None,
+                    "end": None,
+                }
+            ]
+            summary = client.get(url + "/checks/summary?version=0").json()["check"]
+            assert summary["checked_count"] == len(expected) - 1
+            assert summary["total_evidence_count"] == len(expected)
+            assert len(model.requests) == len(expected)
         else:
             assert check["error_code"] is None
             assert check["checked_evidence_ids"] == expected
@@ -518,6 +544,7 @@ def test_suggestions_are_exact_readable_and_only_applied_on_save(client):
         ("span", "source_text_missing", 0),
         ("number", "numeric_change", 0),
         ("overlap", "overlap", 1),
+        ("bad_length", "invalid_suggestion", 1),
     ],
 )
 def test_bad_suggestions_are_quarantined_without_changing_files_or_resend(
@@ -535,10 +562,62 @@ def test_bad_suggestions_are_quarantined_without_changing_files_or_resend(
         assert result["status"] == "completed"
         assert len(result["suggestions"]) == kept
         assert [item["reason"] for item in result["rejected_suggestions"]] == [reason]
+        if mode == "bad_length":
+            assert result["total_evidence_count"] == 1
+            assert result["checked_evidence_ids"] == []
+            sources = client.get(url.split("/sources/", 1)[0] + "/sources")
+            assert sources.status_code == 200, sources.text
+            [source] = sources.json()["items"]
+            assert source["review"]["spelling"] == "partial"
+            assert source["review"]["pending_count"] == 1
+            assert source["review"]["can_approve"] is False
         assert client.get(url).json()["version"] == 0
         replay = detect(client, data, current)
         assert replay.status_code == 200 and replay.json()["id"] == result["id"]
         assert len(model.requests) == 1
+
+
+def test_spelling_check_filters_glossary_and_rejects_code_change(client):
+    data = processed_input(client)
+    url = review_url(data)
+    current = client.get(url).json()
+    saved = save(client, url, edit_body(current, current["units"][0], "A00 xét tuyển tại QNU."))
+    assert saved.status_code == 200, saved.text
+    as_actor(PLATFORM)
+    defaults = client.put(f"{API}/settings/spelling", json={"domain_glossary": ["QNU", "SAR"]})
+    assert defaults.status_code == 200, defaults.text
+    as_actor(EDITOR)
+    with FakeSpeller() as model:
+        model.mode = "protected_code"
+        chat_provider(client, data, model.base_url)
+        response = detect(client, data, saved.json())
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert not result["suggestions"] and not result["withheld_suggestions"]
+        assert [item["reason"] for item in result["rejected_suggestions"]] == [
+            "protected_literal_change"
+        ]
+        incoming = json.loads(model.requests[0]["body"]["messages"][-1]["content"])
+        assert incoming["domain_glossary"] == {"read_only": True, "terms": ["QNU"]}
+        assert incoming["document_context"]["read_only"] is True
+    assert client.get(url).json()["units"][0]["text"] == "A00 xét tuyển tại QNU."
+
+
+def test_review_api_recovers_duplicated_corrected_context(client):
+    data = processed_input(client)
+    url = review_url(data)
+    current = client.get(url).json()
+    with FakeSpeller() as model:
+        model.mode = "duplicated_quote"
+        chat_provider(client, data, model.base_url)
+        response = detect(client, data, current)
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert not result["withheld_suggestions"]
+        [suggestion] = result["suggestions"]
+        assert suggestion["context_before"] == current["units"][0]["text"]
+        assert suggestion["context_after"] == "Phụ" + current["units"][0]["text"][3:]
+        assert client.get(url).json()["version"] == 0
 
 
 def test_provider_errors_never_change_files_or_resend(client):

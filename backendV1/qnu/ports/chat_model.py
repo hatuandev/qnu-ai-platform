@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
@@ -47,6 +48,13 @@ class ChatRequest:
     # Document runs pin their configured per-model limit; None keeps the env default.
     admission_limit: int | None = None
     temperature: float | None = field(default=None, repr=False)
+    frequency_penalty: float | None = field(default=None, repr=False)
+    # Normalized backend engine/protocol (vllm, sglang, llama_cpp, ollama, openai_compatible).
+    protocol: str = "openai_compatible"
+    # Optional incremental token callback; enables upstream SSE streaming when set.
+    on_token: Callable[[str], Awaitable[None]] | None = field(
+        default=None, repr=False, compare=False
+    )
 
 
 @dataclass(frozen=True, slots=True)

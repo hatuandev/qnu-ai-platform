@@ -6,7 +6,6 @@ import pytest
 
 from qnu.domains.ocr.review.context import build_context, contextual_suggestions
 from qnu.domains.ocr.review.schemas import TextUnit
-from qnu.platform.errors import AppException
 
 
 def unit(text="Xác nhận của bệnh viện cấp cơ bán trở lên.", evidence_id="target", **kw):
@@ -120,18 +119,22 @@ def test_contradictory_context_on_a_repeated_literal_is_rejected():
     assert [entry.reason for entry in rejected] == ["context_unverified"]
 
 
-def test_empty_quoted_context_fails_the_response_contract():
+def test_empty_quoted_context_is_rejected_for_its_unit():
     target = unit()
-    with pytest.raises(AppException):
-        contextual_suggestions(response(target.text, context_before=""), {"target": target})
+    accepted, withheld, rejected = contextual_suggestions(
+        response(target.text, context_before=""), {"target": target}
+    )
+    assert not accepted and not withheld
+    assert [(item.evidence_id, item.reason) for item in rejected] == [("target", "invalid_suggestion")]
 
 
-def test_missing_context_contract_fails_instead_of_silently_using_legacy_response():
+def test_missing_context_rejects_the_legacy_suggestion():
     target = unit()
     payload = json.loads(response(target.text))
     del payload["suggestions"][0]["context_after"]
-    with pytest.raises(AppException):
-        contextual_suggestions(json.dumps(payload), {"target": target})
+    accepted, withheld, rejected = contextual_suggestions(json.dumps(payload), {"target": target})
+    assert not accepted and not withheld
+    assert [(item.evidence_id, item.reason) for item in rejected] == [("target", "invalid_suggestion")]
 
 
 def block(evidence_id, text, kind="text", **fields):
@@ -227,3 +230,80 @@ def test_page_boundary_context_is_only_a_candidate_never_an_editable_continuatio
     assert result["context"][0]["relationship"] == "page_boundary_candidate"
     assert result["context"][0]["read_only"]
     assert len(result["units"]) == 1
+
+
+def test_build_context_includes_read_only_document_context_and_domain_glossary():
+    target = unit("HIÊU TRƯỜNG QNU ký duyệt.", evidence_id="p10_target")
+    doc = {
+        "pages": [
+            {
+                "page_number": 1,
+                "blocks": [
+                    block("open_1", "TRƯỜNG ĐẠI HỌC QUY NHƠN", "title"),
+                    block("open_2", "QUYẾT ĐỊNH ban hành Quy chế kiểm toán nội bộ"),
+                ],
+            },
+            {
+                "page_number": 10,
+                "blocks": [
+                    block("h_10", "Điều 10", "title"),
+                    block("p10_target", target.text),
+                ],
+            },
+        ]
+    }
+    result = build_context(
+        doc,
+        {"p10_target": target},
+        document_metadata={
+            "source_title": "Quy chế kiểm toán nội bộ",
+            "collection_name": "QCQD",
+            "workspace_name": "Trung tâm Số & Học liệu",
+        },
+        domain_glossary=["ĐHQN", "QNU", "HCTH"],
+    )
+    assert [u["evidence_id"] for u in result["context"]] == ["h_10"]
+    assert result["document_context"]["read_only"] is True
+    assert result["document_context"]["source_title"] == "Quy chế kiểm toán nội bộ"
+    assert [e["evidence_id"] for e in result["document_context"]["opening_excerpts"]] == [
+        "open_1",
+        "open_2",
+    ]
+    assert result["domain_glossary"] == {"read_only": True, "terms": ["QNU"]}
+
+
+@pytest.mark.parametrize(
+    "ctx_before,ctx_after,expected_before",
+    [
+        ("được sửa đổi, bổ sung ", "được sửa đổi, bổ sung bởi", "được sửa đổi, bổ sung bồi"),
+        ("được sửa đổi, bổ sung", "được sửa đổi, bổ sung bởi", "được sửa đổi, bổ sung bồi"),
+        ("Luật sửa đổi", "bởi Luật sửa đổi", "bồi Luật sửa đổi"),
+    ],
+)
+def test_prefix_or_suffix_only_context_before_is_repaired_and_accepted(
+    ctx_before: str, ctx_after: str, expected_before: str
+):
+    sentence = "Luật Giáo dục số 43/2019/QH14 được sửa đổi, bổ sung bồi Luật sửa đổi, bổ sung."
+    start = sentence.index("bồi")
+    target = unit(sentence)
+    item = {
+        "evidence_id": "target",
+        "start": start,
+        "end": start + len("bồi"),
+        "original": "bồi",
+        "replacement": "bởi",
+        "reason": "Sai dấu thanh của từ 'bởi' trong ngữ cảnh liệt kê luật sửa đổi.",
+        "context_before": ctx_before,
+        "context_after": ctx_after,
+    }
+    accepted, withheld, rejected = contextual_suggestions(
+        json.dumps({"suggestions": [item]}, ensure_ascii=False), {"target": target}
+    )
+    assert not withheld and not rejected
+    assert len(accepted) == 1
+    assert accepted[0].original == "bồi"
+    assert accepted[0].replacement == "bởi"
+    assert accepted[0].context_before == expected_before
+    assert accepted[0].context_after == ctx_after
+    assert accepted[0].review_reason is None
+

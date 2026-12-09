@@ -160,3 +160,99 @@ def test_messages_for_public_channel_prompt_isolation():
     assert parsed.statements[0].evidence_ids == ["E1"]
 
 
+def test_public_compact_schema_and_prompt_omit_assessment_overhead():
+    from qnu.domains.rag.answer.drafting import output_schema
+
+    sources = [
+        EvidenceSource(
+            evidence_id="E1",
+            chunk_id="chk_1",
+            document_id="doc_1",
+            version_id="v1",
+            publication_decision_id="pub_1",
+            score=0.95,
+            kind="text",
+            text="Học phí dự kiến 83-97 triệu đồng cho toàn khóa 4 năm.",
+            citations={"source_title": "Thông tin TSĐH 2026"},
+            structure=None,
+            source_title="Thông tin TSĐH 2026",
+        )
+    ]
+
+    public_schema = output_schema(sources, include_assessment=False)
+    assert public_schema["properties"]["assessment"]["maxItems"] == 0
+
+    internal_schema = output_schema(sources, include_assessment=True)
+    assert internal_schema["properties"]["assessment"].get("maxItems") != 0
+
+    compact_public_msgs = messages_for(
+        "Học phí bao nhiêu?",
+        sources,
+        public_channel=True,
+        prune_unused_sections=True,
+    )
+    assert "JSON gọn 1 dòng" in compact_public_msgs[0].content
+    assert "assessment là mảng rỗng []" in compact_public_msgs[0].content
+
+    parsed = parse_answer(
+        json.dumps(
+            {
+                "status": "answered",
+                "statements": [
+                    {
+                        "text": "Học phí dự kiến là 83-97 triệu đồng cho toàn khóa 4 năm.",
+                        "evidence_ids": ["E1"],
+                    }
+                ],
+                "lookups": [],
+                "assessment": [],
+                "message": None,
+            },
+            ensure_ascii=False,
+        ),
+        sources,
+    )
+    assert parsed.status == "answered"
+    assert parsed.assessment == []
+    assert len(parsed.statements) == 1
+    assert list(public_schema["properties"].keys())[:4] == [
+        "status",
+        "statements",
+        "lookups",
+        "assessment",
+    ]
+
+
+def test_stream_extractor_suppresses_tentative_abstention_when_appeal_pending():
+    from qnu.domains.rag.answer.streaming import JsonAnswerTextStreamExtractor
+
+    abstain_json = json.dumps(
+        {
+            "status": "insufficient_evidence",
+            "assessment": [],
+            "lookups": [],
+            "statements": [],
+            "message": "Hiện tại chưa tìm thấy thông tin.",
+        },
+        ensure_ascii=False,
+    )
+    suppressed = JsonAnswerTextStreamExtractor(stream_abstention_message=False)
+    assert suppressed.feed(abstain_json) == ""
+
+    allowed = JsonAnswerTextStreamExtractor(stream_abstention_message=True)
+    assert allowed.feed(abstain_json) == "Hiện tại chưa tìm thấy thông tin."
+
+    answered_json = json.dumps(
+        {
+            "status": "answered",
+            "assessment": [],
+            "lookups": [],
+            "statements": [{"text": "Không được dùng thay thế.", "evidence_ids": ["E1"]}],
+            "message": None,
+        },
+        ensure_ascii=False,
+    )
+    suppressed_answered = JsonAnswerTextStreamExtractor(stream_abstention_message=False)
+    assert suppressed_answered.feed(answered_json) == "Không được dùng thay thế."
+
+

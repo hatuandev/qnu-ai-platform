@@ -11,6 +11,7 @@ from qnu.domains.modelops.audit import record_event
 from qnu.domains.modelops.connections.schemas import ConnectionTestRequest, ConnectionTestResponse
 from qnu.domains.modelops.diagnostics.schemas import DiagnosticCheck
 from qnu.domains.modelops.diagnostics.service import HISTORY_KEY, configuration_identity
+from qnu.domains.modelops.keys.scope import credential_owner, shared_key_owner_id
 from qnu.domains.modelops.models import Provider, ProviderKey
 from qnu.platform.crypto import decrypt
 from qnu.platform.errors import AppException, Conflict, EntityNotFound
@@ -22,9 +23,17 @@ from qnu.ports.provider_diagnostics import (
 
 
 async def selected_key(
-    db: AsyncSession, connection_id: str, key_id: str | None
+    db: AsyncSession, connection_or_id: Provider | str, key_id: str | None
 ) -> ProviderKey | None:
-    stmt = select(ProviderKey).where(ProviderKey.provider_id == connection_id)
+    if isinstance(connection_or_id, str):
+        owner_id = (await credential_owner(db, connection_or_id)).id
+    else:
+        owner_id = (
+            (await credential_owner(db, connection_or_id.id)).id
+            if shared_key_owner_id(connection_or_id)
+            else connection_or_id.id
+        )
+    stmt = select(ProviderKey).where(ProviderKey.provider_id == owner_id)
     stmt = (
         stmt.where(ProviderKey.id == key_id)
         if key_id
@@ -57,7 +66,7 @@ async def run_test(
         raise Conflict(
             "Nhà cung cấp đang tắt; bật lại trước khi kiểm tra.", code="provider_inactive"
         )
-    key = None if req.api_key else await selected_key(db, parent.id, req.key_id)
+    key = None if req.api_key else await selected_key(db, parent, req.key_id)
     fingerprint = configuration_identity(parent, key)
     key_id = key.id if key else None
     secret = req.api_key
@@ -70,7 +79,7 @@ async def run_test(
     extra = parent.extra_config or {}
     auth_scheme = (
         "anthropic"
-        if (extra.get("api_type") or extra.get("connection_family")) == "anthropic"
+        if extra.get("api_type") == "anthropic" or extra.get("connection_family") == "anthropic"
         else "bearer"
     )
     target = DiagnosticTarget(
@@ -110,7 +119,7 @@ async def run_test(
             .execution_options(populate_existing=True)
         )
     ).scalar_one_or_none()
-    current_key = await selected_key(db, parent.id, key_id) if key_id else None
+    current_key = await selected_key(db, current or parent, key_id) if key_id else None
     if (
         current is None
         or not current.is_active

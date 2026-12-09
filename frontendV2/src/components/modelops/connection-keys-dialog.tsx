@@ -134,17 +134,17 @@ export function ConnectionKeysDialog({
                             }
                             className={
                               k.status === "active"
-                                ? "h-4 text-[10px] bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/20"
-                                : "h-4 text-[10px]"
+                                ? "h-5 text-xs bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/20"
+                                : "h-5 text-xs"
                             }
                           >
                             {k.status === "active" ? "Hoạt động" : k.status}
                           </Badge>
-                          <span className="text-[10px] text-muted-foreground font-mono">
+                          <span className="text-xs text-muted-foreground font-mono">
                             Ưu tiên: {k.priority}
                           </span>
                         </div>
-                        <div className="font-mono text-muted-foreground text-[11px]">
+                        <div className="font-mono text-muted-foreground text-xs">
                           {k.masked_hint || "sk-••••••••"}
                         </div>
                       </div>

@@ -1859,6 +1859,46 @@ def test_extract_admin_header_parses_pipe_wrapped_rows_across_blank_lines_with_z
     assert "|" not in all_hdr_text
 
 
+def test_ordinary_qa_with_headings_or_tables_never_creates_unsolicited_draft():
+    q = "Ngành Công nghệ thông tin năm 2026 xét tuyển những tổ hợp môn nào và học phí bao nhiêu?"
+    rag_reply_headings = (
+        "### Ngành Công nghệ thông tin năm 2026\n"
+        "- Mã ngành: 7480201\n"
+        "- Chỉ tiêu: 182\n\n"
+        "### Học phí dự kiến\n"
+        "Học phí dự kiến khoảng 83–97 triệu đồng cho toàn khóa 4 năm."
+    )
+    text_a, draft_a = extract_document_draft(rag_reply_headings, q)
+    assert draft_a is None
+    assert "7480201" in text_a
+
+    rag_reply_table = (
+        "| Ngành | Mã ngành | Học phí |\n"
+        "| --- | --- | --- |\n"
+        "| Công nghệ thông tin | 7480201 | 83-97 triệu |"
+    )
+    _, draft_b = extract_document_draft(rag_reply_table, q)
+    assert draft_b is None
+
+    rogue_wrapped = (
+        '<<<DOCUMENT title="Ngành CNTT" layout="standard" format="docx">>>\n'
+        + rag_reply_headings
+        + "\n<<<END_DOCUMENT>>>"
+    )
+    text_c, draft_c = extract_document_draft(rogue_wrapped, q)
+    assert draft_c is None
+    assert "<<<DOCUMENT" not in text_c
+    assert "7480201" in text_c
+
+    # Explicit user request to export STILL creates a draft cleanly
+    _, draft_d = extract_document_draft(
+        rag_reply_headings,
+        "Xuất file docx thông tin ngành Công nghệ thông tin năm 2026 giúp mình",
+    )
+    assert draft_d is not None
+
+
+
 
 
 

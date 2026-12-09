@@ -365,6 +365,9 @@ def export_policy_prompt_addon(formats: list[ExportFormat]) -> str:
     )
     return (
         "\n\n[QUY TẮC SOẠN THẢO VĂN BẢN & TẠO TỆP]\n"
+        "- CHỈ TẠO TỆP KHI NGƯỜI DÙNG YÊU CẦU: Với các câu hỏi tra cứu, hỏi đáp, tư vấn thông thường "
+        "KHÔNG có yêu cầu soạn thảo văn bản hay xuất tệp, hãy trả lời trực tiếp bình thường; "
+        "TUYỆT ĐỐI KHÔNG dùng thẻ <<<DOCUMENT ...>>> và KHÔNG tự tạo bản thảo.\n"
         f"- CÁC ĐỊNH DẠNG ĐANG BẬT (ĐƯỢC PHÉP TẠO TỆP): {enabled_labels}.\n"
         f"- TẬP TRUNG ĐÚNG 1 ĐỊNH DẠNG NGƯỜI DÙNG YÊU CẦU: Chỉ làm việc và nhắc đúng định dạng người dùng yêu cầu "
         f"(nếu định dạng đó đang bật). KHÔNG tự ý liệt kê, gợi ý hay tạo tràn lan cả 3 loại tệp (DOCX, PDF, Excel) "
@@ -545,8 +548,19 @@ def _infer_layout(title: str, body: str) -> DocumentLayout:
     return "standard"
 
 
+_XML_CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _sanitize_xml_text(text: str) -> str:
+    """Strip ASCII control characters illegal in XML/DOCX/XLSX while preserving \\t, \\n, \\r."""
+    if not text:
+        return ""
+    return _XML_CONTROL_CHAR_RE.sub("", text)
+
+
 def _clean_title(raw: str, fallback: str = "Bản thảo văn bản") -> str:
-    cleaned = re.sub(r"^[#*\-\s]+", "", raw or "").strip()
+    cleaned = _sanitize_xml_text(raw or "")
+    cleaned = re.sub(r"^[#*\-\s]+", "", cleaned).strip()
     cleaned = re.sub(r"[*_`]+", "", cleaned).strip(" :.-")
     if not cleaned:
         return fallback
@@ -627,7 +641,7 @@ def _normalize_draft_markdown(markdown: str) -> str:
     Table rows stay single-line so Markdown table syntax stays intact; table cells
     are cleaned separately in ``_split_table_row``.
     """
-    decoded = _clean_html_entities(markdown or "")
+    decoded = _clean_html_entities(_sanitize_xml_text(markdown or ""))
     lines = decoded.splitlines()
     out: list[str] = []
     in_table = False
@@ -722,6 +736,14 @@ def extract_document_draft(
     if not raw:
         return raw, None
 
+    has_draft_intent = bool(_DRAFT_INTENT_RE.search(question or ""))
+    has_edit_intent = has_active_draft and bool(_DRAFT_EDIT_INTENT_RE.search(question or ""))
+    has_export_intent = (
+        has_draft_intent
+        or has_edit_intent
+        or requested_export_format(question) is not None
+    )
+
     match = _DOC_BLOCK_RE.search(raw) or _UNCLOSED_DOC_BLOCK_RE.search(raw)
     if match:
         attrs = dict(_ATTR_RE.findall(match.group("attrs") or ""))
@@ -729,8 +751,17 @@ def extract_document_draft(
         if not body:
             cleaned_empty = strip_document_markers(_DOC_BLOCK_RE.sub("", raw))
             return cleaned_empty or raw, None
-        # Guard against quantized models accidentally wrapping a clarifying question list in <<<DOCUMENT>>>.
-        if not force_heuristic and _is_clarifying_info_request(body):
+        # Guard against quantized models accidentally wrapping a clarifying question list
+        # or an ordinary Q&A reply in <<<DOCUMENT>>> when the user never asked for a document.
+        if not force_heuristic and (
+            _is_clarifying_info_request(body)
+            or (
+                question.strip()
+                and not has_export_intent
+                and not has_active_draft
+                and not _has_document_structure(body)
+            )
+        ):
             stripped_all = strip_document_markers(raw)
             return stripped_all or body, None
         title = _clean_title(attrs.get("title") or _extract_title_from_markdown(body, question))
@@ -771,15 +802,13 @@ def extract_document_draft(
     if not force_heuristic and _is_clarifying_info_request(cleaned_raw):
         return cleaned_raw, None
 
-    has_draft_intent = bool(_DRAFT_INTENT_RE.search(question or ""))
-    has_edit_intent = has_active_draft and bool(_DRAFT_EDIT_INTENT_RE.search(question or ""))
     looks_like_doc = (
         force_heuristic
-        or has_tables
         or has_doc_structure
-        or heading_count >= 2
-        or (heading_count >= 1 and len(cleaned_raw) >= 220)
-        or ((has_draft_intent or has_edit_intent) and len(cleaned_raw) >= 120)
+        or (
+            has_export_intent
+            and (has_tables or heading_count >= 1 or len(cleaned_raw) >= 120)
+        )
     )
     if not looks_like_doc:
         return cleaned_raw, None
@@ -1564,6 +1593,12 @@ def _remove_table_borders(table) -> None:
 
 def render_docx(draft: DocumentDraft) -> bytes:
     """Render a DocumentDraft into a print-ready A4 .docx compliant with Decree 30/2020/NĐ-CP Appendix I."""
+    draft = draft.model_copy(
+        update={
+            "title": _sanitize_xml_text(draft.title),
+            "markdown": _sanitize_xml_text(draft.markdown),
+        }
+    )
     doc = Document()
     section = doc.sections[0]
     # Decree 30/2020/NĐ-CP Appendix I: A4 portrait (210mm x 297mm), margins Top 20mm, Bottom 20mm, Left 30mm, Right 15mm
@@ -2011,12 +2046,16 @@ def render_docx(draft: DocumentDraft) -> bytes:
 
 
 def _safe_sheet_name(raw: str, used: set[str]) -> str:
-    cleaned = re.sub(r"[\[\]:*?/\\]", " ", raw or "").strip() or "DuLieu"
-    base = cleaned[:28].strip()
+    cleaned = _sanitize_xml_text(raw or "")
+    cleaned = re.sub(r"[\[\]:*?/\\]", " ", cleaned).strip(" '") or "DuLieu"
+    if cleaned.casefold() == "history":
+        cleaned = "LichSu"
+    base = cleaned[:28].strip(" '") or "DuLieu"
+    used_lower = {item.casefold() for item in used}
     candidate = base
     idx = 2
-    while candidate in used:
-        candidate = f"{base[:25]}_{idx}"
+    while candidate.casefold() in used_lower:
+        candidate = f"{base[:25].rstrip(' \'')}_{idx}"
         idx += 1
     used.add(candidate)
     return candidate
@@ -2039,7 +2078,7 @@ def render_xlsx(draft: DocumentDraft) -> bytes:
 
     def populate_sheet(ws, sheet_title: str, headers: list[str], rows: list[list[str]]) -> None:
         def text_cell(row: int, column: int, value: str):
-            cell = ws.cell(row=row, column=column, value=value)
+            cell = ws.cell(row=row, column=column, value=_sanitize_xml_text(str(value or "")))
             cell.data_type = "s"  # Draft cells are source text, including formula-like strings.
             return cell
 
@@ -2219,8 +2258,10 @@ async def render_pdf(draft: DocumentDraft) -> bytes:
 
 def safe_download_filename(title: str, fmt: ExportFormat) -> str:
     """Build a clean, filesystem-safe filename preserving Vietnamese readability."""
-    cleaned = unicodedata.normalize("NFC", title or "ban-thao").strip()
-    cleaned = re.sub(r'[\\/:*?"<>|\r\n]+', " ", cleaned)
+    cleaned = unicodedata.normalize("NFC", title or "ban-thao")
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", cleaned)
+    cleaned = re.sub(r'[\\/:*?"<>|]+', " ", cleaned)
+    cleaned = re.sub(r"\.{2,}", " ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
     if not cleaned:
         cleaned = "ban-thao"
@@ -2228,7 +2269,9 @@ def safe_download_filename(title: str, fmt: ExportFormat) -> str:
 
 
 def content_disposition_header(filename: str) -> str:
-    ascii_source = filename.replace("Đ", "D").replace("đ", "d")
+    safe_name = re.sub(r"[\x00-\x1f\x7f]+", " ", filename or "document")
+    safe_name = re.sub(r"\s+", " ", safe_name).strip() or "document"
+    ascii_source = safe_name.replace("Đ", "D").replace("đ", "d")
     ascii_fallback = (
         unicodedata.normalize("NFKD", ascii_source)
         .encode("ascii", "ignore")
@@ -2236,7 +2279,7 @@ def content_disposition_header(filename: str) -> str:
         .strip()
     )
     ascii_fallback = re.sub(r"[^A-Za-z0-9._-]+", "_", ascii_fallback).strip("_") or "document"
-    encoded = quote(filename, safe="")
+    encoded = quote(safe_name, safe="")
     return f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded}'
 
 

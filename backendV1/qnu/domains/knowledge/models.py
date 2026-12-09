@@ -127,6 +127,7 @@ class KBSource(Base):
         index=True,
     )
     title: Mapped[str] = mapped_column(String(255), nullable=False)
+    document_number: Mapped[str | None] = mapped_column(String(120), nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="stored")
     latest_revision_no: Mapped[int] = mapped_column(Integer, nullable=False)
     serving_revision_no: Mapped[int] = mapped_column(

@@ -15,11 +15,12 @@ from qnu.domains.rag.answer.decomposition import needs_decomposition
 IntentType = Literal["tabular_aggregation", "rule_reasoning", "direct_lookup"]
 
 _TABULAR_KEYWORDS = (
-    "liệt kê tất cả",
-    "liệt kê các",
-    "liệt kê danh sách",
+    "liệt kê tất cả các ngành",
+    "liệt kê các ngành",
+    "liệt kê danh sách ngành",
+    "liệt kê danh sách các ngành",
     "có bao nhiêu ngành",
-    "có bao nhiêu",
+    "có bao nhiêu chỉ tiêu",
     "danh sách các ngành",
     "những ngành nào",
     "tất cả ngành",
@@ -37,6 +38,15 @@ _TABULAR_KEYWORDS = (
     "ngành nào xét tổ hợp",
 )
 
+_LEGAL_NARRATIVE_CUES = (
+    "thông tư",
+    "nghị định",
+    "quyết định",
+    "hình thức kỷ luật",
+    "hành vi bị nghiêm cấm",
+    "hành vi sinh viên bị nghiêm cấm",
+)
+
 
 def _normalize_text(text: str) -> str:
     return " ".join(unicodedata.normalize("NFC", text or "").split()).casefold()
@@ -45,7 +55,9 @@ def _normalize_text(text: str) -> str:
 def classify_intent(question: str) -> IntentType:
     """Classify user question into tabular aggregation, rule reasoning, or direct lookup."""
     norm = _normalize_text(question)
-    if any(kw in norm for kw in _TABULAR_KEYWORDS):
+    if not any(cue in norm for cue in _LEGAL_NARRATIVE_CUES) and any(
+        kw in norm for kw in _TABULAR_KEYWORDS
+    ):
         return "tabular_aggregation"
     if needs_decomposition(question):
         return "rule_reasoning"

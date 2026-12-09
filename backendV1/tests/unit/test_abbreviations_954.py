@@ -235,7 +235,9 @@ def _wire(monkeypatch, catalog):
     )
     calls, embedded = [], []
 
-    async def lexical(db, run, allowed, text, count, chunk_ids=None, *, phrases=False):
+    async def lexical(
+        db, run, allowed, text, count, chunk_ids=None, *, phrases=False, chunk_out=None
+    ):
         calls.append({"text": text, "phrases": phrases})
         return []
 
@@ -244,6 +246,7 @@ def _wire(monkeypatch, catalog):
         return [0.5]
 
     monkeypatch.setattr(hybrid, "lexical", lexical)
+    monkeypatch.setattr(hybrid, "lexical_entity", AsyncMock(return_value=[]))
     monkeypatch.setattr(search_module, "resolve_workspace_access", AsyncMock())
     monkeypatch.setattr(search_module, "authorize", AsyncMock())
     monkeypatch.setattr(

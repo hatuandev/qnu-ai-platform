@@ -8,6 +8,7 @@ import {
   commitLifecycleAction,
   createLifecyclePreview,
   getLifecycleAction,
+  listPendingDeletions,
 } from "./requests";
 import type {
   LifecycleActionReceipt,
@@ -20,7 +21,41 @@ export const lifecycleKeys = {
 
   action: (workspaceId: string, actionId: string) =>
     [...lifecycleKeys.all, "action", workspaceId, actionId] as const,
+
+  deletions: (
+    workspaceId: string,
+    kind?: "collection" | "source",
+    collectionId?: string | null,
+  ) =>
+    [
+      ...lifecycleKeys.all,
+      "deletions",
+      workspaceId,
+      kind ?? "all",
+      collectionId ?? "all",
+    ] as const,
 };
+
+export function usePendingDeletionsQuery(
+  workspaceId?: string | null,
+  params?: { kind?: "collection" | "source"; collectionId?: string | null },
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: workspaceId
+      ? lifecycleKeys.deletions(workspaceId, params?.kind, params?.collectionId)
+      : [...lifecycleKeys.all, "deletions", "empty"],
+    queryFn: ({ signal }) => {
+      if (!workspaceId) throw new Error("workspaceId is required");
+      return listPendingDeletions(workspaceId, params, { signal });
+    },
+    enabled: Boolean(workspaceId && enabled),
+    refetchInterval: (query) => {
+      const items = query.state.data;
+      return items && items.length > 0 ? 2500 : false;
+    },
+  });
+}
 
 export function useLifecycleActionQuery(
   workspaceId?: string | null,
@@ -49,9 +84,15 @@ export function useLifecycleActionQuery(
 
 export function useCreateLifecyclePreviewMutation(workspaceId?: string | null) {
   return useMutation({
-    mutationFn: (data: LifecyclePreviewRequest) => {
+    mutationFn: ({
+      data,
+      signal,
+    }: {
+      data: LifecyclePreviewRequest;
+      signal?: AbortSignal;
+    }) => {
       if (!workspaceId) throw new Error("workspaceId is required");
-      return createLifecyclePreview(workspaceId, data);
+      return createLifecyclePreview(workspaceId, data, { signal });
     },
   });
 }
@@ -75,6 +116,12 @@ export function useCommitLifecycleActionMutation(workspaceId?: string | null) {
           lifecycleKeys.action(workspaceId, receipt.id),
           receipt,
         );
+        // Refresh active background deletions immediately so UI shows purge status
+        if (receipt.action === "delete") {
+          void queryClient.invalidateQueries({
+            queryKey: [...lifecycleKeys.all, "deletions", workspaceId],
+          });
+        }
         // If source delete, invalidate knowledge sources
         if (receipt.kind === "source") {
           void queryClient.invalidateQueries({

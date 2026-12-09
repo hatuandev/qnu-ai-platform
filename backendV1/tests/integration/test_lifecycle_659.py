@@ -464,3 +464,33 @@ def test_permanent_collection_delete_requires_admin(client):
     proposal = preview(client, workspace, "collection", collection["id"], "delete")
     assert proposal.status_code == 200, proposal.text
     assert proposal.json()["impact"]["restore_available"] is False
+
+
+def test_pending_collection_deletion_visible_and_conflicts_distinctly(client):
+    workspace = workspace_with_editor(client, "lifecycle-deleting-list")
+    add_member(client, workspace["id"], PLATFORM.actor_id, "admin")
+    as_actor(EDITOR)
+    collection = create_collection(client, workspace["id"], "Kho đang xóa")
+
+    as_actor(PLATFORM)
+    proposal = preview(client, workspace, "collection", collection["id"], "delete")
+    assert proposal.status_code == 200, proposal.text
+    accepted = accept(client, workspace, proposal)
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["status"] == "pending"
+
+    as_actor(EDITOR)
+    listed = client.get(
+        lifecycle(workspace) + "/deletions", params={"kind": "collection"}
+    )
+    assert listed.status_code == 200, listed.text
+    items = listed.json()
+    assert len(items) == 1
+    assert items[0]["resource_id"] == collection["id"]
+    assert items[0]["impact"]["resource_label"] == "Kho đang xóa"
+
+    duplicate = client.post(
+        f"{API}/workspaces/{workspace['id']}/collections", json={"name": "Kho đang xóa"}
+    )
+    assert duplicate.status_code == 409, duplicate.text
+    assert duplicate.json()["code"] == "collection_deleting"

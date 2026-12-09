@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified PostgreSQL and Qdrant Snapshot Backup Tool for QNU AI Platform.
+"""Unified PostgreSQL, MinIO/S3, and Qdrant Snapshot Backup Tool for QNU AI Platform.
 
 Complies with AGENTS.md:
 - Preserves audit trails, checksums, and source integrity.
@@ -77,6 +77,144 @@ def resolve_qdrant_api_key(env: dict[str, str] | None = None) -> str | None:
 def qdrant_headers(api_key: str | None) -> dict[str, str]:
     """Build Qdrant HTTP headers including api-key when configured."""
     return {"api-key": api_key} if api_key else {}
+
+
+def resolve_minio_config(env: dict[str, str] | None = None) -> dict[str, str]:
+    """Resolve MinIO/S3 configuration from process environment or .env defaults."""
+    defaults = env or {}
+
+    def _get(key: str, fallback: str = "") -> str:
+        val = os.environ.get(key)
+        if val is None or not val.strip():
+            val = defaults.get(key, fallback)
+        return (val or fallback).strip()
+
+    return {
+        "storage_driver": _get("STORAGE_DRIVER", "local").lower(),
+        "endpoint": _get("S3_ENDPOINT", "http://127.0.0.1:9000").rstrip("/"),
+        "access_key": _get("S3_ACCESS_KEY", ""),
+        "secret_key": _get("S3_SECRET_KEY", ""),
+        "bucket": _get("S3_BUCKET", "qnu-ai-documents"),
+    }
+
+
+def build_minio_client(minio_cfg: dict[str, str]):
+    """Build a boto3 S3 client configured for path-style MinIO/S3 access."""
+    import boto3
+    from botocore.config import Config
+
+    if not minio_cfg.get("access_key") or not minio_cfg.get("secret_key"):
+        raise RuntimeError(
+            "MinIO/S3 credentials (S3_ACCESS_KEY, S3_SECRET_KEY) are required for MinIO backup/restore."
+        )
+    return boto3.client(
+        "s3",
+        endpoint_url=minio_cfg["endpoint"],
+        aws_access_key_id=minio_cfg["access_key"],
+        aws_secret_access_key=minio_cfg["secret_key"],
+        config=Config(
+            signature_version="s3v4",
+            s3={"addressing_style": "path"},
+            max_pool_connections=16,
+            retries={"max_attempts": 3, "mode": "standard"},
+        ),
+    )
+
+
+def _validate_object_key(key: str) -> str:
+    cleaned = key.lstrip("/")
+    if not cleaned or ".." in Path(cleaned).parts:
+        raise ValueError(f"Unsafe object key in MinIO archive: {key!r}")
+    return cleaned
+
+
+def backup_minio_bucket(
+    minio_cfg: dict[str, str],
+    out_dir: Path,
+    *,
+    prefix: str = "",
+    client: Any | None = None,
+) -> dict[str, Any]:
+    """Stream all objects from a MinIO/S3 bucket into an uncompressed tar archive + metadata JSON.
+
+    Uses uncompressed tar because PDF/image payloads are already compressed and streaming keeps
+    memory constant even on multi-gigabyte buckets.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    bucket = minio_cfg["bucket"]
+    s3 = client or build_minio_client(minio_cfg)
+
+    tar_path = out_dir / "objects.tar"
+    meta_path = out_dir / "objects_manifest.json"
+    objects_meta: list[dict[str, Any]] = []
+    total_object_bytes = 0
+
+    paginator = s3.get_paginator("list_objects_v2")
+    paginate_kwargs: dict[str, Any] = {"Bucket": bucket}
+    if prefix:
+        paginate_kwargs["Prefix"] = prefix
+
+    with tarfile.open(tar_path, "w") as tar:
+        for page in paginator.paginate(**paginate_kwargs):
+            for entry in page.get("Contents", []):
+                key = entry["Key"]
+                if key.endswith("/") and entry.get("Size", 0) == 0:
+                    continue
+                safe_key = _validate_object_key(key)
+                resp = s3.get_object(Bucket=bucket, Key=key)
+                body = resp["Body"]
+                size = int(resp.get("ContentLength", entry.get("Size", 0)))
+                etag = str(resp.get("ETag") or entry.get("ETag") or "").strip('"')
+                content_type = str(resp.get("ContentType") or "application/octet-stream")
+                try:
+                    info = tarfile.TarInfo(name=safe_key)
+                    info.size = size
+                    tar.addfile(info, fileobj=body)
+                finally:
+                    close = getattr(body, "close", None)
+                    if callable(close):
+                        close()
+
+                objects_meta.append(
+                    {
+                        "key": safe_key,
+                        "size": size,
+                        "etag": etag,
+                        "content_type": content_type,
+                    }
+                )
+                total_object_bytes += size
+                if len(objects_meta) % 500 == 0:
+                    print(
+                        f"  -> MinIO progress: {len(objects_meta):,} objects "
+                        f"({total_object_bytes / 1024 / 1024:.1f} MB)..."
+                    )
+
+    meta_payload = {
+        "schema_version": "qnu.minio-backup/v1",
+        "bucket": bucket,
+        "prefix": prefix,
+        "object_count": len(objects_meta),
+        "total_object_bytes": total_object_bytes,
+        "objects": objects_meta,
+    }
+    meta_path.write_text(
+        json.dumps(meta_payload, ensure_ascii=False, separators=(",", ":")),
+        encoding="utf-8",
+    )
+
+    return {
+        "bucket": bucket,
+        "prefix": prefix,
+        "tar_file": tar_path.relative_to(out_dir.parent).as_posix(),
+        "tar_size_bytes": tar_path.stat().st_size,
+        "tar_sha256": compute_sha256(tar_path),
+        "manifest_file": meta_path.relative_to(out_dir.parent).as_posix(),
+        "manifest_size_bytes": meta_path.stat().st_size,
+        "manifest_sha256": compute_sha256(meta_path),
+        "object_count": len(objects_meta),
+        "total_object_bytes": total_object_bytes,
+    }
 
 
 async def backup_postgres_native(
@@ -454,6 +592,16 @@ def verify_backup(backup_dir: Path) -> dict[str, Any]:
                     raise ValueError(
                         f"PostgreSQL tar archive {rel_path} is missing schema_metadata.json."
                     )
+        elif target_file.name.endswith(".tar") and item.get("kind") == "minio":
+            with tarfile.open(target_file, "r:") as tar:
+                if item.get("object_count", 0) > 0 and tar.next() is None:
+                    raise ValueError(f"MinIO tar archive {rel_path} is unexpectedly empty.")
+        elif item.get("kind") == "minio_manifest":
+            meta_obj = json.loads(target_file.read_text(encoding="utf-8"))
+            if meta_obj.get("schema_version") != "qnu.minio-backup/v1":
+                raise ValueError(f"Unsupported MinIO manifest schema in {rel_path}.")
+            if len(meta_obj.get("objects") or []) != int(meta_obj.get("object_count", -1)):
+                raise ValueError(f"MinIO manifest object_count mismatch in {rel_path}.")
         elif target_file.name.endswith(".dump") or item_tool == "pg_dump_custom":
             with target_file.open("rb") as f:
                 magic = f.read(5)
@@ -491,8 +639,9 @@ async def run_backup(
     retention_keep: int | None = None,
     pg_tool: str = "auto",
     verify_immediately: bool = True,
+    minio_prefix: str = "",
 ) -> dict[str, Any]:
-    """Execute complete system backup workflow for PostgreSQL and Qdrant."""
+    """Execute complete system backup workflow for PostgreSQL, MinIO/S3, and Qdrant."""
     env = load_env_defaults()
     db_dsn = (
         os.environ.get("DATABASE_URL")
@@ -505,6 +654,7 @@ async def run_backup(
         or "http://127.0.0.1:6333"
     )
     qdrant_api_key = resolve_qdrant_api_key(env)
+    minio_cfg = resolve_minio_config(env)
 
     now_utc = datetime.datetime.now(datetime.UTC)
     timestamp_str = now_utc.strftime("%Y%m%d_%H%M%S")
@@ -564,7 +714,58 @@ async def run_backup(
                 )
             print(f"[OK] Qdrant backup completed: {len(qdrant_items)} collections snapshot.")
 
-        # 3. Create Manifest
+        # 3. MinIO / S3 Storage Backup
+        if target in {"all", "minio"}:
+            print("\n--- 3. MinIO / S3 Bucket Backup ---")
+            if minio_cfg["storage_driver"] != "s3":
+                if target == "minio":
+                    raise RuntimeError(
+                        f"STORAGE_DRIVER is '{minio_cfg['storage_driver']}', not 's3'; "
+                        "cannot run --target minio."
+                    )
+                print(
+                    f"  [INFO] STORAGE_DRIVER={minio_cfg['storage_driver']}; skipping MinIO/S3 backup."
+                )
+            else:
+                minio_dir = current_backup_dir / "minio"
+                minio_info = await asyncio.to_thread(
+                    backup_minio_bucket,
+                    minio_cfg,
+                    minio_dir,
+                    prefix=minio_prefix,
+                )
+                manifest_items.append(
+                    {
+                        "kind": "minio_manifest",
+                        "bucket": minio_info["bucket"],
+                        "prefix": minio_info["prefix"],
+                        "path": minio_info["manifest_file"],
+                        "size_bytes": minio_info["manifest_size_bytes"],
+                        "sha256": minio_info["manifest_sha256"],
+                        "object_count": minio_info["object_count"],
+                    }
+                )
+                manifest_items.append(
+                    {
+                        "kind": "minio",
+                        "bucket": minio_info["bucket"],
+                        "prefix": minio_info["prefix"],
+                        "path": minio_info["tar_file"],
+                        "manifest_path": minio_info["manifest_file"],
+                        "format": "tar",
+                        "size_bytes": minio_info["tar_size_bytes"],
+                        "sha256": minio_info["tar_sha256"],
+                        "object_count": minio_info["object_count"],
+                        "total_object_bytes": minio_info["total_object_bytes"],
+                    }
+                )
+                print(
+                    f"[OK] MinIO backup completed ({minio_info['bucket']}): "
+                    f"{minio_info['object_count']:,} objects | "
+                    f"{minio_info['total_object_bytes'] / 1024 / 1024:.1f} MB"
+                )
+
+        # 4. Create Manifest
         manifest = {
             "schema_version": "qnu.system-backup/v1",
             "backup_id": backup_id,
@@ -610,13 +811,18 @@ async def run_backup(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Unified PostgreSQL and Qdrant Backup for QNU AI Platform"
+        description="Unified PostgreSQL, MinIO/S3, and Qdrant Backup for QNU AI Platform"
     )
     parser.add_argument(
         "--target",
-        choices=["all", "postgres", "qdrant"],
+        choices=["all", "postgres", "qdrant", "minio"],
         default="all",
         help="Target subsystem to backup (default: all)",
+    )
+    parser.add_argument(
+        "--minio-prefix",
+        default="",
+        help="Optional S3 key prefix to restrict MinIO backup (default: entire bucket)",
     )
     parser.add_argument(
         "--out-dir",
@@ -688,6 +894,7 @@ def main(argv: list[str] | None = None) -> int:
                 retention_keep=args.retention_keep,
                 pg_tool=args.pg_tool,
                 verify_immediately=not args.no_verify,
+                minio_prefix=args.minio_prefix,
             )
         )
         return 0

@@ -38,6 +38,8 @@ class Settings(BaseSettings):
     ALLOWED_ORIGINS: str = "http://localhost:3000"
 
     DATABASE_URL: str = "postgresql+asyncpg://localhost/qnu_backend_v1"
+    DB_POOL_SIZE: int = Field(default=20, ge=1, le=200)
+    DB_MAX_OVERFLOW: int = Field(default=30, ge=0, le=200)
     REDIS_URL: str = "redis://localhost:6379/3"
     QUEUE_NAME: str = "qnu:v1:jobs"
     CACHE_NAMESPACE: str = "qnu:v1:cache:"
@@ -74,7 +76,7 @@ class Settings(BaseSettings):
 
     # OCR processing (Context640). Values are pinned into every run fingerprint.
     OCR_RENDER_DPI: int = Field(default=144, ge=72, le=300)
-    OCR_MAX_PAGES: int = Field(default=300, ge=1, le=2000)
+    OCR_MAX_PAGES: int = Field(default=1000, ge=1, le=2000)
     OCR_MAX_PAGE_BYTES: int = Field(default=8 * 1024 * 1024, ge=65536)
     # Optional operator override for legacy image OCR; MinerU does not use LLM tokens.
     OCR_MAX_OUTPUT_TOKENS: int | None = Field(default=None, ge=1)
@@ -82,6 +84,20 @@ class Settings(BaseSettings):
     OCR_RUN_MAX_ATTEMPTS: int = Field(default=2, ge=1, le=5)
     OCR_LEASE_SECONDS: int = Field(default=900, ge=60)
     OCR_DISPATCH_ENABLED: bool = True
+    OCR_SPELLING_VISUAL_PROVIDER_ID: str | None = None
+    # MinerU & OCR provider admission / resilience controls.
+    MINERU_MAX_CONCURRENCY: int = Field(default=1, ge=1, le=32)
+    MINERU_JOB_COOLDOWN_SECONDS: float = Field(default=1.5, ge=0.0, le=60.0)
+    MINERU_POLL_TIMEOUT_SECONDS: float = Field(default=1800.0, ge=10.0, le=86400.0)
+    MINERU_HTTP_TIMEOUT_SECONDS: float = Field(default=60.0, gt=0.0, le=600.0)
+    MINERU_HTTP_MAX_RETRIES: int = Field(default=3, ge=0, le=10)
+    MINERU_RETRY_BACKOFF_SECONDS: float = Field(default=1.0, ge=0.0, le=30.0)
+    MINERU_LOCK_TIMEOUT_SECONDS: float = Field(default=3600.0, ge=5.0, le=86400.0)
+    MINERU_CLEANUP_TASKS: bool = False
+    # Mistral Document OCR admission & HTTP timeout controls.
+    MISTRAL_OCR_MAX_CONCURRENCY: int = Field(default=5, ge=1, le=32)
+    MISTRAL_OCR_COOLDOWN_SECONDS: float = Field(default=0.0, ge=0.0, le=60.0)
+    MISTRAL_OCR_HTTP_TIMEOUT_SECONDS: float = Field(default=180.0, gt=0.0, le=600.0)
     COMPILER_LEASE_SECONDS: int = Field(default=900, ge=60)
     # Independent parts may overlap, but the provider is shared with every other
     # caller: keep this small and below the server's own concurrency.
@@ -103,6 +119,9 @@ class Settings(BaseSettings):
         description="Cho phép xóa sạch toàn bộ dữ liệu hệ thống và nạp lại dữ liệu mẫu.",
     )
     PUBLIC_CHATBOT_SESSION_TTL_SECONDS: int = Field(default=1800, ge=60, le=86400)
+    # Per-IP anti-abuse ceilings for anonymous public chat; 0 disables the hourly cap.
+    PUBLIC_CHATBOT_SESSIONS_PER_HOUR: int = Field(default=60, ge=0, le=10000)
+    PUBLIC_CHATBOT_TURNS_PER_HOUR: int = Field(default=300, ge=0, le=100000)
     # 0 disables exact answer reuse; keep it off until callers are rate limited.
     ANSWER_CACHE_TTL_SECONDS: int = Field(default=0, ge=0, le=86400)
     # Semantic Cache: reuse answers for equivalent queries bound to (workspace, index_run).
@@ -117,6 +136,7 @@ class Settings(BaseSettings):
     INDEX_MAX_ATTEMPTS: int = Field(default=3, ge=1, le=10)
     INDEX_RETAIN_INACTIVE: int = Field(default=1, ge=0)
     INDEX_RETIRE_AFTER_SECONDS: int = Field(default=86400, ge=0)
+    INDEX_SYNC_DEBOUNCE_SECONDS: int = Field(default=8, ge=0, le=300)
     XLSX_MAX_ROWS: int = Field(
         default=500,
         ge=1,

@@ -15,7 +15,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from qnu.domains.knowledge.index.artifact_cache import (
     get_revision_bytes,
+    is_revision_verified,
     set_revision_bytes,
+    set_revision_verified,
 )
 from qnu.domains.knowledge.policies.access import (
     WRITE_ROLES,
@@ -41,6 +43,8 @@ class RevisionScope:
     size_bytes: int
     sha256: str
     storage_key: str
+    collection_name: str = ""
+    source_title: str = ""
 
     @property
     def extension(self) -> str:
@@ -55,8 +59,8 @@ async def resolve_revision_scope(
     revision_id: str,
 ) -> RevisionScope:
     """Walk the whole chain; a mismatch anywhere is a 404, never a partial match."""
-    await load_collection(db, workspace_id, collection_id)
-    await load_source(db, workspace_id, collection_id, source_id)
+    collection = await load_collection(db, workspace_id, collection_id)
+    source = await load_source(db, workspace_id, collection_id, source_id)
     revision = await load_revision(db, workspace_id, source_id, revision_id)
     if revision.collection_id != collection_id:
         raise AppException(
@@ -76,6 +80,8 @@ async def resolve_revision_scope(
         size_bytes=revision.size_bytes,
         sha256=revision.sha256,
         storage_key=revision.storage_key,
+        collection_name=collection.name,
+        source_title=source.title,
     )
 
 
@@ -105,7 +111,21 @@ async def read_revision_bytes(blob_store: BlobStore, scope: RevisionScope) -> by
             title="Tệp gốc không toàn vẹn",
         )
     set_revision_bytes(scope.storage_key, scope.sha256, payload)
+    set_revision_verified(scope.storage_key, scope.size_bytes, scope.sha256)
     return payload
 
 
-__all__ = ["WRITE_ROLES", "RevisionScope", "read_revision_bytes", "resolve_revision_scope"]
+async def verify_revision_bytes(blob_store: BlobStore, scope: RevisionScope) -> None:
+    """Verify the stored revision exists and matches checksum without pinning raw PDF bytes."""
+    if is_revision_verified(scope.storage_key, scope.size_bytes, scope.sha256):
+        return
+    await read_revision_bytes(blob_store, scope)
+
+
+__all__ = [
+    "WRITE_ROLES",
+    "RevisionScope",
+    "read_revision_bytes",
+    "resolve_revision_scope",
+    "verify_revision_bytes",
+]

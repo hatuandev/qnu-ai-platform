@@ -8,19 +8,17 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
+import { knowledgeKeys } from "../knowledge/queries";
 import {
   acknowledgeOcrWarnings,
   bulkIgnoreTextReviewSuggestions,
+  type CancelReviewRequest,
+  cancelTextReview,
   type DetectionResponse,
-  type DetectRequest,
-  detectTextReview,
   getSpellingStatus,
   getTextReview,
-  getTextReviewCheck,
-  getTextReviewJson,
-  getTextReviewMarkdown,
+  importOcrBundle,
   listTextReviewChecks,
-  listTextReviewVersions,
   type RerunReviewRequest,
   rerunTextReview,
   type SaveReview,
@@ -29,6 +27,28 @@ import {
   saveTextReview,
   setTextReviewDisposition,
 } from "./requests";
+
+type OcrScope = {
+  workspaceId: string;
+  collectionId: string;
+  sourceId: string;
+  revisionId: string;
+  runId: string;
+};
+
+function requireOcrScope(
+  workspaceId: string | null | undefined,
+  collectionId: string | null | undefined,
+  sourceId: string | null | undefined,
+  revisionId: string | null | undefined,
+  runId: string | null | undefined,
+  context: string,
+): OcrScope {
+  if (!workspaceId || !collectionId || !sourceId || !revisionId || !runId) {
+    throw new Error(`Missing required parameters ${context}`);
+  }
+  return { workspaceId, collectionId, sourceId, revisionId, runId };
+}
 
 export const ocrReviewKeys = {
   all: ["v1", "ocr-review"] as const,
@@ -44,44 +64,6 @@ export const ocrReviewKeys = {
     [
       ...ocrReviewKeys.all,
       "review",
-      workspaceId,
-      collectionId,
-      sourceId,
-      revisionId,
-      runId,
-      version ?? "latest",
-    ] as const,
-
-  markdown: (
-    workspaceId: string,
-    collectionId: string,
-    sourceId: string,
-    revisionId: string,
-    runId: string,
-    version?: number,
-  ) =>
-    [
-      ...ocrReviewKeys.all,
-      "markdown",
-      workspaceId,
-      collectionId,
-      sourceId,
-      revisionId,
-      runId,
-      version ?? "latest",
-    ] as const,
-
-  json: (
-    workspaceId: string,
-    collectionId: string,
-    sourceId: string,
-    revisionId: string,
-    runId: string,
-    version?: number,
-  ) =>
-    [
-      ...ocrReviewKeys.all,
-      "json",
       workspaceId,
       collectionId,
       sourceId,
@@ -109,25 +91,6 @@ export const ocrReviewKeys = {
       version ?? "latest",
     ] as const,
 
-  check: (
-    workspaceId: string,
-    collectionId: string,
-    sourceId: string,
-    revisionId: string,
-    runId: string,
-    checkId: string,
-  ) =>
-    [
-      ...ocrReviewKeys.all,
-      "check",
-      workspaceId,
-      collectionId,
-      sourceId,
-      revisionId,
-      runId,
-      checkId,
-    ] as const,
-
   checksAll: (
     workspaceId: string,
     collectionId: string,
@@ -145,39 +108,34 @@ export const ocrReviewKeys = {
       runId,
     ] as const,
 
-  checkAll: (
-    workspaceId: string,
+  spellingSummary: (
+    workspaceId: string | null | undefined,
     collectionId: string,
     sourceId: string,
     revisionId: string,
     runId: string,
+    version?: number,
   ) =>
-    [
-      ...ocrReviewKeys.all,
-      "check",
-      workspaceId,
-      collectionId,
-      sourceId,
-      revisionId,
-      runId,
-    ] as const,
-
-  versions: (
-    workspaceId: string,
-    collectionId: string,
-    sourceId: string,
-    revisionId: string,
-    runId: string,
-  ) =>
-    [
-      ...ocrReviewKeys.all,
-      "versions",
-      workspaceId,
-      collectionId,
-      sourceId,
-      revisionId,
-      runId,
-    ] as const,
+    version === undefined
+      ? ([
+          ...ocrReviewKeys.all,
+          "spelling-summary",
+          workspaceId,
+          collectionId,
+          sourceId,
+          revisionId,
+          runId,
+        ] as const)
+      : ([
+          ...ocrReviewKeys.all,
+          "spelling-summary",
+          workspaceId,
+          collectionId,
+          sourceId,
+          revisionId,
+          runId,
+          version,
+        ] as const),
 };
 
 export function useTextReviewQuery(
@@ -203,97 +161,20 @@ export function useTextReviewQuery(
         )
       : [...ocrReviewKeys.all, "review", "empty"],
     queryFn: ({ signal }) => {
-      if (!workspaceId || !collectionId || !sourceId || !revisionId || !runId) {
-        throw new Error("Missing required parameters for text review");
-      }
+      const s = requireOcrScope(
+        workspaceId,
+        collectionId,
+        sourceId,
+        revisionId,
+        runId,
+        "for text review",
+      );
       return getTextReview(
-        workspaceId,
-        collectionId,
-        sourceId,
-        revisionId,
-        runId,
-        version,
-        { signal },
-      );
-    },
-    enabled,
-    staleTime: 30_000,
-  });
-}
-
-export function useTextReviewMarkdownQuery(
-  workspaceId?: string | null,
-  collectionId?: string | null,
-  sourceId?: string | null,
-  revisionId?: string | null,
-  runId?: string | null,
-  version?: number,
-) {
-  const enabled = Boolean(
-    workspaceId && collectionId && sourceId && revisionId && runId,
-  );
-  return useQuery({
-    queryKey: enabled
-      ? ocrReviewKeys.markdown(
-          workspaceId as string,
-          collectionId as string,
-          sourceId as string,
-          revisionId as string,
-          runId as string,
-          version,
-        )
-      : [...ocrReviewKeys.all, "markdown", "empty"],
-    queryFn: ({ signal }) => {
-      if (!workspaceId || !collectionId || !sourceId || !revisionId || !runId) {
-        throw new Error("Missing required parameters for text review markdown");
-      }
-      return getTextReviewMarkdown(
-        workspaceId,
-        collectionId,
-        sourceId,
-        revisionId,
-        runId,
-        version,
-        { signal },
-      );
-    },
-    enabled,
-    staleTime: 30_000,
-  });
-}
-
-export function useTextReviewJsonQuery(
-  workspaceId?: string | null,
-  collectionId?: string | null,
-  sourceId?: string | null,
-  revisionId?: string | null,
-  runId?: string | null,
-  version?: number,
-) {
-  const enabled = Boolean(
-    workspaceId && collectionId && sourceId && revisionId && runId,
-  );
-  return useQuery({
-    queryKey: enabled
-      ? ocrReviewKeys.json(
-          workspaceId as string,
-          collectionId as string,
-          sourceId as string,
-          revisionId as string,
-          runId as string,
-          version,
-        )
-      : [...ocrReviewKeys.all, "json", "empty"],
-    queryFn: ({ signal }) => {
-      if (!workspaceId || !collectionId || !sourceId || !revisionId || !runId) {
-        throw new Error("Missing required parameters for text review json");
-      }
-      return getTextReviewJson(
-        workspaceId,
-        collectionId,
-        sourceId,
-        revisionId,
-        runId,
+        s.workspaceId,
+        s.collectionId,
+        s.sourceId,
+        s.revisionId,
+        s.runId,
         version,
         { signal },
       );
@@ -311,7 +192,7 @@ export function useTextReviewChecksQuery(
   runId?: string | null,
   version?: number,
   options?: {
-    shouldPoll?: (checks: DetectionResponse[] | undefined) => boolean;
+    shouldPoll?: (checks: DetectionResponse[] | undefined) => boolean | number;
   },
 ) {
   const enabled = Boolean(
@@ -329,23 +210,31 @@ export function useTextReviewChecksQuery(
         )
       : [...ocrReviewKeys.all, "checks", "empty"],
     queryFn: ({ signal }) => {
-      if (!workspaceId || !collectionId || !sourceId || !revisionId || !runId) {
-        throw new Error("Missing required parameters for text review checks");
-      }
-      return listTextReviewChecks(
+      const s = requireOcrScope(
         workspaceId,
         collectionId,
         sourceId,
         revisionId,
         runId,
+        "for text review checks",
+      );
+      return listTextReviewChecks(
+        s.workspaceId,
+        s.collectionId,
+        s.sourceId,
+        s.revisionId,
+        s.runId,
         version,
         { signal },
       );
     },
     enabled,
-    staleTime: 10_000,
-    refetchInterval: (query) =>
-      options?.shouldPoll?.(query.state.data) ? 5000 : false,
+    staleTime: 2_000,
+    refetchInterval: (query) => {
+      const next = options?.shouldPoll?.(query.state.data);
+      if (typeof next === "number") return next;
+      return next ? 2500 : false;
+    },
   });
 }
 
@@ -357,18 +246,17 @@ export function useSpellingStatusQuery(
   runId: string,
   version: number,
   isPreparing: boolean,
+  awaitingStart = false,
 ) {
   return useQuery({
-    queryKey: [
-      ...ocrReviewKeys.all,
-      "spelling-summary",
+    queryKey: ocrReviewKeys.spellingSummary(
       workspaceId,
       collectionId,
       sourceId,
       revisionId,
       runId,
       version,
-    ],
+    ),
     queryFn: ({ signal }) => {
       if (!workspaceId)
         throw new Error("Missing workspace for spelling status");
@@ -385,97 +273,14 @@ export function useSpellingStatusQuery(
     enabled: Boolean(
       workspaceId && collectionId && sourceId && revisionId && runId,
     ),
-    staleTime: 5_000,
+    staleTime: 2_000,
     refetchInterval: (query) => {
+      if (awaitingStart) return 1000;
       const status = query.state.data;
-      return status?.running || (isPreparing && !status?.check) ? 5000 : false;
+      if (status?.running) return 2500;
+      if (isPreparing && !status?.check) return 2000;
+      return false;
     },
-  });
-}
-
-export function useTextReviewCheckQuery(
-  workspaceId?: string | null,
-  collectionId?: string | null,
-  sourceId?: string | null,
-  revisionId?: string | null,
-  runId?: string | null,
-  checkId?: string | null,
-) {
-  const enabled = Boolean(
-    workspaceId && collectionId && sourceId && revisionId && runId && checkId,
-  );
-  return useQuery({
-    queryKey: enabled
-      ? ocrReviewKeys.check(
-          workspaceId as string,
-          collectionId as string,
-          sourceId as string,
-          revisionId as string,
-          runId as string,
-          checkId as string,
-        )
-      : [...ocrReviewKeys.all, "check", "empty"],
-    queryFn: ({ signal }) => {
-      if (
-        !workspaceId ||
-        !collectionId ||
-        !sourceId ||
-        !revisionId ||
-        !runId ||
-        !checkId
-      ) {
-        throw new Error("Missing required parameters for text review check");
-      }
-      return getTextReviewCheck(
-        workspaceId,
-        collectionId,
-        sourceId,
-        revisionId,
-        runId,
-        checkId,
-        { signal },
-      );
-    },
-    enabled,
-    staleTime: 30_000,
-  });
-}
-
-export function useTextReviewVersionsQuery(
-  workspaceId?: string | null,
-  collectionId?: string | null,
-  sourceId?: string | null,
-  revisionId?: string | null,
-  runId?: string | null,
-) {
-  const enabled = Boolean(
-    workspaceId && collectionId && sourceId && revisionId && runId,
-  );
-  return useQuery({
-    queryKey: enabled
-      ? ocrReviewKeys.versions(
-          workspaceId as string,
-          collectionId as string,
-          sourceId as string,
-          revisionId as string,
-          runId as string,
-        )
-      : [...ocrReviewKeys.all, "versions", "empty"],
-    queryFn: ({ signal }) => {
-      if (!workspaceId || !collectionId || !sourceId || !revisionId || !runId) {
-        throw new Error("Missing required parameters for text review versions");
-      }
-      return listTextReviewVersions(
-        workspaceId,
-        collectionId,
-        sourceId,
-        revisionId,
-        runId,
-        { signal },
-      );
-    },
-    enabled,
-    staleTime: 30_000,
   });
 }
 
@@ -495,15 +300,20 @@ export function useSaveTextReviewMutation(
       body: SaveReview;
       idempotencyKey: string;
     }) => {
-      if (!workspaceId || !collectionId || !sourceId || !revisionId || !runId) {
-        throw new Error("Missing required parameters to save text review");
-      }
-      return saveTextReview(
+      const s = requireOcrScope(
         workspaceId,
         collectionId,
         sourceId,
         revisionId,
         runId,
+        "to save text review",
+      );
+      return saveTextReview(
+        s.workspaceId,
+        s.collectionId,
+        s.sourceId,
+        s.revisionId,
+        s.runId,
         body,
         idempotencyKey,
       );
@@ -514,7 +324,7 @@ export function useSaveTextReviewMutation(
   });
 }
 
-export function useDetectTextReviewMutation(
+export function useCancelTextReviewMutation(
   workspaceId?: string | null,
   collectionId?: string | null,
   sourceId?: string | null,
@@ -523,28 +333,27 @@ export function useDetectTextReviewMutation(
 ) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({
-      body,
-      idempotencyKey,
-    }: {
-      body: DetectRequest;
-      idempotencyKey: string;
-    }) => {
-      if (!workspaceId || !collectionId || !sourceId || !revisionId || !runId) {
-        throw new Error("Missing required parameters to detect text review");
-      }
-      return detectTextReview(
+    mutationFn: (body: CancelReviewRequest) => {
+      const s = requireOcrScope(
         workspaceId,
         collectionId,
         sourceId,
         revisionId,
         runId,
+        "to cancel text review",
+      );
+      return cancelTextReview(
+        s.workspaceId,
+        s.collectionId,
+        s.sourceId,
+        s.revisionId,
+        s.runId,
         body,
-        idempotencyKey,
       );
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ocrReviewKeys.all });
+      void queryClient.invalidateQueries({ queryKey: knowledgeKeys.all });
     },
   });
 }
@@ -559,50 +368,35 @@ export function useRerunTextReviewMutation(
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (body: RerunReviewRequest) => {
-      if (!workspaceId || !collectionId || !sourceId || !revisionId || !runId) {
-        throw new Error("Missing required parameters to rerun text review");
-      }
-      return rerunTextReview(
+      const s = requireOcrScope(
         workspaceId,
         collectionId,
         sourceId,
         revisionId,
         runId,
+        "to rerun text review",
+      );
+      return rerunTextReview(
+        s.workspaceId,
+        s.collectionId,
+        s.sourceId,
+        s.revisionId,
+        s.runId,
         body,
       );
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ocrReviewKeys.all });
+      void queryClient.invalidateQueries({ queryKey: knowledgeKeys.all });
     },
   });
 }
 
 function storeUpdatedCheck(
   queryClient: QueryClient,
-  scope: {
-    workspaceId: string;
-    collectionId: string;
-    sourceId: string;
-    revisionId: string;
-    runId: string;
-  },
+  scope: OcrScope,
   updated: DetectionResponse,
 ) {
-  queryClient.setQueryData(
-    ocrReviewKeys.check(
-      scope.workspaceId,
-      scope.collectionId,
-      scope.sourceId,
-      scope.revisionId,
-      scope.runId,
-      updated.id,
-    ),
-    updated,
-  );
-  const replaceCheck = (
-    checks: DetectionResponse[] | undefined,
-  ): DetectionResponse[] | undefined =>
-    checks?.map((check) => (check.id === updated.id ? updated : check));
   queryClient.setQueriesData<DetectionResponse[]>(
     {
       queryKey: ocrReviewKeys.checksAll(
@@ -613,18 +407,17 @@ function storeUpdatedCheck(
         scope.runId,
       ),
     },
-    replaceCheck,
+    (checks) =>
+      checks?.map((check) => (check.id === updated.id ? updated : check)),
   );
   void queryClient.invalidateQueries({
-    queryKey: [
-      ...ocrReviewKeys.all,
-      "spelling-summary",
+    queryKey: ocrReviewKeys.spellingSummary(
       scope.workspaceId,
       scope.collectionId,
       scope.sourceId,
       scope.revisionId,
       scope.runId,
-    ],
+    ),
   });
 }
 
@@ -644,17 +437,20 @@ export function useSetTextReviewDispositionMutation(
       checkId: string;
       body: SpellingDisposition;
     }) => {
-      if (!workspaceId || !collectionId || !sourceId || !revisionId || !runId) {
-        throw new Error(
-          "Missing required parameters to set a spelling disposition",
-        );
-      }
-      return setTextReviewDisposition(
+      const s = requireOcrScope(
         workspaceId,
         collectionId,
         sourceId,
         revisionId,
         runId,
+        "to set a spelling disposition",
+      );
+      return setTextReviewDisposition(
+        s.workspaceId,
+        s.collectionId,
+        s.sourceId,
+        s.revisionId,
+        s.runId,
         checkId,
         body,
       );
@@ -688,17 +484,20 @@ export function useBulkIgnoreTextReviewSuggestionsMutation(
       checkId: string;
       body: SpellingDispositionBatch;
     }) => {
-      if (!workspaceId || !collectionId || !sourceId || !revisionId || !runId) {
-        throw new Error(
-          "Missing required parameters to ignore spelling suggestions",
-        );
-      }
-      return bulkIgnoreTextReviewSuggestions(
+      const s = requireOcrScope(
         workspaceId,
         collectionId,
         sourceId,
         revisionId,
         runId,
+        "to ignore spelling suggestions",
+      );
+      return bulkIgnoreTextReviewSuggestions(
+        s.workspaceId,
+        s.collectionId,
+        s.sourceId,
+        s.revisionId,
+        s.runId,
         checkId,
         body,
       );
@@ -726,22 +525,64 @@ export function useAcknowledgeOcrWarningsMutation(
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (body: { reason: string }) => {
-      if (!workspaceId || !collectionId || !sourceId || !revisionId || !runId) {
-        throw new Error(
-          "Missing required parameters to acknowledge OCR warnings",
-        );
-      }
-      return acknowledgeOcrWarnings(
+      const s = requireOcrScope(
         workspaceId,
         collectionId,
         sourceId,
         revisionId,
         runId,
+        "to acknowledge OCR warnings",
+      );
+      return acknowledgeOcrWarnings(
+        s.workspaceId,
+        s.collectionId,
+        s.sourceId,
+        s.revisionId,
+        s.runId,
         body,
       );
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ocrReviewKeys.all });
+    },
+  });
+}
+
+export function useImportOcrBundleMutation(
+  workspaceId?: string | null,
+  collectionId?: string | null,
+  sourceId?: string | null,
+  revisionId?: string | null,
+) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (params: { file: File; idempotencyKey?: string }) => {
+      if (!workspaceId || !collectionId || !sourceId || !revisionId) {
+        throw new Error("Thiếu thông tin tài liệu để nhập gói OCR.");
+      }
+      return importOcrBundle(
+        workspaceId,
+        collectionId,
+        sourceId,
+        revisionId,
+        params.file,
+        params.idempotencyKey,
+      );
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ocrReviewKeys.all });
+      if (workspaceId && collectionId && sourceId) {
+        void queryClient.invalidateQueries({
+          queryKey: knowledgeKeys.sourceSummary(
+            workspaceId,
+            collectionId,
+            sourceId,
+          ),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: knowledgeKeys.source(workspaceId, collectionId, sourceId),
+        });
+      }
     },
   });
 }

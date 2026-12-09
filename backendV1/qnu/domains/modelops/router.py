@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query, status
+import json
+
+from fastapi import APIRouter, Depends, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from qnu.api.dependencies import get_actor, get_db
 from qnu.domains.identity.actor import AuthActor
 from qnu.domains.identity.permissions import require_permission
-from qnu.domains.modelops import document_processing
+from qnu.domains.modelops import config_transfer, document_processing
 from qnu.domains.modelops.catalog.service import catalog_service
 from qnu.domains.modelops.diagnostics.summary import provider_summaries
 from qnu.domains.modelops.keys.service import key_service
-from qnu.domains.modelops.models import ModelDefaults, Provider, ProviderKey
+from qnu.domains.modelops.models import ModelDefaults, Provider, ProviderKey, utcnow
 from qnu.domains.modelops.providers.service import (
     provider_payload,
     provider_service,
@@ -28,6 +30,7 @@ from qnu.domains.modelops.schemas import (
     KeyRevokeRequest,
     KeyRotateRequest,
     ModelOpsEventResponse,
+    ModelUsageSummaryResponse,
     ProviderCreateRequest,
     ProviderResponse,
     ProviderSummaryItem,
@@ -50,6 +53,16 @@ async def configuration_events(
         ModelOpsEventResponse.model_validate(row)
         for row in await usage_service.configuration_events(db, actor, limit)
     ]
+
+
+@router.get("/usage/summary", response_model=ModelUsageSummaryResponse)
+async def model_usage_summary(
+    days: int | None = Query(None, ge=1, le=365),
+    db: AsyncSession = Depends(get_db),
+    actor: AuthActor = Depends(require_permission("ai.models.manage")),
+) -> ModelUsageSummaryResponse:
+    summary = await usage_service.model_usage_summary(db, actor, days=days)
+    return ModelUsageSummaryResponse(**summary)
 
 
 def _provider_out(provider: Provider) -> ProviderResponse:
@@ -85,6 +98,7 @@ def _defaults_out(row: ModelDefaults | None) -> DefaultsResponse:
         rerank_model=row.rerank_model,
         ocr_provider_id=row.ocr_provider_id,
         ocr_model=row.ocr_model,
+        chat_visible_provider_ids=row.chat_visible_provider_ids,
         updated_by=row.updated_by,
         updated_at=row.updated_at,
     )
@@ -275,6 +289,65 @@ async def get_defaults(
     return _defaults_out(await catalog_service.get_defaults(db))
 
 
+def _config_export_response(bundle: config_transfer.ModelOpsConfigBundle) -> Response:
+    payload = json.dumps(bundle.model_dump(mode="json"), ensure_ascii=False, indent=2).encode(
+        "utf-8"
+    )
+    stamp = utcnow().strftime("%Y%m%d-%H%M%S")
+    return Response(
+        payload,
+        media_type="application/json; charset=utf-8",
+        headers={
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": f'attachment; filename="qnu-modelops-config-{stamp}.json"',
+        },
+    )
+
+
+@router.get(
+    "/config/export",
+    summary="Xuất cấu hình nhà cung cấp, mô hình và mặc định hệ thống (JSON, không gồm khóa bí mật)",
+)
+async def export_modelops_config(
+    db: AsyncSession = Depends(get_db),
+    actor: AuthActor = Depends(require_permission("ai.models.manage")),
+) -> Response:
+    bundle = await config_transfer.export_config(db, actor, include_secrets=False)
+    return _config_export_response(bundle)
+
+
+@router.post(
+    "/config/export",
+    summary="Xuất cấu hình mô hình (có thể kèm khóa API sau khi xác nhận mật khẩu hiện tại)",
+)
+async def export_modelops_config_with_options(
+    body: config_transfer.ConfigExportRequest,
+    db: AsyncSession = Depends(get_db),
+    actor: AuthActor = Depends(require_permission("ai.models.manage")),
+) -> Response:
+    bundle = await config_transfer.export_config(
+        db,
+        actor,
+        include_secrets=body.include_secrets,
+        password=body.password,
+    )
+    return _config_export_response(bundle)
+
+
+@router.post(
+    "/config/import",
+    response_model=config_transfer.ConfigImportReport,
+    summary="Xem trước hoặc nhập cấu hình nhà cung cấp, mô hình và mặc định hệ thống",
+)
+async def import_modelops_config(
+    body: config_transfer.ConfigImportRequest,
+    db: AsyncSession = Depends(get_db),
+    actor: AuthActor = Depends(require_permission("ai.models.manage")),
+) -> config_transfer.ConfigImportReport:
+    return await config_transfer.import_config(db, body, actor)
+
+
 @router.put("/defaults", response_model=DefaultsResponse, summary="Cập nhật model mặc định")
 async def update_defaults(
     body: DefaultsUpdateRequest,
@@ -301,6 +374,7 @@ async def catalog(
                 id=item.id,
                 name=item.name,
                 model_name=item.model_name,
+                display_name=payload.get("display_name"),
                 provider_type=item.provider_type,
                 capabilities=item.capabilities,
                 default_capabilities=[cap for cap, pid in defaults.items() if pid == item.id],

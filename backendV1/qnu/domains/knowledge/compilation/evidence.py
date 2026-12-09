@@ -68,13 +68,12 @@ async def load_documents(
         selected = (text_versions or {}).get(run_id, 0)
         metadata = {}
         if selected:
-            checked = await text_service.read_review(db, blob, run, selected)
-            canonical, _, row = await text_service.document(db, blob, run, selected)
+            checked, canonical = await text_service.load_review(db, blob, run, selected)
             metadata = {
                 "original_canonical_sha256": sha,
                 "text_version": {
-                    "id": row.id,
-                    "version": row.version,
+                    "id": checked.version_id,
+                    "version": checked.version,
                     "canonical_sha256": checked.canonical_sha256,
                     "markdown_sha256": checked.markdown_sha256,
                 },

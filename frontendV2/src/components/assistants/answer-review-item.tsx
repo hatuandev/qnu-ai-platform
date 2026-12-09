@@ -184,7 +184,7 @@ export function AnswerReviewItemCard({
     <div className="rounded-lg border border-border/60">
       <div className="flex items-start justify-between gap-3 border-b border-border/50 px-3 py-2">
         <div className="flex min-w-0 items-start gap-2">
-          <span className="mt-0.5 shrink-0 font-mono text-[11px] text-muted-foreground">
+          <span className="mt-0.5 shrink-0 font-mono text-xs text-muted-foreground">
             #{item.ordinal + 1}
           </span>
           <p className="text-xs font-medium leading-relaxed text-foreground">
@@ -193,16 +193,13 @@ export function AnswerReviewItemCard({
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
           {item.label ? (
-            <Badge
-              variant="info"
-              className="h-4 px-1.5 text-[10px] font-normal"
-            >
+            <Badge variant="info" className="h-5 px-1.5 text-xs font-normal">
               {LABEL_TEXT[item.label]}
             </Badge>
           ) : null}
           <Badge
             variant={status.variant}
-            className="h-4 px-1.5 text-[10px] font-normal"
+            className="h-5 px-1.5 text-xs font-normal"
           >
             {status.label}
           </Badge>
@@ -211,7 +208,7 @@ export function AnswerReviewItemCard({
       <div className="space-y-3 px-3 py-2.5">
         {resultBody(item)}
         {item.label_note ? (
-          <p className="rounded-md bg-muted/40 px-2 py-1.5 text-[11px] text-muted-foreground">
+          <p className="rounded-md bg-muted/40 px-2 py-1.5 text-xs text-muted-foreground">
             <span className="font-medium text-foreground">Ghi chú: </span>
             {item.label_note}
           </p>

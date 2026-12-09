@@ -15,22 +15,29 @@ _ADMIN_HEADER_KEYWORDS = (
     "stt",
     "số tt",
     "số thứ tự",
+    "no",
     "mã",
     "mã việc",
     "mã số",
     "mã ct",
     "mã ngành",
+    "mã xét tuyển",
+    "mã sinh viên",
+    "mã sv",
     "nội dung",
+    "nội dung đánh giá",
     "nhiệm vụ",
     "công việc",
     "hoạt động",
     "hạng mục",
     "tiêu chí",
+    "tiêu chuẩn",
     "chỉ tiêu",
     "chủ trì",
     "đơn vị chủ trì",
     "phối hợp",
     "đơn vị phối hợp",
+    "đơn vị",
     "thời gian",
     "thời hạn",
     "tiến độ",
@@ -41,36 +48,99 @@ _ADMIN_HEADER_KEYWORDS = (
     "ghi chú",
     "kinh phí",
     "nguồn kinh phí",
+    "mức chi",
+    "định mức",
     "điều kiện",
     "nghiệm thu",
     "trách nhiệm",
+    "chức danh",
+    "chức vụ",
+    "họ và tên",
+    "họ tên",
+    "ngày sinh",
+    "nơi sinh",
+    "giới tính",
+    "thang điểm",
+    "điểm",
+    "trọng số",
+    "hệ số",
+    "xếp loại",
+    "học phần",
+    "tín chỉ",
+    "thể loại",
+    "loại",
+    "tên đầy đủ",
+    "viết tắt",
+    "tên loại",
+    "tên quy trình",
+    "quy trình",
+    "ngôn ngữ",
+    "chứng chỉ",
+    "văn bằng",
+    "bài giảng",
+    "thành tích",
+    "đối tượng",
+    "mô tả",
+    "dung lượng",
+    "phương thức",
+    "chương trình",
+    "số lượng",
+    "số nhập học",
 )
 
 
-def administrative_header(table: dict) -> bool:
-    """Detect header row for administrative tables where OCR did not flag cells as headers.
+def _row_is_text_header_band(row: list[dict]) -> bool:
+    non_empty = [c.get("text", "").strip() for c in row if c.get("text", "").strip()]
+    if not non_empty:
+        return False
+    return all(any(ch.isalpha() for ch in t) and not t.isdecimal() for t in non_empty)
 
-    Matches column label keywords (TT/STT, Nội dung, Thời gian, Chủ trì, Phối hợp,
-    Sản phẩm, Ghi chú, etc.) on Row 0. Requires at least 2 distinct administrative
-    keywords and text-based cells, preserving headerless data tables as raw rows.
+
+def administrative_header_rows(table: dict) -> list[int]:
+    """Detect 1..3-row administrative/regulation header bands where OCR omitted header flags.
+
+    Requires valid table layout, alphabetic header cells, and >= 2 distinct
+    administrative/academic column keywords across the header band.
     """
     rows = table.get("rows", [])
     columns = table.get("column_count", 0)
     if len(rows) < 2 or columns < 2 or not rows[0]:
-        return False
-    if len(rows[0]) != columns:
-        return False
-    if any(c.get("row_span", 1) != 1 or c.get("col_span", 1) != 1 for c in rows[0]):
-        return False
+        return []
+
+    first = rows[0]
+    band_height = max((int(c.get("row_span") or 1) for c in first), default=1)
+    if band_height < 1 or band_height > 3 or len(rows) <= band_height:
+        return []
+
+    # Fast path for simple 1-row unmerged header; otherwise verify grid layout cleanly.
+    if band_height == 1 and len(first) == columns and all(
+        c.get("row_span", 1) == 1 and c.get("col_span", 1) == 1 for c in first
+    ):
+        band_rows = [first]
+        if not all(
+            c.get("text", "").strip() and any(ch.isalpha() for ch in c.get("text", ""))
+            for c in first
+        ):
+            return []
+    else:
+        from qnu.domains.knowledge.index.table_layout import table_structure
+
+        structure = table if "row_indices" in table else table_structure(table)
+        _, errors = layout(structure)
+        if errors:
+            return []
+        band_rows = rows[:band_height]
+        if not all(_row_is_text_header_band(r) for r in band_rows):
+            return []
 
     cell_texts = [
         unicodedata.normalize("NFC", c.get("text", "").strip().lower())
-        for c in rows[0]
+        for r in band_rows
+        for c in r
+        if c.get("text", "").strip()
     ]
-    if not all(t and any(ch.isalpha() for ch in t) for t in cell_texts):
-        return False
-    if any(t.isdecimal() for t in cell_texts):
-        return False
+    if not cell_texts or any(t.isdecimal() for t in cell_texts):
+        return []
 
     matched_keywords = set()
     for text in cell_texts:
@@ -78,7 +148,37 @@ def administrative_header(table: dict) -> bool:
             if kw == text or re.search(r"\b" + re.escape(kw) + r"\b", text):
                 matched_keywords.add(kw)
                 break
-    return len(matched_keywords) >= 2
+    return list(range(band_height)) if len(matched_keywords) >= 2 else []
+
+
+def administrative_header(table: dict) -> bool:
+    """Detect header row(s) for administrative tables where OCR did not flag cells as headers."""
+    return bool(administrative_header_rows(table))
+
+
+def resolve_table_headers(table: dict) -> list[int]:
+    """Single source of truth for proven header row indices of one canonical table."""
+    rows = table.get("rows") or []
+    headers: list[int] = []
+    for i, row in enumerate(rows):
+        if not row or not any(c.get("header") for c in row):
+            break
+        if not all(c.get("header") or not str(c.get("text") or "").strip() for c in row):
+            break
+        headers.append(i)
+    if headers or not rows:
+        return headers
+    candidate = table
+    if "column_count" not in candidate and "original_column_count" in candidate:
+        candidate = {**candidate, "column_count": candidate["original_column_count"]}
+    if not candidate.get("column_count"):
+        return []
+    multi = multitier_header(candidate)
+    if multi is not None:
+        return multi
+    if typed_header(candidate) or header_row(candidate):
+        return [0]
+    return administrative_header_rows(candidate)
 
 
 def typed_header(table: dict) -> bool:
@@ -280,14 +380,18 @@ def dependencies(document: dict) -> dict[str, dict]:
             if (
                 block.get("bbox")
                 and not header_row(table)
-                and (typed_header(table) or administrative_header(table))
+                and (typed_header(table) or (admin_rows := administrative_header_rows(table)))
             ):
-                result[ref] = {
-                    "basis": TYPED_BASIS if typed_header(table) else ADMINISTRATIVE_BASIS,
+                is_typed = typed_header(table)
+                entry = {
+                    "basis": TYPED_BASIS if is_typed else ADMINISTRATIVE_BASIS,
                     "header": ref,
                     "chain": [ref],
                     "previous": None,
                 }
+                if not is_typed and len(admin_rows) > 1:
+                    entry["header_rows"] = admin_rows
+                result[ref] = entry
                 previous, header, chain = None, None, []
                 continue
             tiers = multitier_header(table)

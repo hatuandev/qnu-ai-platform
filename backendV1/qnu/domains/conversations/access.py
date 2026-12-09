@@ -14,9 +14,14 @@ from qnu.platform.errors import Conflict, EntityNotFound
 
 
 async def owned(
-    db: AsyncSession, actor: AuthActor, workspace_id: str, conversation_id: str
+    db: AsyncSession,
+    actor: AuthActor,
+    workspace_id: str,
+    conversation_id: str,
+    *,
+    require_collection: bool = False,
 ) -> Conversation:
-    await resolve_workspace_access(db, actor, workspace_id, for_update=True)
+    await resolve_workspace_access(db, actor, workspace_id, for_share=True)
     row = await db.scalar(
         select(Conversation)
         .where(
@@ -31,8 +36,16 @@ async def owned(
         raise EntityNotFound("Không tìm thấy hội thoại.", code="conversation_not_found")
     await require_available(db, workspace_id, "conversation", conversation_id)
     await require_available(db, workspace_id, "assistant", row.assistant_id)
-    if row.collection_id:
-        await load_collection(db, workspace_id, row.collection_id)
+    if require_collection and row.collection_id:
+        try:
+            await load_collection(db, workspace_id, row.collection_id)
+        except EntityNotFound as exc:
+            if exc.code == "collection_not_found":
+                raise EntityNotFound(
+                    "Kho tri thức của hội thoại đã bị xóa; hãy tạo hội thoại mới.",
+                    code=exc.code,
+                ) from exc
+            raise
     return row
 
 
@@ -58,7 +71,9 @@ async def current_assistant(db: AsyncSession, conversation: Conversation) -> Ass
 
 
 async def checkpoint(db: AsyncSession, actor: AuthActor, turn: ConversationTurn) -> None:
-    conversation = await owned(db, actor, turn.workspace_id, turn.conversation_id)
+    conversation = await owned(
+        db, actor, turn.workspace_id, turn.conversation_id, require_collection=True
+    )
     await current_assistant(db, conversation)
     row = await db.scalar(
         select(ConversationTurn)

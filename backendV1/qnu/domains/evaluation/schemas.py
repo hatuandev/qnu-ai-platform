@@ -11,8 +11,8 @@ class EvaluationQuery(BaseModel):
     model_config = ConfigDict(extra="forbid")
     id: str = Field(min_length=1, max_length=100)
     query: str = Field(min_length=1, max_length=8000)
-    gold_chunk_ids: list[str] = Field(default_factory=list, max_length=100)
-    document_ids: list[str] | None = Field(None, min_length=1, max_length=100)
+    gold_chunk_ids: list[str] = Field(default_factory=list, max_length=500)
+    document_ids: list[str] | None = Field(None, min_length=1, max_length=500)
     group: str = Field("unspecified", max_length=100)
     expected_answer: AnswerExpectation | None = None
     history: list[dict] | None = None
@@ -33,7 +33,7 @@ class EvaluationRequest(BaseModel):
     label_version: str = Field(min_length=1, max_length=100)
     label_status: Literal["draft_needs_human_check", "human_reviewed"] = "draft_needs_human_check"
     label_author: str = Field(min_length=1, max_length=200)
-    queries: list[EvaluationQuery] = Field(min_length=1, max_length=20)
+    queries: list[EvaluationQuery] = Field(min_length=1, max_length=200)
     top_k: int = Field(5, strict=True, ge=1, le=50)
     candidate_k: int = Field(30, strict=True, ge=1, le=50)
     include_rerank: bool = False

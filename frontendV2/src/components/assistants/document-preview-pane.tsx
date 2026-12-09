@@ -65,7 +65,7 @@ const RAW_HTML_TAG_RE =
   /<\/?\s*(?:div|span|p|center|font|section|article|header|footer|u|b|i|strong|em|small|big|hr)\b[^>]*>/gi;
 
 export function stripDocumentMarkers(text: string): string {
-  if (!text || !text.includes("<<<")) return text;
+  if (!text?.includes("<<<")) return text;
   const withoutBlocks = text.replace(DOC_BLOCK_MARKER_RE, "");
   return withoutBlocks
     .replace(STRAY_DOC_MARKER_RE, "")
@@ -232,7 +232,7 @@ export function DocumentDraftCard({
           >
             {draft.title}
           </p>
-          <div className="mt-0.5 flex items-center gap-1.5 whitespace-nowrap text-[11px] text-muted-foreground">
+          <div className="mt-0.5 flex items-center gap-1.5 whitespace-nowrap text-xs text-muted-foreground">
             <span className="truncate">{subtitleText}</span>
             <span aria-hidden="true">·</span>
             <span
@@ -324,7 +324,10 @@ export function DocumentPreviewPane({
           >
             {draft.title}
           </h3>
-          <Badge variant="outline" className="hidden h-5 px-1.5 text-[10px] sm:inline-flex">
+          <Badge
+            variant="outline"
+            className="hidden h-5 px-1.5 text-xs sm:inline-flex"
+          >
             {targetFormat
               ? FORMAT_META[targetFormat].subtitleLabel
               : LAYOUT_LABELS[draft.layout]}
@@ -348,7 +351,7 @@ export function DocumentPreviewPane({
             <button
               type="button"
               onClick={() => setZoom(100)}
-              className="px-1.5 text-[11px] font-medium tabular-nums text-muted-foreground hover:text-foreground cursor-pointer"
+              className="px-1.5 text-xs font-medium tabular-nums text-muted-foreground hover:text-foreground cursor-pointer"
               title="Đặt lại 100%"
             >
               {zoom}%
@@ -380,7 +383,9 @@ export function DocumentPreviewPane({
             size="icon"
             className="size-7 cursor-pointer"
             onClick={onToggleExpand}
-            title={isExpanded ? "Thu gọn khung xem trước" : "Phóng to toàn màn hình"}
+            title={
+              isExpanded ? "Thu gọn khung xem trước" : "Phóng to toàn màn hình"
+            }
           >
             {isExpanded ? (
               <Minimize2 className="size-3.5" />
@@ -414,7 +419,7 @@ export function DocumentPreviewPane({
           }}
         >
           {showAutoAdminHeader ? (
-            <div className="mb-4 grid grid-cols-2 gap-4 text-center text-[11px] leading-relaxed text-foreground">
+            <div className="mb-4 grid grid-cols-2 gap-4 text-center text-xs leading-relaxed text-foreground">
               <div>
                 <p className="font-bold uppercase">TRƯỜNG ĐẠI HỌC QUY NHƠN</p>
                 <p className="text-muted-foreground">[Đơn vị soạn thảo]</p>

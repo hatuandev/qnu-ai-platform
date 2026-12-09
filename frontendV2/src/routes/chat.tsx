@@ -1,25 +1,24 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import {
-  BookOpen,
+  ArrowUp,
+  ArrowUpRight,
   Bot,
-  CheckCircle2,
   Copy,
   Cpu,
   Database,
-  GraduationCap,
   Loader2,
   MessageCircle,
+  PanelLeft,
+  PanelLeftClose,
   Plus,
   Quote,
   RefreshCw,
-  Send,
-  Sparkles,
   Square,
-  User,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
+import type { AnswerSource } from "@/api/answer-reviews";
 import {
   type AssistantResponse,
   useAssistantReadinessQuery,
@@ -35,7 +34,7 @@ import {
   useAssistantConversationsQuery,
   useConversationTurnsQuery,
   useCreateConversationMutation,
-  useSendTurnMutation,
+  useSendTurnStreamMutation,
 } from "@/api/conversations";
 import { useCatalogQuery } from "@/api/modelops";
 import { EmptyState } from "@/components/admin/empty-state";
@@ -56,8 +55,8 @@ import {
   TurnResult,
 } from "@/components/assistants/turn-result";
 import { TurnTraceDetails } from "@/components/assistants/turn-trace";
+import { MarkdownContent } from "@/components/knowledge/markdown-content";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Select,
@@ -66,8 +65,16 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
+import { useSmoothStreamText } from "@/hooks/use-smooth-stream";
 import { useUiStore } from "@/lib/ui-store";
 import { cn, sanitizeDisplayText } from "@/lib/utils";
 
@@ -117,36 +124,30 @@ function writeStoredModelOverrides(map: Record<string, string>): void {
   }
 }
 
-const SMART_STARTER_PROMPTS = [
-  {
-    icon: GraduationCap,
-    tag: "Tuyển sinh 2025",
-    title: "Chỉ tiêu SP Lịch sử - Địa lý",
-    prompt:
-      "Chỉ tiêu tuyển sinh ngành Sư phạm Lịch sử - Địa lý năm 2024 và 2025 là bao nhiêu?",
-  },
-  {
-    icon: CheckCircle2,
-    tag: "Quy chuẩn & Tiêu chí",
-    title: "Tiêu chí chấm điểm LMS/LCMS",
-    prompt:
-      "Tiêu chí chấm điểm LMS/LCMS theo Quyết định 4740 gồm những chức năng nào và điểm tối đa là bao nhiêu?",
-  },
-  {
-    icon: BookOpen,
-    tag: "Phương thức",
-    title: "Điều kiện xét tuyển học bạ",
-    prompt:
-      "Phương thức xét tuyển bằng học bạ năm 2025 có những điều kiện và mốc thời gian nào?",
-  },
-  {
-    icon: Sparkles,
-    tag: "Tra cứu kho",
-    title: "Tài liệu đang có trong kho",
-    prompt:
-      "Trong kho tri thức hiện có những tài liệu, quyết định và kế hoạch nào đã được ban hành?",
-  },
+const FALLBACK_STARTER_PROMPTS = [
+  "Trong kho tri thức hiện có những văn bản, quyết định nào đang được áp dụng?",
+  "Tóm tắt các quy định quan trọng nhất liên quan đến lĩnh vực của trợ lý này.",
 ];
+
+function formatRelativeDay(isoString: string): string {
+  const date = new Date(isoString);
+  if (Number.isNaN(date.getTime())) return "";
+  const now = new Date();
+  const isSameDay =
+    date.getDate() === now.getDate() &&
+    date.getMonth() === now.getMonth() &&
+    date.getFullYear() === now.getFullYear();
+  if (isSameDay) {
+    return date.toLocaleTimeString("vi-VN", {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  }
+  return date.toLocaleDateString("vi-VN", {
+    day: "2-digit",
+    month: "2-digit",
+  });
+}
 
 function formatTime(isoString: string): string {
   const date = new Date(isoString);
@@ -173,12 +174,9 @@ function turnAnswerText(turn: ConversationTurn): string | null {
 
 function UserBubble({ question }: { question: string }) {
   return (
-    <div className="flex justify-end gap-2.5">
-      <div className="max-w-[85%] whitespace-pre-wrap rounded-2xl rounded-tr-xs bg-primary px-4 py-2.5 text-sm leading-relaxed text-primary-foreground shadow-2xs">
+    <div className="flex justify-end min-w-0">
+      <div className="max-w-[82%] min-w-0 break-words whitespace-pre-wrap rounded-2xl rounded-tr-xs bg-primary px-4 py-2.5 text-sm leading-relaxed text-primary-foreground">
         {question}
-      </div>
-      <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg border border-border/50 bg-muted text-muted-foreground">
-        <User className="size-4" />
       </div>
     </div>
   );
@@ -186,7 +184,7 @@ function UserBubble({ question }: { question: string }) {
 
 function AssistantAvatar() {
   return (
-    <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg border border-primary/20 bg-primary/10 text-primary">
+    <div className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
       <Bot className="size-4" />
     </div>
   );
@@ -194,6 +192,7 @@ function AssistantAvatar() {
 
 function TurnRow({
   turn,
+  suggestedPrompts,
   onCopy,
   onOpenEvidence,
   onPromptClick,
@@ -204,6 +203,7 @@ function TurnRow({
   onDownloadExport,
 }: {
   turn: ConversationTurn;
+  suggestedPrompts?: string[];
   onCopy: (text: string) => void;
   onOpenEvidence?: (evidenceId?: string, index?: number) => void;
   onPromptClick?: (prompt: string) => void;
@@ -234,17 +234,18 @@ function TurnRow({
 
   const sourcesCount =
     turn.result && turn.result.status !== "direct_reply"
-      ? turn.result.sources?.length ?? 0
+      ? (turn.result.sources?.length ?? 0)
       : 0;
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-4">
       <UserBubble question={turn.question} />
-      <div className="flex gap-2.5">
+      <div className="flex items-start gap-3">
         <AssistantAvatar />
-        <div className="min-w-0 flex-1 space-y-2.5 rounded-2xl rounded-tl-xs border border-border/50 bg-card px-4 py-3 shadow-2xs">
+        <div className="min-w-0 flex-1 space-y-3 pt-0.5">
           <TurnResult
             turn={turn}
+            suggestedPrompts={suggestedPrompts}
             onSelectEvidence={(evidenceId, idx) =>
               onOpenEvidence?.(evidenceId, idx)
             }
@@ -260,26 +261,24 @@ function TurnRow({
               onDownload={(fmt) => onDownloadExport?.(fmt, documentDraft)}
             />
           ) : null}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/40 pt-1.5 text-[10px] text-muted-foreground">
-            <div className="flex items-center gap-2 flex-wrap">
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs text-muted-foreground">
+            <div className="flex items-center gap-2.5 flex-wrap tabular-nums">
               <span>
                 {formatTime(turn.created_at)}
-                {durationSec ? ` (${durationSec})` : ""} · Lượt {turn.turn_no}
+                {durationSec ? ` (${durationSec})` : ""}
               </span>
-              {trace ? <TurnTraceDetails turn={turn} trace={trace} /> : null}
               {sourcesCount > 0 && onOpenEvidence ? (
-                <Button
+                <button
                   type="button"
-                  variant="outline"
-                  size="sm"
-                  className="h-5 px-1.5 text-[10px] gap-1 text-primary border-primary/30 hover:bg-primary/10 cursor-pointer shadow-2xs"
+                  className="inline-flex items-center gap-1 rounded-md border border-primary/25 bg-primary/5 px-2 py-0.5 text-xs font-medium text-primary transition-colors hover:bg-primary/10 cursor-pointer"
                   onClick={() => onOpenEvidence(undefined, 1)}
                   title="Mở ngăn đối soát nguồn dẫn chứng"
                 >
-                  <Quote className="size-2.5" />
+                  <Quote className="size-3" />
                   <span>{sourcesCount} căn cứ đối soát</span>
-                </Button>
+                </button>
               ) : null}
+              {trace ? <TurnTraceDetails turn={turn} trace={trace} /> : null}
             </div>
             <div className="flex items-center gap-1">
               <TurnFeedback
@@ -291,11 +290,11 @@ function TurnRow({
                 <Button
                   variant="ghost"
                   size="sm"
-                  className="relative size-6 p-0 text-muted-foreground hover:text-foreground cursor-pointer"
+                  className="size-7 p-0 text-muted-foreground hover:text-foreground cursor-pointer"
                   title="Sao chép câu trả lời"
                   onClick={() => onCopy(copyText)}
                 >
-                  <Copy className="size-3" />
+                  <Copy className="size-3.5" />
                   <span className="sr-only">Sao chép câu trả lời</span>
                 </Button>
               ) : null}
@@ -307,11 +306,24 @@ function TurnRow({
   );
 }
 
+const STREAM_STAGE_LABEL: Record<string, string> = {
+  retrieval: "Đang tìm kiếm tài liệu & xếp hạng nguồn...",
+  context: "Đang mở rộng ngữ cảnh & đối soát bảng biểu...",
+  generation: "Đang tạo câu trả lời...",
+  appeal: "Đang rà soát & đối chiếu lại bằng chứng...",
+  validation: "Đang đối soát dẫn chứng & hoàn tất...",
+  verification: "Đang kiểm chứng căn cứ câu trả lời...",
+};
+
 function PendingRow({
   question,
+  stage,
+  streamText,
   onCancel,
 }: {
   question: string;
+  stage?: string | null;
+  streamText?: string;
   onCancel?: () => void;
 }) {
   const [seconds, setSeconds] = useState(0);
@@ -324,39 +336,56 @@ function PendingRow({
   }, []);
 
   const stageText = useMemo(() => {
-    if (seconds < 3) return "Đang phân tích câu hỏi & tra cứu kho tri thức...";
-    if (seconds < 8) return "Đang đối soát bảng biểu & trích xuất dẫn chứng...";
-    if (seconds < 16)
-      return "Đang tổng hợp câu trả lời & kiểm chứng số liệu...";
-    return "Câu hỏi phức tạp nhiều vế; đang hoàn tất câu trả lời...";
-  }, [seconds]);
+    if (stage && STREAM_STAGE_LABEL[stage]) {
+      return STREAM_STAGE_LABEL[stage];
+    }
+    return "Đang kết nối & chuẩn bị xử lý câu hỏi...";
+  }, [stage]);
+
+  const hasText = Boolean(streamText && streamText.trim().length > 0);
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-4">
       <UserBubble question={question} />
-      <div className="flex gap-2.5">
+      <div className="flex items-start gap-3">
         <AssistantAvatar />
-        <div className="flex min-w-0 flex-1 items-center justify-between gap-3 rounded-2xl rounded-tl-xs border border-border/50 bg-card px-4 py-3 text-xs text-muted-foreground shadow-2xs">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <Loader2 className="size-3.5 shrink-0 animate-spin text-primary" />
-            <span className="truncate">{stageText}</span>
-            <span className="font-mono text-[10px] text-muted-foreground/70 shrink-0">
-              ({seconds}s)
-            </span>
-          </div>
-          {onCancel ? (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="h-6 px-2 text-[11px] gap-1 text-muted-foreground hover:text-destructive hover:border-destructive/40 cursor-pointer shrink-0"
-              onClick={onCancel}
-              title="Hủy lượt hỏi này"
-            >
-              <Square className="size-2.5 fill-current" />
-              <span>Hủy</span>
-            </Button>
+        <div className="min-w-0 flex-1 space-y-2.5 pt-0.5">
+          {hasText ? (
+            <div className="text-sm leading-7 text-foreground">
+              <MarkdownContent
+                content={streamText ?? ""}
+                compact
+                suffix={
+                  <span
+                    aria-hidden="true"
+                    className="ml-1 inline-block h-3.5 w-1.5 animate-pulse rounded-xs bg-primary/70 align-middle"
+                  />
+                }
+              />
+            </div>
           ) : null}
+          <div className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
+            <div className="flex min-w-0 items-center gap-2">
+              <Loader2 className="size-3.5 shrink-0 animate-spin text-primary" />
+              <span className="truncate">{stageText}</span>
+              <span className="tabular-nums text-muted-foreground/75 shrink-0">
+                {seconds}s
+              </span>
+            </div>
+            {onCancel ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-7 px-2 text-xs gap-1 text-muted-foreground hover:text-destructive cursor-pointer shrink-0"
+                onClick={onCancel}
+                title="Dừng lượt hỏi này"
+              >
+                <Square className="size-2.5 fill-current" />
+                <span>Dừng</span>
+              </Button>
+            ) : null}
+          </div>
         </div>
       </div>
     </div>
@@ -374,113 +403,58 @@ function WelcomePanel({
   isCollectionUnbound: boolean;
   onPick: (question: string) => void;
 }) {
-  const customPrompts = useMemo(() => {
-    const prompts =
+  const prompts = useMemo(() => {
+    const configured =
       assistant.rag_policy?.suggested_prompts ??
-      (assistant.suggested_prompts ?? []);
-    return prompts.map((p) => p.trim()).filter(Boolean);
+      assistant.suggested_prompts ??
+      [];
+    const cleaned = configured.map((p) => p.trim()).filter(Boolean);
+    return cleaned.length > 0 ? cleaned : FALLBACK_STARTER_PROMPTS;
   }, [assistant]);
 
   return (
-    <div className="animate-in space-y-6 py-6 duration-300 fade-in-50 max-w-2xl mx-auto">
-      <div className="space-y-2 text-center">
-        <div className="mx-auto flex size-12 items-center justify-center rounded-2xl border border-primary/20 bg-primary/10 text-primary shadow-2xs">
-          <Bot className="size-6" />
+    <div className="mx-auto flex max-w-2xl flex-col items-center space-y-8 py-10 sm:py-16">
+      <div className="space-y-2.5 text-center">
+        <div className="mx-auto flex size-11 items-center justify-center rounded-xl bg-primary/10 text-primary">
+          <Bot className="size-5" />
         </div>
-        <div className="space-y-1">
-          <div className="flex items-center justify-center gap-2">
-            <h2 className="text-base font-semibold text-foreground">
-              {assistant.name}
-            </h2>
-            <Badge
-              variant={assistant.is_active ? "success" : "secondary"}
-              className="h-4 px-1.5 text-[10px] font-normal"
-            >
-              {assistant.is_active ? "Sẵn sàng" : "Tạm dừng"}
-            </Badge>
-          </div>
-          <p className="mx-auto max-w-md text-xs leading-relaxed text-muted-foreground">
-            {sanitizeDisplayText(assistant.description) ||
-              "Hệ thống trợ lý AI hỗ trợ tra cứu văn bản, đối chiếu số liệu bảng biểu và trích xuất nguồn dẫn chứng chính thức."}
-          </p>
-        </div>
+        <h2 className="text-xl font-semibold tracking-tight text-foreground">
+          {assistant.name}
+        </h2>
+        <p className="mx-auto max-w-lg text-sm leading-relaxed text-muted-foreground">
+          {sanitizeDisplayText(assistant.description) ||
+            "Tra cứu văn bản, đối chiếu bảng biểu và trích dẫn nguồn chính thức."}
+        </p>
       </div>
 
-      <div className="space-y-3">
-        <div className="flex items-center justify-between px-1">
-          <p className="text-[11px] font-semibold tracking-wider text-muted-foreground uppercase flex items-center gap-1.5">
-            <Sparkles className="size-3 text-primary" />
-            <span>Câu hỏi gợi ý</span>
-          </p>
-        </div>
-
+      <div className="w-full space-y-3">
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-          {customPrompts.length > 0
-            ? customPrompts.map((promptText, idx) => (
-                <button
-                  key={`custom-prompt-${promptText.slice(0, 30)}-${idx}`}
-                  type="button"
-                  disabled={isCollectionUnbound}
-                  onClick={() => onPick(promptText)}
-                  className={cn(
-                    "group flex flex-col items-start gap-1.5 rounded-xl border border-border/60 bg-card p-3 text-left transition-all duration-200 shadow-2xs hover:border-primary/40 hover:bg-muted/30 cursor-pointer",
-                    isCollectionUnbound && "opacity-50 cursor-not-allowed",
-                  )}
-                >
-                  <div className="flex items-center justify-between w-full">
-                    <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground group-hover:text-primary transition-colors">
-                      <Sparkles className="size-3.5 text-primary shrink-0" />
-                      <span>Gợi ý {idx + 1}</span>
-                    </span>
-                    <Badge
-                      variant="outline"
-                      className="h-4 px-1 text-[9px] font-normal text-muted-foreground border-border/50"
-                    >
-                      Mẫu câu
-                    </Badge>
-                  </div>
-                  <p className="text-[11px] text-muted-foreground leading-relaxed line-clamp-2">
-                    "{promptText}"
-                  </p>
-                </button>
-              ))
-            : SMART_STARTER_PROMPTS.map((item) => (
-                <button
-                  key={item.title}
-                  type="button"
-                  disabled={isCollectionUnbound}
-                  onClick={() => onPick(item.prompt)}
-                  className={cn(
-                    "group flex flex-col items-start gap-1.5 rounded-xl border border-border/60 bg-card p-3 text-left transition-all duration-200 shadow-2xs hover:border-primary/40 hover:bg-muted/30 cursor-pointer",
-                    isCollectionUnbound && "opacity-50 cursor-not-allowed",
-                  )}
-                >
-                  <div className="flex items-center justify-between w-full">
-                    <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground group-hover:text-primary transition-colors">
-                      <item.icon className="size-3.5 text-primary shrink-0" />
-                      <span>{item.title}</span>
-                    </span>
-                    <Badge
-                      variant="outline"
-                      className="h-4 px-1 text-[9px] font-normal text-muted-foreground border-border/50"
-                    >
-                      {item.tag}
-                    </Badge>
-                  </div>
-                  <p className="text-[11px] text-muted-foreground leading-relaxed line-clamp-2">
-                    "{item.prompt}"
-                  </p>
-                </button>
-              ))}
+          {prompts.map((promptText) => (
+            <button
+              key={promptText}
+              type="button"
+              disabled={isCollectionUnbound}
+              onClick={() => onPick(promptText)}
+              className={cn(
+                "group flex items-start justify-between gap-3 rounded-xl border border-border/60 bg-card/70 px-4 py-3 text-left transition-colors hover:border-primary/40 hover:bg-muted/40 cursor-pointer",
+                isCollectionUnbound && "opacity-50 cursor-not-allowed",
+              )}
+            >
+              <span className="text-sm leading-snug text-foreground/90 group-hover:text-foreground line-clamp-2">
+                {promptText}
+              </span>
+              <ArrowUpRight className="mt-0.5 size-4 shrink-0 text-muted-foreground/60 transition-colors group-hover:text-primary" />
+            </button>
+          ))}
         </div>
 
-        <p className="px-1 text-center text-[11px] leading-relaxed text-muted-foreground">
-          {isCollectionUnbound
-            ? "Trợ lý hoạt động ở chế độ hội thoại trực tiếp với mô hình AI theo Persona cấu hình."
-            : isCollectionEmpty
-              ? "Kho tri thức chưa có tài liệu xuất bản nên hiện chỉ trả lời được câu hỏi chào hỏi, giới thiệu."
-              : "Câu trả lời được đối soát trực tiếp từ kho tri thức và có trích dẫn [1], [2] để kiểm chứng."}
-        </p>
+        {isCollectionUnbound || isCollectionEmpty ? (
+          <p className="px-1 text-center text-xs leading-relaxed text-muted-foreground">
+            {isCollectionUnbound
+              ? "Trợ lý đang hoạt động ở chế độ hội thoại trực tiếp theo Persona cấu hình."
+              : "Kho tri thức chưa có tài liệu xuất bản nên hiện chỉ hỗ trợ chào hỏi và giới thiệu."}
+          </p>
+        ) : null}
       </div>
     </div>
   );
@@ -511,12 +485,14 @@ function ChatPage() {
     turnNo: number;
   } | null>(null);
   const [pendingQuestion, setPendingQuestion] = useState<string | null>(null);
+  const [streamStage, setStreamStage] = useState<string | null>(null);
+  const [streamText, setStreamText] = useState("");
   const [input, setInput] = useState("");
   const { q: presetQuestion } = Route.useSearch();
 
   const [evidenceState, setEvidenceState] = useState<{
     open: boolean;
-    sources: any[];
+    sources: AnswerSource[];
     selectedEvidenceId?: string | null;
     selectedIndex?: number | null;
     turnNo?: number;
@@ -530,6 +506,9 @@ function ChatPage() {
     conversationId: string;
     draft: DocumentDraft;
   } | null>(null);
+  const [isHistoryOpen, setIsHistoryOpen] = useState(true);
+  const [mobileHistoryOpen, setMobileHistoryOpen] = useState(false);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [isPreviewExpanded, setIsPreviewExpanded] = useState(false);
   const [downloadingState, setDownloadingState] = useState<{
     turnId: string;
@@ -574,7 +553,7 @@ function ChatPage() {
 
   const activeConversationId = isDraftMode
     ? null
-    : selectedConversationId ?? conversations[0]?.id ?? null;
+    : (selectedConversationId ?? conversations[0]?.id ?? null);
 
   const activeConversation = useMemo(() => {
     if (isDraftMode || !activeConversationId) return null;
@@ -594,13 +573,16 @@ function ChatPage() {
   const readiness = readinessQuery.data;
 
   const catalogQuery = useCatalogQuery(workspaceId, Boolean(workspaceId));
-  const chatModels = useMemo(
-    () =>
-      (catalogQuery.data ?? []).filter((item) =>
-        item.capabilities.includes("chat"),
-      ),
-    [catalogQuery.data],
-  );
+  const chatModels = useMemo(() => {
+    const allChat = (catalogQuery.data ?? []).filter((item) =>
+      item.capabilities.includes("chat"),
+    );
+    const visibleIds = assistant?.rag_policy?.visible_chat_provider_ids;
+    if (!visibleIds || visibleIds.length === 0) return allChat;
+    const allowed = new Set(visibleIds);
+    const filtered = allChat.filter((item) => allowed.has(item.id));
+    return filtered.length > 0 ? filtered : allChat;
+  }, [catalogQuery.data, assistant?.rag_policy?.visible_chat_provider_ids]);
 
   const [modelOverrides, setModelOverrides] = useState<Record<string, string>>(
     () => readStoredModelOverrides(),
@@ -628,7 +610,7 @@ function ChatPage() {
   const modelSelectValue = effectiveModelId ?? DEFAULT_MODEL_VALUE;
 
   const createMutation = useCreateConversationMutation(workspaceId);
-  const sendMutation = useSendTurnMutation(workspaceId);
+  const sendMutation = useSendTurnStreamMutation(workspaceId);
 
   const isSending = pendingQuestion !== null;
   const isInactive = assistant ? !assistant.is_active : false;
@@ -643,30 +625,25 @@ function ChatPage() {
     readiness?.status === "uncertain" ||
     readiness?.status === "syncing";
   const isComposerDisabled =
-    !assistant ||
-    isInactive ||
-    isSending ||
-    !workspaceId;
+    !assistant || isInactive || isSending || !workspaceId;
 
   const modelLabel = useMemo(() => {
     if (!assistant) return "";
     if (selectedModelItem) {
-      return `Mô hình: ${modelWithProviderLabel(selectedModelItem)} (tùy chọn phiên)`;
+      return modelWithProviderLabel(selectedModelItem);
     }
     if (assistant.chat_provider_id) {
       const item = catalogQuery.data?.find(
         (entry) => entry.id === assistant.chat_provider_id,
       );
-      return item
-        ? `Mô hình: ${modelWithProviderLabel(item)}`
-        : "Mô hình đã cấu hình";
+      return item ? modelWithProviderLabel(item) : "Mô hình đã cấu hình";
     }
     const systemDefault = chatModels.find((entry) =>
       entry.default_capabilities.includes("chat"),
     );
     return systemDefault
-      ? `Mô hình: ${modelWithProviderLabel(systemDefault)} (mặc định)`
-      : "Dùng mô hình mặc định của hệ thống";
+      ? modelWithProviderLabel(systemDefault)
+      : "Mô hình mặc định";
   }, [assistant, catalogQuery.data, chatModels, selectedModelItem]);
 
   const handleModelChange = (value: string) => {
@@ -685,12 +662,25 @@ function ChatPage() {
 
   const turnCount = turns.length;
 
+  const smoothStreamText = useSmoothStreamText(streamText, isSending);
+
   useEffect(() => {
     const container = scrollRef.current;
     if (!container) return;
     if (turnCount === 0 && !pendingQuestion && !activeConversationId) return;
     container.scrollTo({ top: container.scrollHeight, behavior: "smooth" });
   }, [turnCount, pendingQuestion, activeConversationId]);
+
+  useEffect(() => {
+    if (!smoothStreamText) return;
+    const container = scrollRef.current;
+    if (!container) return;
+    const distanceFromBottom =
+      container.scrollHeight - container.scrollTop - container.clientHeight;
+    if (distanceFromBottom < 140) {
+      container.scrollTop = container.scrollHeight;
+    }
+  }, [smoothStreamText]);
 
   const handleAssistantChange = (assistantId: string) => {
     if (isSending) return;
@@ -699,11 +689,15 @@ function ChatPage() {
     setIsDraftMode(false);
     setLocalTurn(null);
     setInput("");
+    setPreviewState(null);
+    setIsPreviewExpanded(false);
   };
 
   const handleConversationChange = (value: string) => {
     if (isSending) return;
     setLocalTurn(null);
+    setPreviewState(null);
+    setIsPreviewExpanded(false);
     if (value === DRAFT_VALUE) {
       setSelectedConversationId(null);
       setIsDraftMode(true);
@@ -719,6 +713,8 @@ function ChatPage() {
     setIsDraftMode(true);
     setLocalTurn(null);
     setInput("");
+    setPreviewState(null);
+    setIsPreviewExpanded(false);
   };
 
   const handleRefresh = () => {
@@ -758,10 +754,16 @@ function ChatPage() {
       abortControllerRef.current = null;
     }
     setPendingQuestion(null);
+    setStreamStage(null);
+    setStreamText("");
     toast.info("Đã hủy lượt hỏi.");
   };
 
-  const handleSendError = (error: unknown, failedQuestion?: string) => {
+  const handleSendError = (
+    error: unknown,
+    failedQuestion?: string,
+    failedProviderId?: string,
+  ) => {
     setLocalTurn(null);
     const restoreQuestion = () => {
       if (failedQuestion) {
@@ -786,8 +788,44 @@ function ChatPage() {
       );
       return;
     }
+    if (error.code === "conversation_model_unavailable") {
+      const assistantPrefix =
+        workspaceId && assistant?.id ? `${workspaceId}:${assistant.id}:` : null;
+      setModelOverrides((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        if (modelSessionKey && modelSessionKey in next) {
+          delete next[modelSessionKey];
+          changed = true;
+        }
+        if (assistantPrefix && failedProviderId) {
+          for (const [k, v] of Object.entries(next)) {
+            if (k.startsWith(assistantPrefix) && v === failedProviderId) {
+              delete next[k];
+              changed = true;
+            }
+          }
+        }
+        if (changed) {
+          writeStoredModelOverrides(next);
+          return next;
+        }
+        return prev;
+      });
+      void assistantsQuery.refetch();
+      void catalogQuery.refetch();
+      void conversationsQuery.refetch();
+      void turnsQuery.refetch();
+      restoreQuestion();
+      toast.warning(
+        "Mô hình AI bạn chọn vừa ngừng hiển thị. Hệ thống đã chuyển về mô hình mặc định, hãy gửi lại câu hỏi.",
+      );
+      return;
+    }
     if (error.code === "conversation_sequence_conflict") {
       restoreQuestion();
+      void conversationsQuery.refetch();
+      void turnsQuery.refetch();
       toast.error(
         "Hội thoại vừa thay đổi ở nơi khác. Danh sách đã được tải lại; hãy gửi lại câu hỏi.",
       );
@@ -814,16 +852,13 @@ function ChatPage() {
     }
     const mapped = TURN_ERROR_TEXT[error.code];
     if (mapped) {
+      void conversationsQuery.refetch();
+      void turnsQuery.refetch();
       toast.error(`${mapped} Lượt hỏi đã được ghi nhận trong hội thoại.`);
       return;
     }
     toast.error(error.message || "Không gửi được câu hỏi.");
   };
-
-  useEffect(() => {
-    setPreviewState(null);
-    setIsPreviewExpanded(false);
-  }, [assistant?.id, activeConversationId]);
 
   const handleDownloadExport = async (
     conversationId: string,
@@ -864,6 +899,8 @@ function ChatPage() {
 
     setInput("");
     setPendingQuestion(question);
+    setStreamStage(null);
+    setStreamText("");
     const assistantId = assistant.id;
     const selectedModelForSend = selectedModelItem;
 
@@ -908,6 +945,16 @@ function ChatPage() {
           : undefined,
         providerId: selectedModelForSend?.id,
         signal: controller.signal,
+        onStage: (stage) => {
+          setStreamStage(stage);
+        },
+        onDelta: (delta) => {
+          setStreamText((prev) => prev + delta);
+        },
+        onReset: (stage) => {
+          setStreamStage(stage);
+          setStreamText("");
+        },
       });
 
       appendTurnToCache(conversationId, turn);
@@ -928,14 +975,32 @@ function ChatPage() {
         toast.warning("Lượt hỏi bị gián đoạn trước khi hoàn tất.");
       }
     } catch (error) {
-      handleSendError(error, question);
+      handleSendError(error, question, selectedModelForSend?.id);
     } finally {
       if (abortControllerRef.current === controller) {
         abortControllerRef.current = null;
       }
       setPendingQuestion(null);
+      setStreamStage(null);
+      setStreamText("");
     }
   };
+
+  const assistantSuggestedPrompts = useMemo(() => {
+    const prompts =
+      assistant?.rag_policy?.suggested_prompts ??
+      assistant?.suggested_prompts ??
+      [];
+    return prompts.map((p) => p.trim()).filter(Boolean);
+  }, [assistant]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height =
+      input.length === 0 ? "auto" : `${Math.min(el.scrollHeight, 160)}px`;
+  }, [input]);
 
   if (!workspaceId) {
     return (
@@ -998,411 +1063,534 @@ function ChatPage() {
     );
   }
 
-  const conversationValue = isDraftMode
-    ? DRAFT_VALUE
-    : (activeConversation?.id ?? DRAFT_VALUE);
-
-  return (
-    <div className="flex h-full min-h-0 flex-col overflow-hidden bg-background">
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/60 bg-card px-4 py-2">
-        <div className="flex min-w-0 items-center gap-3">
-          <div className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-primary/20 bg-primary/10 text-primary">
-            <Bot className="size-5" />
-          </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <h1 className="truncate text-sm font-semibold text-foreground">
-                {assistant.name}
-              </h1>
-              <Badge
-                variant={assistant.is_active ? "success" : "secondary"}
-                className="h-4 shrink-0 px-1.5 text-[10px] font-normal"
-              >
-                {assistant.is_active ? "Hoạt động" : "Tạm dừng"}
-              </Badge>
-            </div>
-            <p className="truncate text-[11px] text-muted-foreground">
-              {modelLabel}
-            </p>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <Select
-            value={assistant.id}
-            onValueChange={handleAssistantChange}
-            disabled={isSending}
-          >
-            <SelectTrigger
-              className="h-8 w-[170px] text-xs"
-              aria-label="Chọn trợ lý"
-            >
-              <Bot className="size-3.5 text-muted-foreground" />
-              <SelectValue placeholder="Chọn trợ lý" />
-            </SelectTrigger>
-            <SelectContent>
-              {assistants.map((item) => (
-                <SelectItem key={item.id} value={item.id} className="text-xs">
-                  {item.is_active ? item.name : `${item.name} (tạm dừng)`}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-
-          <Select
-            value={modelSelectValue}
-            onValueChange={handleModelChange}
-            disabled={isSending || catalogQuery.isLoading}
-          >
-            <SelectTrigger
-              className="h-8 w-[220px] sm:w-[240px] text-xs"
-              aria-label="Chọn mô hình AI"
-              title={
-                selectedModelItem
-                  ? `Đang dùng: ${modelWithProviderLabel(selectedModelItem)}`
-                  : "Mặc định theo trợ lý"
-              }
-            >
-              <Cpu className="size-3.5 shrink-0 text-muted-foreground" />
-              <SelectValue placeholder="Mặc định theo trợ lý">
-                {selectedModelItem
-                  ? modelNameLabel(selectedModelItem)
-                  : "Mặc định theo trợ lý"}
-              </SelectValue>
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value={DEFAULT_MODEL_VALUE} className="text-xs">
-                Mặc định theo trợ lý
-              </SelectItem>
-              {chatModels.map((item) => {
-                const name = modelNameLabel(item);
-                const provider = providerLabel(item).trim();
-                const showProvider =
-                  Boolean(provider) &&
-                  provider.toLowerCase() !== name.toLowerCase();
-                return (
-                  <SelectItem key={item.id} value={item.id} className="text-xs">
-                    <div className="flex flex-col py-0.5">
-                      <span className="font-medium leading-tight">{name}</span>
-                      {showProvider ? (
-                        <span className="text-[10px] text-muted-foreground leading-tight">
-                          {provider}
-                        </span>
-                      ) : null}
-                    </div>
-                  </SelectItem>
-                );
-              })}
-            </SelectContent>
-          </Select>
-
-          <Select
-            value={conversationValue}
-            onValueChange={handleConversationChange}
-            disabled={isSending}
-          >
-            <SelectTrigger
-              className="h-8 w-[200px] text-xs"
-              aria-label="Chọn hội thoại"
-            >
-              <MessageCircle className="size-3.5 text-muted-foreground" />
-              <SelectValue placeholder="Chọn hội thoại" />
-            </SelectTrigger>
-            <SelectContent className="w-[320px] max-w-[calc(100vw-2rem)]">
-              <SelectItem value={DRAFT_VALUE} className="text-xs">
-                Hội thoại mới
-              </SelectItem>
-              {conversations.map((conversation) => (
-                <SelectItem
-                  key={conversation.id}
-                  value={conversation.id}
-                  className="text-xs"
-                  title={conversation.title}
-                >
-                  <span className="block max-w-[270px] truncate">
-                    {conversation.title}
-                  </span>
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-
-          <Button
-            variant="outline"
-            size="sm"
-            className="h-8 gap-1.5 text-xs"
-            onClick={handleNewConversation}
-            disabled={isSending}
-          >
-            <Plus className="size-3.5" />
-            <span className="hidden sm:inline">Hội thoại mới</span>
-            <span className="sr-only sm:hidden">Hội thoại mới</span>
-          </Button>
-
-          <Button
-            variant="ghost"
-            size="sm"
-            className="size-8 p-0 text-muted-foreground hover:text-foreground"
-            title="Tải lại hội thoại"
-            onClick={handleRefresh}
-            disabled={
-              isSending ||
-              conversationsQuery.isFetching ||
-              turnsQuery.isFetching
-            }
-          >
-            <RefreshCw
-              className={cn(
-                "size-4",
-                (conversationsQuery.isFetching || turnsQuery.isFetching) &&
-                  "animate-spin",
-              )}
-            />
-            <span className="sr-only">Tải lại hội thoại</span>
-          </Button>
-        </div>
-      </header>
-
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+  const renderHistoryList = (onPicked?: () => void) => (
+    <div className="flex h-full min-h-0 flex-col">
       <div
         className={cn(
-          "flex min-h-0 flex-1 flex-col overflow-hidden",
-          previewState && enabledExportFormats.length > 0 && "hidden lg:flex",
+          "flex shrink-0 items-center justify-between gap-2 px-3 py-2.5 border-b border-border/50",
+          onPicked && "pr-12",
         )}
       >
-      <div ref={scrollRef} className="relative min-h-0 flex-1 overflow-y-auto px-4 py-6">
-        <div className="mx-auto w-full max-w-3xl space-y-5">
-          {isInactive ? (
-            <Alert variant="warning">
-              <AlertTitle>Trợ lý đang tạm dừng</AlertTitle>
-              <AlertDescription>
-                Bật lại trợ lý trong trang Trợ lý trước khi tiếp tục hội thoại.
-              </AlertDescription>
-            </Alert>
-          ) : null}
-
-          {!isInactive && isCollectionEmpty ? (
-            <Alert variant="warning">
-              <AlertTitle>Kho tri thức chưa có tài liệu xuất bản</AlertTitle>
-              <AlertDescription>
-                <span>
-                  Trợ lý chỉ trả lời từ nội dung đã xuất bản. Câu hỏi tra cứu sẽ
-                  lỗi cho tới khi kho có ít nhất một tài liệu được xuất bản và
-                  lập chỉ mục.
-                </span>
-                <Button
-                  asChild
-                  variant="outline"
-                  size="sm"
-                  className="mt-2 h-7 gap-1.5 text-xs"
-                >
-                  <Link
-                    to="/knowledge"
-                    search={{
-                      collectionId: assistant.collection_id ?? undefined,
-                    }}
-                  >
-                    <Database className="size-3.5" />
-                    <span>Mở kho tri thức</span>
-                  </Link>
-                </Button>
-              </AlertDescription>
-            </Alert>
-          ) : null}
-
-          {!isInactive && !isCollectionEmpty && isIndexWarning ? (
-            <Alert variant="info">
-              <AlertTitle>Chỉ mục chưa sẵn sàng</AlertTitle>
-              <AlertDescription>
-                Kho có thể đang chờ nạp lại chỉ mục; câu trả lời có thể thiếu
-                nguồn cho tới khi quá trình này hoàn tất.
-              </AlertDescription>
-            </Alert>
-          ) : null}
-
-          {conversationsQuery.isError && conversations.length === 0 ? (
-            <Alert variant="destructive">
-              <AlertTitle>Không tải được danh sách hội thoại</AlertTitle>
-              <AlertDescription>
-                <span>
-                  {conversationsQuery.error instanceof Error
-                    ? conversationsQuery.error.message
-                    : "Lỗi không xác định."}
-                </span>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="mt-2 h-7 text-xs"
-                  onClick={() => void conversationsQuery.refetch()}
-                >
-                  Thử lại
-                </Button>
-              </AlertDescription>
-            </Alert>
-          ) : null}
-
-          {turnsQuery.isLoading && !isDraftMode ? (
-            <div className="space-y-4 pt-2">
-              <Skeleton className="ml-auto h-12 w-2/3" />
-              <Skeleton className="h-32 w-full" />
-            </div>
-          ) : turnsQuery.isError ? (
-            <Alert variant="destructive">
-              <AlertTitle>Không tải được lượt hỏi</AlertTitle>
-              <AlertDescription>
-                <span>
-                  {turnsQuery.error instanceof Error
-                    ? turnsQuery.error.message
-                    : "Lỗi không xác định."}
-                </span>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="mt-2 h-7 text-xs"
-                  onClick={() => void turnsQuery.refetch()}
-                >
-                  Thử lại
-                </Button>
-              </AlertDescription>
-            </Alert>
-          ) : turns.length === 0 && !pendingQuestion ? (
-            <WelcomePanel
-              assistant={assistant}
-              isCollectionEmpty={Boolean(isCollectionEmpty)}
-              isCollectionUnbound={isCollectionUnbound}
-              onPick={(question) => void handleSend(question)}
-            />
-          ) : (
-            <>
-              {turns.map((turn) => (
-                <TurnRow
-                  key={turn.id}
-                  turn={turn}
-                  onCopy={(text) => void handleCopy(text)}
-                  onOpenEvidence={(evidenceId, idx) => {
-                    const sources =
-                      turn.result && turn.result.status !== "direct_reply"
-                        ? turn.result.sources
-                        : [];
-                    setEvidenceState({
-                      open: true,
-                      sources,
-                      selectedEvidenceId: evidenceId,
-                      selectedIndex: idx,
-                      turnNo: turn.turn_no,
-                      question: turn.question,
-                    });
-                  }}
-                  onPromptClick={(prompt) => void handleSend(prompt)}
-                  enabledExportFormats={enabledExportFormats}
-                  isActivePreview={previewState?.turnId === turn.id}
-                  downloadingFormat={
-                    downloadingState?.turnId === turn.id
-                      ? downloadingState.format
-                      : null
-                  }
-                  onOpenPreview={(draft) => {
-                    setPreviewState({
-                      turnId: turn.id,
-                      conversationId: turn.conversation_id,
-                      draft,
-                    });
-                  }}
-                  onDownloadExport={(format, draft) => {
-                    void handleDownloadExport(
-                      turn.conversation_id,
-                      turn.id,
-                      format,
-                      draft,
-                    );
-                  }}
-                />
-              ))}
-              {pendingQuestion && !turns.some((t) => t.status === "running") ? (
-                <PendingRow
-                  question={pendingQuestion}
-                  onCancel={handleCancel}
-                />
-              ) : null}
-            </>
-          )}
-        </div>
+        <span className="text-xs font-medium text-muted-foreground">
+          Lịch sử hội thoại
+        </span>
+        <Button
+          variant="outline"
+          size="sm"
+          className="h-7 gap-1 px-2 text-xs font-medium"
+          onClick={() => {
+            handleNewConversation();
+            onPicked?.();
+          }}
+          disabled={isSending}
+        >
+          <Plus className="size-3.5" />
+          <span>Mới</span>
+        </Button>
       </div>
+      <div className="min-h-0 flex-1 overflow-y-auto p-2 space-y-0.5">
+        {conversationsQuery.isLoading ? (
+          <div className="space-y-1.5 p-1">
+            <Skeleton className="h-8 w-full rounded-md" />
+            <Skeleton className="h-8 w-full rounded-md" />
+            <Skeleton className="h-8 w-3/4 rounded-md" />
+          </div>
+        ) : conversations.length === 0 ? (
+          <p className="px-2.5 py-6 text-center text-xs text-muted-foreground">
+            Chưa có hội thoại nào với trợ lý này.
+          </p>
+        ) : (
+          conversations.map((conversation) => {
+            const isSelected =
+              !isDraftMode && activeConversation?.id === conversation.id;
+            return (
+              <button
+                key={conversation.id}
+                type="button"
+                disabled={isSending}
+                onClick={() => {
+                  handleConversationChange(conversation.id);
+                  onPicked?.();
+                }}
+                title={conversation.title}
+                className={cn(
+                  "flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors cursor-pointer",
+                  isSelected
+                    ? "bg-primary/10 font-medium text-primary"
+                    : "text-foreground/85 hover:bg-muted/70 hover:text-foreground",
+                  isSending && "opacity-60 cursor-not-allowed",
+                )}
+              >
+                <span className="min-w-0 flex-1 truncate">
+                  {conversation.title}
+                </span>
+                <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
+                  {formatRelativeDay(
+                    conversation.updated_at || conversation.created_at,
+                  )}
+                </span>
+              </button>
+            );
+          })
+        )}
+      </div>
+    </div>
+  );
 
-      <div className="shrink-0 border-t border-border/60 bg-card p-3">
-        <div className="mx-auto w-full max-w-3xl">
-          <div className="flex items-end gap-2 rounded-xl border border-border/60 bg-muted/40 p-1.5 shadow-2xs transition-colors focus-within:border-primary/60 focus-within:bg-background">
-            <Textarea
-              value={input}
-              onChange={(event) => setInput(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.shiftKey) {
-                  event.preventDefault();
-                  void handleSend();
-                }
-              }}
-              placeholder={
-                isInactive
-                  ? "Trợ lý đang tạm dừng nhận câu hỏi..."
-                  : "Nhập câu hỏi..."
-              }
-              rows={1}
-              maxLength={8000}
-              disabled={isComposerDisabled}
-              className="max-h-32 min-h-[38px] flex-1 resize-none border-0 bg-transparent px-3 py-2 text-xs leading-relaxed shadow-none placeholder:text-muted-foreground focus-visible:ring-0"
-            />
+  return (
+    <div className="flex h-full min-h-0 overflow-hidden bg-background">
+      {isHistoryOpen ? (
+        <aside
+          aria-label="Lịch sử hội thoại"
+          className="hidden lg:flex w-64 shrink-0 flex-col border-r border-border/60 bg-muted/20"
+        >
+          {renderHistoryList()}
+        </aside>
+      ) : null}
+
+      <Sheet open={mobileHistoryOpen} onOpenChange={setMobileHistoryOpen}>
+        <SheetContent side="left" className="w-72 p-0">
+          <SheetHeader className="sr-only">
+            <SheetTitle>Lịch sử hội thoại</SheetTitle>
+            <SheetDescription>
+              Chọn hội thoại cũ hoặc bắt đầu hội thoại mới.
+            </SheetDescription>
+          </SheetHeader>
+          {renderHistoryList(() => setMobileHistoryOpen(false))}
+        </SheetContent>
+      </Sheet>
+
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-background/85 px-3 sm:px-4 backdrop-blur-md">
+          <div className="flex min-w-0 items-center gap-2">
             <Button
+              variant="ghost"
               size="sm"
-              onClick={() => void handleSend()}
-              disabled={isComposerDisabled || !input.trim()}
-              className="h-8 shrink-0 gap-1.5 rounded-lg px-3 text-xs font-medium shadow-2xs"
+              className="hidden lg:inline-flex size-8 p-0 shrink-0 text-muted-foreground hover:text-foreground"
+              onClick={() => setIsHistoryOpen((prev) => !prev)}
+              title={
+                isHistoryOpen
+                  ? "Thu gọn lịch sử hội thoại"
+                  : "Mở lịch sử hội thoại"
+              }
             >
-              {isSending ? (
-                <Loader2 className="size-3.5 animate-spin" />
+              {isHistoryOpen ? (
+                <PanelLeftClose className="size-4" />
               ) : (
-                <Send className="size-3.5" />
+                <PanelLeft className="size-4" />
               )}
-              <span className="hidden sm:inline">
-                {isSending ? "Đang gửi" : "Gửi"}
-              </span>
+              <span className="sr-only">Đóng mở lịch sử hội thoại</span>
+            </Button>
+
+            <Button
+              variant="ghost"
+              size="sm"
+              className="inline-flex lg:hidden size-8 p-0 shrink-0 text-muted-foreground hover:text-foreground"
+              onClick={() => setMobileHistoryOpen(true)}
+              title="Mở lịch sử hội thoại"
+            >
+              <PanelLeft className="size-4" />
+              <span className="sr-only">Mở lịch sử hội thoại</span>
+            </Button>
+
+            <Select
+              value={assistant.id}
+              onValueChange={handleAssistantChange}
+              disabled={isSending}
+            >
+              <SelectTrigger
+                className="h-8 w-auto max-w-[260px] sm:max-w-[360px] min-w-0 gap-2 border-transparent bg-transparent px-2 text-sm font-semibold text-foreground shadow-none hover:bg-muted/60 focus:ring-0"
+                aria-label="Chọn trợ lý"
+              >
+                <Bot className="size-4 shrink-0 text-primary" />
+                <SelectValue placeholder="Chọn trợ lý" />
+              </SelectTrigger>
+              <SelectContent>
+                {assistants.map((item) => (
+                  <SelectItem key={item.id} value={item.id} className="text-sm">
+                    {item.is_active ? item.name : `${item.name} (tạm dừng)`}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            {!isHistoryOpen ? (
+              <Button
+                variant="outline"
+                size="sm"
+                className="hidden lg:inline-flex h-8 gap-1.5 text-xs whitespace-nowrap"
+                onClick={handleNewConversation}
+                disabled={isSending}
+              >
+                <Plus className="size-3.5" />
+                <span>Hội thoại mới</span>
+              </Button>
+            ) : null}
+
+            <Button
+              variant="outline"
+              size="sm"
+              className="inline-flex lg:hidden h-8 gap-1 px-2.5 text-xs whitespace-nowrap"
+              onClick={handleNewConversation}
+              disabled={isSending}
+            >
+              <Plus className="size-3.5" />
+              <span>Mới</span>
+            </Button>
+
+            <Button
+              variant="ghost"
+              size="sm"
+              className="size-8 p-0 shrink-0 text-muted-foreground hover:text-foreground"
+              title="Tải lại hội thoại"
+              onClick={handleRefresh}
+              disabled={
+                isSending ||
+                conversationsQuery.isFetching ||
+                turnsQuery.isFetching
+              }
+            >
+              <RefreshCw
+                className={cn(
+                  "size-4",
+                  (conversationsQuery.isFetching || turnsQuery.isFetching) &&
+                    "animate-spin",
+                )}
+              />
+              <span className="sr-only">Tải lại hội thoại</span>
             </Button>
           </div>
-        </div>
-      </div>
-      </div>
+        </header>
 
-      {previewState && enabledExportFormats.length > 0 ? (
-        <DocumentPreviewPane
-          draft={previewState.draft}
-          enabledFormats={enabledExportFormats}
-          downloadingFormat={
-            downloadingState?.turnId === previewState.turnId
-              ? downloadingState.format
-              : null
-          }
-          isExpanded={isPreviewExpanded}
-          onToggleExpand={() => setIsPreviewExpanded((prev) => !prev)}
-          onDownload={(format) => {
-            void handleDownloadExport(
-              previewState.conversationId,
-              previewState.turnId,
-              format,
-              previewState.draft,
-            );
-          }}
-          onClose={() => {
-            setPreviewState(null);
-            setIsPreviewExpanded(false);
-          }}
-        />
-      ) : null}
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          <div
+            className={cn(
+              "flex min-h-0 flex-1 flex-col overflow-hidden",
+              previewState &&
+                enabledExportFormats.length > 0 &&
+                "hidden lg:flex",
+            )}
+          >
+            <div
+              ref={scrollRef}
+              className="relative min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-3 sm:px-6 py-5 sm:py-8"
+            >
+              <div className="mx-auto w-full max-w-3xl space-y-6">
+                {isInactive ? (
+                  <Alert variant="warning">
+                    <AlertTitle>Trợ lý đang tạm dừng</AlertTitle>
+                    <AlertDescription>
+                      Bật lại trợ lý trong trang Trợ lý trước khi tiếp tục hội
+                      thoại.
+                    </AlertDescription>
+                  </Alert>
+                ) : null}
+
+                {!isInactive && isCollectionEmpty ? (
+                  <Alert variant="warning">
+                    <AlertTitle>
+                      Kho tri thức chưa có tài liệu xuất bản
+                    </AlertTitle>
+                    <AlertDescription>
+                      <span>
+                        Trợ lý chỉ trả lời từ nội dung đã xuất bản. Câu hỏi tra
+                        cứu sẽ lỗi cho tới khi kho có ít nhất một tài liệu được
+                        xuất bản và lập chỉ mục.
+                      </span>
+                      <Button
+                        asChild
+                        variant="outline"
+                        size="sm"
+                        className="mt-2 h-7 gap-1.5 text-xs"
+                      >
+                        <Link
+                          to="/knowledge"
+                          search={{
+                            collectionId: assistant.collection_id ?? undefined,
+                          }}
+                        >
+                          <Database className="size-3.5" />
+                          <span>Mở kho tri thức</span>
+                        </Link>
+                      </Button>
+                    </AlertDescription>
+                  </Alert>
+                ) : null}
+
+                {!isInactive && !isCollectionEmpty && isIndexWarning ? (
+                  <Alert variant="info">
+                    <AlertTitle>Chỉ mục chưa sẵn sàng</AlertTitle>
+                    <AlertDescription>
+                      Kho có thể đang chờ nạp lại chỉ mục; câu trả lời có thể
+                      thiếu nguồn cho tới khi quá trình này hoàn tất.
+                    </AlertDescription>
+                  </Alert>
+                ) : null}
+
+                {conversationsQuery.isError && conversations.length === 0 ? (
+                  <Alert variant="destructive">
+                    <AlertTitle>Không tải được danh sách hội thoại</AlertTitle>
+                    <AlertDescription>
+                      <span>
+                        {conversationsQuery.error instanceof Error
+                          ? conversationsQuery.error.message
+                          : "Lỗi không xác định."}
+                      </span>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="mt-2 h-7 text-xs"
+                        onClick={() => void conversationsQuery.refetch()}
+                      >
+                        Thử lại
+                      </Button>
+                    </AlertDescription>
+                  </Alert>
+                ) : null}
+
+                {turnsQuery.isLoading && !isDraftMode ? (
+                  <div className="space-y-4 pt-2">
+                    <Skeleton className="ml-auto h-11 w-2/3 rounded-2xl" />
+                    <Skeleton className="h-28 w-full rounded-xl" />
+                  </div>
+                ) : turnsQuery.isError ? (
+                  <Alert variant="destructive">
+                    <AlertTitle>Không tải được lượt hỏi</AlertTitle>
+                    <AlertDescription>
+                      <span>
+                        {turnsQuery.error instanceof Error
+                          ? turnsQuery.error.message
+                          : "Lỗi không xác định."}
+                      </span>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="mt-2 h-7 text-xs"
+                        onClick={() => void turnsQuery.refetch()}
+                      >
+                        Thử lại
+                      </Button>
+                    </AlertDescription>
+                  </Alert>
+                ) : turns.length === 0 && !pendingQuestion ? (
+                  <WelcomePanel
+                    assistant={assistant}
+                    isCollectionEmpty={Boolean(isCollectionEmpty)}
+                    isCollectionUnbound={isCollectionUnbound}
+                    onPick={(question) => void handleSend(question)}
+                  />
+                ) : (
+                  <>
+                    {turns
+                      .filter(
+                        (turn) =>
+                          !(pendingQuestion && turn.status === "running"),
+                      )
+                      .map((turn) => (
+                        <TurnRow
+                          key={turn.id}
+                          turn={turn}
+                          suggestedPrompts={assistantSuggestedPrompts}
+                          onCopy={(text) => void handleCopy(text)}
+                          onOpenEvidence={(evidenceId, idx) => {
+                            const sources =
+                              turn.result &&
+                              turn.result.status !== "direct_reply"
+                                ? turn.result.sources
+                                : [];
+                            setEvidenceState({
+                              open: true,
+                              sources,
+                              selectedEvidenceId: evidenceId,
+                              selectedIndex: idx,
+                              turnNo: turn.turn_no,
+                              question: turn.question,
+                            });
+                          }}
+                          onPromptClick={(prompt) => void handleSend(prompt)}
+                          enabledExportFormats={enabledExportFormats}
+                          isActivePreview={previewState?.turnId === turn.id}
+                          downloadingFormat={
+                            downloadingState?.turnId === turn.id
+                              ? downloadingState.format
+                              : null
+                          }
+                          onOpenPreview={(draft) => {
+                            setPreviewState({
+                              turnId: turn.id,
+                              conversationId: turn.conversation_id,
+                              draft,
+                            });
+                          }}
+                          onDownloadExport={(format, draft) => {
+                            void handleDownloadExport(
+                              turn.conversation_id,
+                              turn.id,
+                              format,
+                              draft,
+                            );
+                          }}
+                        />
+                      ))}
+                    {pendingQuestion ? (
+                      <PendingRow
+                        question={pendingQuestion}
+                        stage={streamStage}
+                        streamText={smoothStreamText}
+                        onCancel={handleCancel}
+                      />
+                    ) : null}
+                  </>
+                )}
+              </div>
+            </div>
+
+            <div className="shrink-0 bg-background px-3 sm:px-6 pb-3 sm:pb-4 pt-2">
+              <div className="mx-auto w-full max-w-3xl">
+                <div className="rounded-2xl border border-border/70 bg-card shadow-xs transition-colors focus-within:border-primary/60">
+                  <Textarea
+                    ref={textareaRef}
+                    value={input}
+                    onChange={(event) => setInput(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" && !event.shiftKey) {
+                        event.preventDefault();
+                        void handleSend();
+                      }
+                    }}
+                    placeholder={
+                      isInactive
+                        ? "Trợ lý đang tạm dừng nhận câu hỏi..."
+                        : `Hỏi ${assistant.name}...`
+                    }
+                    rows={1}
+                    maxLength={8000}
+                    disabled={isComposerDisabled}
+                    className="max-h-40 min-h-[44px] w-full resize-none border-0 bg-transparent px-4 pt-3 pb-1.5 text-sm leading-relaxed shadow-none placeholder:text-muted-foreground focus-visible:ring-0"
+                  />
+                  <div className="flex items-center justify-between gap-2 px-2.5 pb-2 pt-1">
+                    <Select
+                      value={modelSelectValue}
+                      onValueChange={handleModelChange}
+                      disabled={isSending || catalogQuery.isLoading}
+                    >
+                      <SelectTrigger
+                        className="h-7 w-auto max-w-[230px] sm:max-w-[280px] min-w-0 gap-1.5 border-transparent bg-transparent px-2 text-xs text-muted-foreground shadow-none hover:bg-muted/60 hover:text-foreground focus:ring-0"
+                        aria-label="Chọn mô hình AI"
+                        title={
+                          selectedModelItem
+                            ? `Đang dùng: ${modelWithProviderLabel(selectedModelItem)}`
+                            : modelLabel
+                        }
+                      >
+                        <Cpu className="size-3.5 shrink-0 text-muted-foreground" />
+                        <SelectValue placeholder="Mặc định theo trợ lý">
+                          {selectedModelItem
+                            ? modelNameLabel(selectedModelItem)
+                            : modelLabel}
+                        </SelectValue>
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem
+                          value={DEFAULT_MODEL_VALUE}
+                          className="text-xs"
+                        >
+                          Mặc định theo trợ lý
+                        </SelectItem>
+                        {chatModels.map((item) => {
+                          const name = modelNameLabel(item);
+                          const provider = providerLabel(item).trim();
+                          const showProvider =
+                            Boolean(provider) &&
+                            provider.toLowerCase() !== name.toLowerCase();
+                          return (
+                            <SelectItem
+                              key={item.id}
+                              value={item.id}
+                              className="text-xs"
+                            >
+                              <div className="flex flex-col py-0.5">
+                                <span className="font-medium leading-tight">
+                                  {name}
+                                </span>
+                                {showProvider ? (
+                                  <span className="text-xs text-muted-foreground leading-tight">
+                                    {provider}
+                                  </span>
+                                ) : null}
+                              </div>
+                            </SelectItem>
+                          );
+                        })}
+                      </SelectContent>
+                    </Select>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="hidden sm:inline text-xs text-muted-foreground/70">
+                        Enter để gửi
+                      </span>
+                      {isSending ? (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="destructive"
+                          onClick={handleCancel}
+                          className="h-8 gap-1.5 rounded-xl px-3 text-xs font-medium"
+                        >
+                          <Square className="size-3 fill-current" />
+                          <span>Dừng</span>
+                        </Button>
+                      ) : (
+                        <Button
+                          size="sm"
+                          onClick={() => void handleSend()}
+                          disabled={isComposerDisabled || !input.trim()}
+                          className="h-8 gap-1.5 rounded-xl px-3.5 text-xs font-medium"
+                        >
+                          <ArrowUp className="size-3.5" />
+                          <span>Gửi</span>
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {previewState && enabledExportFormats.length > 0 ? (
+            <DocumentPreviewPane
+              draft={previewState.draft}
+              enabledFormats={enabledExportFormats}
+              downloadingFormat={
+                downloadingState?.turnId === previewState.turnId
+                  ? downloadingState.format
+                  : null
+              }
+              isExpanded={isPreviewExpanded}
+              onToggleExpand={() => setIsPreviewExpanded((prev) => !prev)}
+              onDownload={(format) => {
+                void handleDownloadExport(
+                  previewState.conversationId,
+                  previewState.turnId,
+                  format,
+                  previewState.draft,
+                );
+              }}
+              onClose={() => {
+                setPreviewState(null);
+                setIsPreviewExpanded(false);
+              }}
+            />
+          ) : null}
+        </div>
       </div>
 
       <EvidenceDrawer
         open={evidenceState.open}
-        onOpenChange={(open) =>
-          setEvidenceState((prev) => ({ ...prev, open }))
-        }
+        onOpenChange={(open) => setEvidenceState((prev) => ({ ...prev, open }))}
         sources={evidenceState.sources}
         selectedEvidenceId={evidenceState.selectedEvidenceId}
         selectedIndex={evidenceState.selectedIndex}

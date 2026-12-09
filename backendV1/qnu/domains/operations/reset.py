@@ -7,6 +7,7 @@ providers/keys/defaults, sample collection, and published assistant).
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import uuid
@@ -117,7 +118,6 @@ MODELOPS_TABLES = [
 ]
 
 QNU_GATEWAY = "http://100.105.13.53:8000"
-ROUTER_URL = "https://qnu-9router.duckdns.org/v1"
 QWEN_MODEL = "qwen3.8-27b-q4"
 
 
@@ -157,21 +157,30 @@ async def delete_qdrant_collections(vectors: VectorStore | None) -> list[str]:
 
 
 async def purge_storage_objects(blob: BlobStore | None) -> int:
-    """Purge uploaded and derived objects from blob storage."""
+    """Purge uploaded and derived objects from blob storage concurrently."""
     if blob is None:
         return 0
-    purged = 0
     try:
         objects = await blob.list_objects(prefix="")
-        for obj in objects:
-            try:
-                await blob.purge(obj.key)
-                purged += 1
-            except Exception as exc:
-                logger.warning("purge_blob_object_failed", extra={"key": obj.key, "error": str(exc)})
     except Exception as exc:
         logger.warning("list_blob_objects_failed", extra={"error": str(exc)})
-    return purged
+        return 0
+    if not objects:
+        return 0
+
+    semaphore = asyncio.Semaphore(32)
+
+    async def _purge_one(key: str) -> int:
+        async with semaphore:
+            try:
+                await blob.purge(key)
+                return 1
+            except Exception as exc:
+                logger.warning("purge_blob_object_failed", extra={"key": key, "error": str(exc)})
+                return 0
+
+    results = await asyncio.gather(*(_purge_one(obj.key) for obj in objects))
+    return sum(results)
 
 
 async def clear_redis_cache_and_queues() -> int:
@@ -240,152 +249,110 @@ async def seed_shl_workspace(db: AsyncSession, actor: AuthActor) -> Workspace:
     return workspace
 
 
-def _load_e2e_keys() -> tuple[str, str]:
-    """Read E2E keys from environment variables or .env at repository root."""
+def _load_qnu_api_key() -> str:
+    """Read QNU gateway API key from environment variables or .env at repository root."""
     qnu_key = os.getenv("E2E_QNU_API_KEY", "").strip()
-    router_key = os.getenv("E2E_9ROUTER_API_KEY", "").strip()
-
-    if not qnu_key or not router_key:
+    if not qnu_key:
         root_dir = Path(__file__).resolve().parents[4]
         for env_path in (root_dir / ".env", root_dir / "backendV1" / ".env", Path(".env")):
             if env_path.exists():
                 vals = dotenv_values(env_path, interpolate=False)
-                if not qnu_key and vals.get("E2E_QNU_API_KEY"):
+                if vals.get("E2E_QNU_API_KEY"):
                     qnu_key = str(vals.get("E2E_QNU_API_KEY", "")).strip()
-                if not router_key and vals.get("E2E_9ROUTER_API_KEY"):
-                    router_key = str(vals.get("E2E_9ROUTER_API_KEY", "")).strip()
+                    break
 
-    return qnu_key or "qnu-local-api-key", router_key
+    return qnu_key or "qnu-local-api-key"
 
 
 async def seed_modelops_defaults(db: AsyncSession, actor: AuthActor) -> dict[str, str]:
-    """Seed ModelOps connections, models, reasoning policy, and default assignments."""
-    qnu_key, router_key = _load_e2e_keys()
+    """Seed 4 cleanly separated QNU ModelOps connections (chat, embedding, rerank, ocr) and defaults."""
+    qnu_key = _load_qnu_api_key()
     defaults: dict[str, str] = {}
 
-    # 1. QNU AI Server (chat, embedding, rerank)
-    conn_qnu = await conn_service.save_connection(
-        db,
-        actor,
-        ConnectionCreate(
-            name="QNU AI Server",
-            base_url=f"{QNU_GATEWAY}/v1",
-            family="qnu",
-            api_type="openai_compatible",
-            timeout_seconds=300,
-        ),
-    )
-    parent_qnu = await conn_service.get_connection(db, conn_qnu.id)
-    await key_service.add_key(
-        db, parent_qnu, KeyCreateRequest(name="QNU API Key", secret=qnu_key), actor
-    )
-
-    m_chat = await conn_service.add_model(
-        db,
-        actor,
-        conn_qnu.id,
-        ConnectionModelCreate(
-            model_name=QWEN_MODEL,
-            capabilities=["chat"],
-            token_limits=ModelTokenLimits(
-                context_window_tokens=131072, max_input_tokens=122880, max_output_tokens=8192
+    specs: tuple[tuple[str, str, str, str, ConnectionModelCreate], ...] = (
+        (
+            "QNU AI Chat (LLM)",
+            f"{QNU_GATEWAY}/v1",
+            "openai_compatible",
+            "chat",
+            ConnectionModelCreate(
+                model_name=QWEN_MODEL,
+                capabilities=["chat"],
+                token_limits=ModelTokenLimits(
+                    context_window_tokens=131072, max_input_tokens=122880, max_output_tokens=8192
+                ),
             ),
         ),
-    )
-    m_embed = await conn_service.add_model(
-        db,
-        actor,
-        conn_qnu.id,
-        ConnectionModelCreate(
-            model_name="bge-m3",
-            capabilities=["embedding"],
-            embedding_dimension=1024,
-            token_limits=ModelTokenLimits(context_window_tokens=8192, max_input_tokens=8192),
+        (
+            "QNU Embedding (BGE-M3)",
+            f"{QNU_GATEWAY}/v1",
+            "openai_compatible",
+            "embedding",
+            ConnectionModelCreate(
+                model_name="bge-m3",
+                capabilities=["embedding"],
+                embedding_dimension=1024,
+                token_limits=ModelTokenLimits(context_window_tokens=8192, max_input_tokens=8192),
+            ),
         ),
-    )
-    m_rerank = await conn_service.add_model(
-        db,
-        actor,
-        conn_qnu.id,
-        ConnectionModelCreate(
-            model_name="bge-reranker-v2-m3",
-            capabilities=["rerank"],
-            token_limits=ModelTokenLimits(context_window_tokens=8192, max_input_tokens=8192),
+        (
+            "QNU Reranker (BGE-Reranker)",
+            f"{QNU_GATEWAY}/v1",
+            "openai_compatible",
+            "rerank",
+            ConnectionModelCreate(
+                model_name="bge-reranker-v2-m3",
+                capabilities=["rerank"],
+                token_limits=ModelTokenLimits(context_window_tokens=8192, max_input_tokens=8192),
+            ),
+        ),
+        (
+            "QNU MinerU OCR",
+            f"{QNU_GATEWAY}/mineru",
+            "mineru",
+            "ocr",
+            ConnectionModelCreate(model_name="mineru", capabilities=["ocr"]),
         ),
     )
 
-    # Qwen reasoning configuration
-    qwen_policy = ReasoningPolicy(
-        mode="chat_template_kwarg",
-        parameter="enable_thinking",
-        off_value=False,
-        low_value=True,
-        level="off",
-        verified=True,
-    )
-    await provider_service.set_reasoning(db, m_chat.id, qwen_policy, actor)
-    policy = effective_policy(m_chat)
-    if not policy.wait_for_completion:
-        await save_policy(
-            db, actor, m_chat.id, policy.model_copy(update={"wait_for_completion": True})
+    for conn_name, base_url, api_type, capability, model_spec in specs:
+        conn = await conn_service.save_connection(
+            db,
+            actor,
+            ConnectionCreate(
+                name=conn_name,
+                base_url=base_url,
+                family="qnu",
+                api_type=api_type,
+                capabilities=[capability],
+                timeout_seconds=300,
+            ),
         )
-
-    defaults["chat_provider_id"] = m_chat.id
-    defaults["embedding_provider_id"] = m_embed.id
-    defaults["rerank_provider_id"] = m_rerank.id
-
-    # 2. QNU MinerU GPU (OCR)
-    conn_mineru = await conn_service.save_connection(
-        db,
-        actor,
-        ConnectionCreate(
-            name="QNU MinerU GPU",
-            base_url=f"{QNU_GATEWAY}/mineru",
-            family="qnu",
-            api_type="mineru",
-            timeout_seconds=300,
-        ),
-    )
-    parent_mineru = await conn_service.get_connection(db, conn_mineru.id)
-    await key_service.add_key(
-        db, parent_mineru, KeyCreateRequest(name="MinerU Key", secret=qnu_key), actor
-    )
-    m_ocr = await conn_service.add_model(
-        db,
-        actor,
-        conn_mineru.id,
-        ConnectionModelCreate(model_name="mineru", capabilities=["ocr"]),
-    )
-    defaults["ocr_provider_id"] = m_ocr.id
-
-    # 3. 9router Luna (fallback)
-    if router_key and len(router_key) >= 8:
-        try:
-            conn_router = await conn_service.save_connection(
-                db,
-                actor,
-                ConnectionCreate(
-                    name="9router Luna",
-                    base_url=ROUTER_URL,
-                    family="qnu",
-                    api_type="openai_compatible",
-                    timeout_seconds=300,
-                ),
+        parent = await conn_service.get_connection(db, conn.id)
+        await key_service.add_key(
+            db,
+            parent,
+            KeyCreateRequest(name="QNU API Key", secret=qnu_key, priority=1),
+            actor,
+        )
+        model = await conn_service.add_model(db, actor, conn.id, model_spec)
+        if capability == "chat":
+            qwen_policy = ReasoningPolicy(
+                mode="chat_template_kwarg",
+                parameter="enable_thinking",
+                off_value=False,
+                low_value=True,
+                level="off",
+                verified=True,
             )
-            parent_router = await conn_service.get_connection(db, conn_router.id)
-            await key_service.add_key(
-                db, parent_router, KeyCreateRequest(name="9router Key", secret=router_key), actor
-            )
-            await conn_service.add_model(
-                db,
-                actor,
-                conn_router.id,
-                ConnectionModelCreate(model_name="cx/gpt-6-luna", capabilities=["chat"]),
-            )
-        except Exception as exc:
-            logger.warning("seed_9router_optional_skipped", extra={"error": str(exc)})
+            await provider_service.set_reasoning(db, model.id, qwen_policy, actor)
+            policy = effective_policy(model)
+            if not policy.wait_for_completion:
+                await save_policy(
+                    db, actor, model.id, policy.model_copy(update={"wait_for_completion": True})
+                )
+        defaults[f"{capability}_provider_id"] = model.id
 
-    # Persist defaults
     await catalog_service.update_defaults(db, DefaultsUpdateRequest(**defaults), actor)
     return defaults
 
@@ -454,7 +421,7 @@ async def seed_pilot_assistant_and_collection(
             "Học phí và các chế độ học bổng cho tân sinh viên ra sao?",
             "Phương thức xét tuyển năm 2026 của trường có điểm gì mới?",
         ],
-        max_turns_per_session=15,
+        max_turns_per_session=None,
         enabled=True,
         revision=1,
         updated_by=actor.actor_id,

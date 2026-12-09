@@ -17,12 +17,14 @@ from qnu.domains.knowledge.index.service import dispatch, request_index
 from qnu.domains.knowledge.index.snapshots import (
     current_snapshot,
     publication_identity,
+    published_identities_db,
     published_versions,
 )
 from qnu.domains.knowledge.publication.access import authorize
 from qnu.domains.knowledge.publication.evidence import digest
 from qnu.domains.workspaces.access import actor_ref
 from qnu.domains.workspaces.public_api import record_workspace_event
+from qnu.platform.config import get_settings
 from qnu.platform.errors import AppException, Conflict
 from qnu.platform.logging import get_logger
 from qnu.ports.job_queue import JobQueue
@@ -61,13 +63,24 @@ async def mark_pending(
     )
 
 
-async def wake(queue: JobQueue | None, collection_id: str) -> None:
+async def wake(
+    queue: JobQueue | None, collection_id: str, *, defer_seconds: float | None = None
+) -> None:
     if queue is None:
         return
     from uuid import uuid4
 
+    job_id = f"qnu:v1:index-sync:{uuid4().hex}"
     try:
-        await queue.enqueue("index_sync", collection_id, job_id=f"qnu:v1:index-sync:{uuid4().hex}")
+        if defer_seconds is not None and defer_seconds > 0:
+            try:
+                await queue.enqueue(
+                    "index_sync", collection_id, job_id=job_id, defer_seconds=defer_seconds
+                )
+            except TypeError:
+                await queue.enqueue("index_sync", collection_id, job_id=job_id)
+        else:
+            await queue.enqueue("index_sync", collection_id, job_id=job_id)
     except Exception:
         logger.warning("index_sync_dispatch_pending", collection_id=collection_id)
 
@@ -134,10 +147,28 @@ async def _synchronize(
         previous
         and row.run_revision == row.revision
         and previous.status in {"failed", "uncertain", "cancelled"}
+        and not (
+            previous.status == "cancelled" and previous.error_code == "index_publication_changed"
+        )
     ):
         row.status = "uncertain" if previous.status == "uncertain" else "failed"
         row.error_code = previous.error_code
         return row.status
+    active = await db.scalar(
+        select(IndexRun).where(
+            IndexRun.collection_id == row.collection_id, IndexRun.is_active.is_(True)
+        )
+    )
+    if active is not None:
+        verified_by_doc, needs_full = await published_identities_db(
+            db, row.workspace_id, row.collection_id
+        )
+        if verified_by_doc and not needs_full:
+            identities = [verified_by_doc[doc_id] for doc_id in sorted(verified_by_doc)]
+            if active.input_sha256 == digest(identities):
+                row.run_id, row.run_revision, row.status = active.id, row.revision, "ready"
+                row.error_code = None
+                return row.status
     try:
         published = await current_snapshot(
             db, container.blob_store, actor, row.workspace_id, row.collection_id
@@ -151,11 +182,6 @@ async def _synchronize(
             return row.status
         await _retire_empty_collection(db, container, row, actor)
         return row.status
-    active = await db.scalar(
-        select(IndexRun).where(
-            IndexRun.collection_id == row.collection_id, IndexRun.is_active.is_(True)
-        )
-    )
     if active and active.input_sha256 == digest([publication_identity(p) for p in published]):
         row.run_id, row.run_revision, row.status = active.id, row.revision, "ready"
         row.error_code = None
@@ -195,6 +221,19 @@ async def synchronize(db: AsyncSession, container: Container, collection_id: str
         if row.requested_by != requested_by:
             await db.rollback()
             return "pending"
+        debounce = get_settings().INDEX_SYNC_DEBOUNCE_SECONDS
+        if (
+            debounce > 0
+            and row.status == "pending"
+            and row.updated_at is not None
+            and getattr(container.job_queue, "supports_defer", False)
+        ):
+            elapsed = (utcnow() - row.updated_at).total_seconds()
+            if elapsed < debounce:
+                remaining = max(1.0, debounce - elapsed)
+                await db.rollback()
+                await wake(container.job_queue, collection_id, defer_seconds=remaining)
+                return "deferred"
         status = await _synchronize(db, container, row, actor)
         row.updated_at = utcnow()
         await db.commit()
@@ -220,7 +259,7 @@ async def synchronize(db: AsyncSession, container: Container, collection_id: str
                 if previous_run_id is None
                 else IndexSync.run_id == previous_run_id,
             )
-            .values(status="failed", error_code=code, updated_at=utcnow())
+            .values(status="failed", error_code=code, run_id=None, updated_at=utcnow())
         )
         await db.commit()
         logger.warning("index_sync_stopped", collection_id=collection_id, error_code=code)

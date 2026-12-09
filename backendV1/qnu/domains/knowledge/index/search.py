@@ -11,9 +11,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from qnu.domains.identity.actor import AuthActor
+from qnu.domains.knowledge.document_identity import document_number_key
 from qnu.domains.knowledge.index.abbreviations import expand as expand_abbreviations
 from qnu.domains.knowledge.index.artifact_cache import (
     get_index_manifest,
+    get_manifest_chunks_map,
     set_index_manifest,
 )
 from qnu.domains.knowledge.index.models import IndexChunk, IndexInput, IndexRun
@@ -26,7 +28,11 @@ from qnu.domains.knowledge.index.presentation import (
 from qnu.domains.knowledge.index.query_scope import catalog_attributes, plan, verified_structures
 from qnu.domains.knowledge.index.schemas import SearchHit, SearchRequest, SearchResponse
 from qnu.domains.knowledge.index.scope import metadata_chunk_ids
-from qnu.domains.knowledge.index.snapshots import publication_identity, published_versions
+from qnu.domains.knowledge.index.snapshots import (
+    publication_identity,
+    published_identities_db,
+    published_versions,
+)
 from qnu.domains.knowledge.publication.access import authorize
 from qnu.domains.knowledge.publication.evidence import digest
 from qnu.domains.knowledge.publication.reading import read_published
@@ -87,9 +93,30 @@ async def _eligible(db, blob, actor, run, document_ids) -> tuple[list[IndexInput
             )
     allowed, skipped = [], []
     current_ids = {v.document_id for v in current}
+    verified_by_doc, needs_full = await published_identities_db(
+        db, run.workspace_id, run.collection_id, document_ids, versions=current
+    )
     for doc_id, binding in sorted(selected.items()):
         if doc_id not in current_ids:
             skipped.append({"document_id": doc_id, "reason": "not_published"})
+            continue
+        binding_identity = {
+            k: getattr(binding, k)
+            for k in (
+                "document_id",
+                "version_id",
+                "publication_decision_id",
+                "bundle_sha256",
+                "version_state",
+            )
+        }
+        fast_identity = verified_by_doc.get(doc_id)
+        if fast_identity is not None and doc_id not in needs_full:
+            if fast_identity != binding_identity:
+                raise Conflict(
+                    "Quyết định publication thay đổi; cần index mới.", code="index_outdated"
+                )
+            allowed.append(binding)
             continue
         try:
             published = await read_published(
@@ -104,16 +131,7 @@ async def _eligible(db, blob, actor, run, document_ids) -> tuple[list[IndexInput
                 skipped.append({"document_id": doc_id, "reason": exc.code})
                 continue
             raise
-        if publication_identity(published) != {
-            k: getattr(binding, k)
-            for k in (
-                "document_id",
-                "version_id",
-                "publication_decision_id",
-                "bundle_sha256",
-                "version_state",
-            )
-        }:
+        if publication_identity(published) != binding_identity:
             raise Conflict("Quyết định publication thay đổi; cần index mới.", code="index_outdated")
         allowed.append(binding)
     return allowed, skipped
@@ -154,16 +172,30 @@ async def _hits(
     allowed: list[IndexInput],
     raw: list[VectorHit],
     index_manifest: dict,
+    *,
+    prefetched: dict[str, IndexChunk] | None = None,
 ) -> list[SearchHit]:
     bindings = {b.id: b for b in allowed}
-    loaded = await db.scalars(
-        select(IndexChunk).where(
-            IndexChunk.run_id == run.id, IndexChunk.point_id.in_([h.point_id for h in raw])
+    chunks: dict[str, IndexChunk] = {}
+    missing_ids: list[str] = []
+    if prefetched:
+        for h in raw:
+            cached_chunk = prefetched.get(h.point_id)
+            if cached_chunk is not None and cached_chunk.run_id == run.id:
+                chunks[h.point_id] = cached_chunk
+            else:
+                missing_ids.append(h.point_id)
+    else:
+        missing_ids = [h.point_id for h in raw]
+    if missing_ids:
+        loaded = await db.scalars(
+            select(IndexChunk).where(
+                IndexChunk.run_id == run.id, IndexChunk.point_id.in_(missing_ids)
+            )
         )
-    )
-    rows = list(loaded.all())
-    chunks = {c.point_id: c for c in rows}
-    sealed = {c["id"]: c for c in index_manifest["chunks"]}
+        for c in loaded.all():
+            chunks[c.point_id] = c
+    sealed = get_manifest_chunks_map(run.id, run.manifest_sha256, index_manifest)
     result = []
     seen = set()
     for hit in raw:
@@ -239,15 +271,21 @@ async def _stitch_documents(
         spans.setdefault(input_id, []).append(ordinal)
     bodies: dict[str, dict[int, str]] = {}
     for input_id, ordinals in spans.items():
+        needed_ordinals = sorted(
+            {
+                ordinal + offset
+                for ordinal in ordinals
+                for offset in range(-STITCH_MAX_SIDE, STITCH_MAX_SIDE + 1)
+                if ordinal + offset >= 0
+            }
+        )
         neighbors = await db.execute(
             select(
                 IndexChunk.kind, IndexChunk.ordinal, IndexChunk.text, IndexChunk.structure
             ).where(
                 IndexChunk.run_id == run.id,
                 IndexChunk.input_id == input_id,
-                IndexChunk.ordinal.between(
-                    min(ordinals) - STITCH_MAX_SIDE, max(ordinals) + STITCH_MAX_SIDE
-                ),
+                IndexChunk.ordinal.in_(needed_ordinals),
             )
         )
         bodies[input_id] = {
@@ -266,7 +304,7 @@ async def _stitch_documents(
 
 
 async def metadata_facets(db, blob, actor, workspace_id, collection_id, document_ids):
-    await resolve_workspace_access(db, actor, workspace_id, for_update=True)
+    await resolve_workspace_access(db, actor, workspace_id, for_share=True)
     await authorize(db, actor, workspace_id, collection_id)
     run = await db.scalar(
         select(IndexRun).where(
@@ -301,8 +339,9 @@ async def search(
     reranker: Reranker | None = None,
     verify: bool = True,
 ) -> SearchResponse:
-    # All publication writers acquire workspace before document/source locks.
-    await resolve_workspace_access(db, actor, workspace_id, for_update=True)
+    # Publication writers take FOR UPDATE; read-only search takes FOR SHARE so
+    # concurrent readers never serialize while still blocking concurrent mutations.
+    await resolve_workspace_access(db, actor, workspace_id, for_share=True)
     await authorize(db, actor, workspace_id, collection_id)
     run = await db.scalar(
         select(IndexRun).where(
@@ -328,19 +367,59 @@ async def search(
             skipped_documents=skipped,
             trace={
                 "mode": req.mode,
+                "manifest_sha256": run.manifest_sha256,
                 "metadata_filter": req.metadata_filter.model_dump(mode="json", exclude_none=True),
             },
         )
     scope_trace, scopes = {}, None
+    pre_scope_trace: dict = {}
     original_query = req.query
+    pre_allowed_ids = tuple(sorted(b.id for b in allowed))
     if req.scope_resolution == "catalog":
         expanded, scopes, scope_trace = await plan(
             db, run, allowed, sealed, original_query, req.metadata_filter
         )
+        pre_scope_trace = dict(scope_trace)
         req = req.model_copy(update={"query": expanded})
-    chunk_ids = await metadata_chunk_ids(
-        db, run, allowed, req.metadata_filter, sealed, alternatives=scopes
-    )
+
+    async def _resolve_metadata_chunk_ids() -> tuple[list[str] | None, dict]:
+        ids = await metadata_chunk_ids(
+            db, run, allowed, req.metadata_filter, sealed, alternatives=scopes
+        )
+        trace_out = dict(pre_scope_trace) if pre_scope_trace else dict(scope_trace)
+        # Auto-inferred catalog `program` filter can choke retrieval to <=2 chunks when a program
+        # sits inside a multi-row `whole_table` card lacking per-row program metadata (e.g. Luật).
+        # Relax ONLY auto-inferred `program` (never explicit caller filters, never year/intake/doc filters).
+        if (
+            req.scope_resolution == "catalog"
+            and not req.metadata_filter.model_dump(exclude_none=True)
+            and scopes
+            and any(getattr(f, "program", None) is not None for f in scopes)
+            and ids is not None
+            and len(ids) <= 2
+        ):
+            relaxed_scopes = [f.model_copy(update={"program": None}) for f in scopes]
+            non_empty_relaxed = [f for f in relaxed_scopes if f.model_dump(exclude_none=True)]
+            relaxed_ids = await metadata_chunk_ids(
+                db,
+                run,
+                allowed,
+                req.metadata_filter,
+                sealed,
+                alternatives=non_empty_relaxed or None,
+            )
+            if relaxed_ids is None or len(relaxed_ids) > len(ids):
+                ids = relaxed_ids
+                trace_out = {
+                    **trace_out,
+                    "program_filter_relaxed": True,
+                    "filters": [
+                        f.model_dump(mode="json", exclude_none=True) for f in non_empty_relaxed
+                    ],
+                }
+        return ids, trace_out
+
+    chunk_ids, scope_trace = await _resolve_metadata_chunk_ids()
     if chunk_ids == []:
         return SearchResponse(
             index_run_id=run.id,
@@ -351,6 +430,7 @@ async def search(
             skipped_documents=skipped,
             trace={
                 "mode": req.mode,
+                "manifest_sha256": run.manifest_sha256,
                 "metadata_filter": req.metadata_filter.model_dump(mode="json", exclude_none=True),
                 "metadata_eligible_chunks": 0,
                 **({"scope_resolution": scope_trace} if scope_trace else {}),
@@ -391,7 +471,7 @@ async def search(
     sealed = await manifest(db, blob, run)
 
     # Validate against current database state before using any vector result.
-    await resolve_workspace_access(db, actor, workspace_id, for_update=True)
+    await resolve_workspace_access(db, actor, workspace_id, for_share=True)
     await authorize(db, actor, workspace_id, collection_id)
     active = (
         await db.execute(
@@ -414,16 +494,19 @@ async def search(
             hits=[],
             eligible_documents=0,
             skipped_documents=skipped,
+            trace={
+                "mode": req.mode,
+                "manifest_sha256": run.manifest_sha256,
+                "metadata_filter": req.metadata_filter.model_dump(mode="json", exclude_none=True),
+            },
         )
-    if scope_trace:
+    if pre_scope_trace and tuple(sorted(b.id for b in allowed)) != pre_allowed_ids:
         _, _, current_scope = await plan(
             db, run, allowed, sealed, original_query, req.metadata_filter
         )
-        if current_scope != scope_trace:
+        if current_scope != pre_scope_trace:
             raise Conflict("Danh mục phạm vi đã thay đổi.", code="answer_evidence_changed")
-    chunk_ids = await metadata_chunk_ids(
-        db, run, allowed, req.metadata_filter, sealed, alternatives=scopes
-    )
+    chunk_ids, scope_trace = await _resolve_metadata_chunk_ids()
     if chunk_ids == []:
         return SearchResponse(
             index_run_id=run.id,
@@ -434,6 +517,7 @@ async def search(
             skipped_documents=skipped,
             trace={
                 "mode": req.mode,
+                "manifest_sha256": run.manifest_sha256,
                 "metadata_filter": req.metadata_filter.model_dump(mode="json", exclude_none=True),
                 "metadata_eligible_chunks": 0,
                 **({"scope_resolution": scope_trace} if scope_trace else {}),
@@ -468,9 +552,14 @@ async def search(
     if req.mode != "dense":
         from qnu.domains.knowledge.index import hybrid
 
+        prefetched_lexical: dict[str, IndexChunk] = {}
         lexical_started = time.monotonic()
-        sparse = await hybrid.lexical(db, run, allowed, req.query, req.candidate_k, chunk_ids)
-        sparse_hits = await _hits(db, run, allowed, sparse, sealed)
+        sparse = await hybrid.lexical(
+            db, run, allowed, req.query, req.candidate_k, chunk_ids, chunk_out=prefetched_lexical
+        )
+        sparse_hits = await _hits(
+            db, run, allowed, sparse, sealed, prefetched=prefetched_lexical
+        )
         trace["lexical_ms"] = round((time.monotonic() - lexical_started) * 1000, 3)
         trace["ranking"]["lexical"] = [
             {"chunk_id": h.chunk_id, "score": h.score} for h in sparse_hits
@@ -480,9 +569,20 @@ async def search(
         # lets document-title words drown the short answer-bearing unit.
         phrase_started = time.monotonic()
         phrase = await hybrid.lexical(
-            db, run, allowed, req.query, req.candidate_k, chunk_ids, phrases=True
+            db,
+            run,
+            allowed,
+            req.query,
+            req.candidate_k,
+            chunk_ids,
+            phrases=True,
+            chunk_out=prefetched_lexical,
         )
-        phrase_hits = await _hits(db, run, allowed, phrase, sealed) if phrase else []
+        phrase_hits = (
+            await _hits(db, run, allowed, phrase, sealed, prefetched=prefetched_lexical)
+            if phrase
+            else []
+        )
         trace["lexical_phrases_ms"] = round((time.monotonic() - phrase_started) * 1000, 3)
         trace["ranking"]["lexical_phrases"] = [
             {"chunk_id": h.chunk_id, "score": h.score} for h in phrase_hits
@@ -497,10 +597,18 @@ async def search(
         if expansion_trace.get("applied"):
             expanded_started = time.monotonic()
             expanded_raw = await hybrid.lexical(
-                db, run, allowed, expanded_query, req.candidate_k, chunk_ids
+                db,
+                run,
+                allowed,
+                expanded_query,
+                req.candidate_k,
+                chunk_ids,
+                chunk_out=prefetched_lexical,
             )
             expanded_hits = (
-                await _hits(db, run, allowed, expanded_raw, sealed) if expanded_raw else []
+                await _hits(db, run, allowed, expanded_raw, sealed, prefetched=prefetched_lexical)
+                if expanded_raw
+                else []
             )
             trace["lexical_expanded_ms"] = round((time.monotonic() - expanded_started) * 1000, 3)
             trace["ranking"]["lexical_expanded"] = [
@@ -516,12 +624,76 @@ async def search(
             trace["glossary_expansions_ambiguous"] = expansion_trace["ambiguous"]
         if expansion_trace.get("truncated"):
             trace["glossary_expansions_truncated"] = True
+        entity_phrases = hybrid.extract_entity_phrases(req.query)
+        entity_hits: list[SearchHit] = []
+        resolved_initialisms: dict[str, str] = {}
+        if entity_phrases:
+            entity_started = time.monotonic()
+            entity_raw = await hybrid.lexical_entity(
+                db,
+                run,
+                allowed,
+                entity_phrases,
+                req.query,
+                req.candidate_k,
+                chunk_ids,
+                chunk_out=prefetched_lexical,
+                resolved_out=resolved_initialisms,
+            )
+            if resolved_initialisms:
+                entity_phrases = list(
+                    dict.fromkeys([*entity_phrases, *resolved_initialisms.values()])
+                )
+                trace["resolved_initialisms"] = resolved_initialisms
+            entity_hits = (
+                await _hits(db, run, allowed, entity_raw, sealed, prefetched=prefetched_lexical)
+                if entity_raw
+                else []
+            )
+            trace["lexical_entity_ms"] = round((time.monotonic() - entity_started) * 1000, 3)
+            trace["lexical_entity_phrases"] = entity_phrases
+            trace["lexical_entity_count"] = len(entity_hits)
+            if entity_hits:
+                trace["ranking"]["lexical_entity"] = [
+                    {"chunk_id": h.chunk_id, "score": h.score} for h in entity_hits
+                ]
+                trace["score_kinds"]["lexical_entity"] = "postgres_ts_rank_cd_entity"
+                branches.append(entity_hits)
+                names.append("lexical_entity")
+        scoped_doc_keys: set[str] | None = None
+        if scopes and len(scopes) >= 2:
+            keys = {
+                document_number_key(s.document_number)
+                for s in scopes
+                if getattr(s, "document_number", None)
+            }
+            keys.discard("")
+            if len(keys) >= 2:
+                scoped_doc_keys = keys
+        if scoped_doc_keys is None:
+            query_doc_keys = hybrid.extract_query_doc_keys(req.query)
+            if len(query_doc_keys) >= 2:
+                scoped_doc_keys = query_doc_keys
+        dense_scores = {h.chunk_id: float(h.score) for h in hits}
         anchors = hybrid.exact_anchors(req.query)
+        branch_weights = [
+            1.8
+            if name == "dense"
+            else (
+                1.6
+                if name == "lexical_entity"
+                else (0.75 if name == "lexical_phrases" else 0.55)
+            )
+            for name in names
+        ]
         hits = hybrid.fuse(
             branches,
             req.candidate_k,
             req.rrf_k,
+            weights=branch_weights,
             anchors=anchors,
+            entity_phrases=entity_phrases,
+            target_doc_keys=scoped_doc_keys,
         )
         trace["ranking"]["fusion"] = [{"chunk_id": h.chunk_id, "score": h.score} for h in hits]
         trace["score_kinds"]["fusion"] = "rrf"
@@ -544,7 +716,7 @@ async def search(
                 "rrf_k": req.rrf_k,
             }
         )
-        is_single_doc = hybrid.is_single_document_scope(
+        is_single_doc = False if scoped_doc_keys else hybrid.is_single_document_scope(
             req.query,
             document_ids=req.document_ids,
             metadata_filter=req.metadata_filter,
@@ -555,10 +727,13 @@ async def search(
 
             if reranker is None:
                 raise DependencyUnavailable("Chưa có adapter rerank.", code="reranker_unavailable")
-            rerank_candidates = (
-                hits[: hybrid.SINGLE_DOC_CANDIDATE_K]
-                if (is_single_doc and len(hits) > hybrid.SINGLE_DOC_CANDIDATE_K)
-                else hits
+            explicit_single_doc = len(allowed) == 1 or (
+                bool(req.document_ids) and len(req.document_ids) == 1
+            )
+            rerank_candidates = hybrid.rerank_candidate_pool(
+                hits,
+                is_single_doc_target=is_single_doc,
+                explicit_single_doc=explicit_single_doc,
             )
             trace["rerank_candidate_pool_size"] = len(rerank_candidates)
             candidates = SearchResponse(
@@ -585,17 +760,28 @@ async def search(
             try:
                 prepared = await _stitch_documents(db, run, rerank_candidates)
                 trace["rerank_stitched"] = len(prepared)
+                rerank_req = (
+                    req.model_copy(
+                        update={
+                            "query": f"{req.query} ({', '.join(resolved_initialisms.values())})"
+                        }
+                    )
+                    if resolved_initialisms
+                    else req
+                )
                 hits = await hybrid.rerank(
                     db,
                     actor,
                     workspace_id,
-                    req,
+                    rerank_req,
                     rerank_candidates,
                     reranker,
                     trace,
                     checkpoint,
                     prepared=prepared,
                     is_single_doc_target=is_single_doc,
+                    entity_phrases=entity_phrases,
+                    target_doc_keys=scoped_doc_keys,
                 )
             except Conflict as exc:
                 # Only "no rerank model configured" degrades to hybrid fusion;
@@ -603,12 +789,40 @@ async def search(
                 if exc.code != "model_not_configured":
                     raise
                 trace["rerank_skipped"] = "model_not_configured"
-                hits = hybrid.apply_source_diversity(
-                    hits, req.top_k, is_single_doc_target=is_single_doc
+                rescored_fusion = hybrid.smart_hybrid_rescore(
+                    hits, req.query, dense_scores=dense_scores
+                )
+                trace["fusion_ranked_ids"] = [h.chunk_id for h in rescored_fusion]
+                trace["ranking"]["fusion"] = [
+                    {"chunk_id": h.chunk_id, "score": h.score} for h in rescored_fusion
+                ]
+                hits = hybrid.select_hybrid(
+                    rescored_fusion,
+                    req.top_k,
+                    is_single_doc_target=is_single_doc,
+                    query=req.query,
+                    entity_phrases=entity_phrases,
+                    target_doc_keys=scoped_doc_keys,
+                    anchors=anchors,
+                    rescore=False,
                 )
         else:
-            hits = hybrid.apply_source_diversity(
-                hits, req.top_k, is_single_doc_target=is_single_doc
+            rescored_fusion = hybrid.smart_hybrid_rescore(
+                hits, req.query, dense_scores=dense_scores
+            )
+            trace["fusion_ranked_ids"] = [h.chunk_id for h in rescored_fusion]
+            trace["ranking"]["fusion"] = [
+                {"chunk_id": h.chunk_id, "score": h.score} for h in rescored_fusion
+            ]
+            hits = hybrid.select_hybrid(
+                rescored_fusion,
+                req.top_k,
+                is_single_doc_target=is_single_doc,
+                query=req.query,
+                entity_phrases=entity_phrases,
+                target_doc_keys=scoped_doc_keys,
+                anchors=anchors,
+                rescore=False,
             )
     logger.info(
         "dense_search_completed",

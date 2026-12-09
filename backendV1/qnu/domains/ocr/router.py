@@ -7,7 +7,7 @@ artifact never accepts a storage path — the artifact kind is the address.
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Path, Query, Response, status
+from fastapi import APIRouter, Depends, File, Header, Path, Query, Response, UploadFile, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from qnu.api.dependencies import get_actor, get_blob_store, get_db, get_job_queue
@@ -17,6 +17,7 @@ from qnu.domains.knowledge.policies.access import READ_ROLES
 from qnu.domains.knowledge.public_api import WRITE_ROLES, RevisionScope, resolve_revision_scope
 from qnu.domains.ocr.models import OcrProcessingRun
 from qnu.domains.ocr.schemas import (
+    BundleImportResponse,
     EvidenceSnapshotResponse,
     PageStatusResponse,
     ProcessingRunCreatedResponse,
@@ -41,6 +42,54 @@ router = APIRouter(
 )
 
 
+@router.post(
+    "/import-bundle",
+    response_model=BundleImportResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Nhập gói OCR đã soát (.zip) khớp tệp gốc trên máy chủ (admin/editor)",
+)
+async def upload_bundle(
+    workspace_id: str,
+    collection_id: str,
+    source_id: str,
+    revision_id: str,
+    file: UploadFile = File(...),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    db: AsyncSession = Depends(get_db),
+    actor: AuthActor = Depends(get_actor),
+    blob: BlobStore = Depends(get_blob_store),
+) -> BundleImportResponse:
+    from qnu.domains.ocr.exports import MAX_BUNDLE_BYTES, import_bundle
+    from qnu.platform.errors import AppException
+
+    scope = await _scope(
+        db, actor, workspace_id, collection_id, source_id, revision_id, WRITE_ROLES
+    )
+    payload = await file.read(MAX_BUNDLE_BYTES + 1)
+    if len(payload) > MAX_BUNDLE_BYTES:
+        raise AppException(
+            "Gói OCR vượt quá giới hạn 256 MB.",
+            code="extraction_bundle_too_large",
+            status_code=413,
+        )
+    result = await import_bundle(
+        db,
+        blob,
+        actor,
+        scope,
+        payload,
+        idempotency_key=idempotency_key,
+    )
+    return BundleImportResponse(
+        run=ProcessingRunResponse.from_run(result.run),
+        imported_reviewed_text=result.imported_reviewed_text,
+        text_version=result.text_version,
+        spelling_reviewed=result.spelling_reviewed,
+        images_imported=result.images_imported,
+        bundle_sha256=result.bundle_sha256,
+    )
+
+
 @router.get("/{run_id}/bundle", response_class=Response)
 async def download_bundle(
     workspace_id: str,
@@ -48,6 +97,7 @@ async def download_bundle(
     source_id: str,
     revision_id: str,
     run_id: str,
+    include_images: bool = Query(True),
     db: AsyncSession = Depends(get_db),
     actor: AuthActor = Depends(get_actor),
     blob: BlobStore = Depends(get_blob_store),
@@ -56,7 +106,7 @@ async def download_bundle(
 
     scope = await _scope(db, actor, workspace_id, collection_id, source_id, revision_id, READ_ROLES)
     run = await processing_service.get_run(db, scope.workspace_id, scope.revision_id, run_id)
-    sha, payload = await bundle(db, blob, run)
+    sha, payload = await bundle(db, blob, run, include_images=include_images)
     return Response(
         payload,
         media_type="application/zip",

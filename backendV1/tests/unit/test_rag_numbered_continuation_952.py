@@ -133,3 +133,35 @@ async def test_general_question_does_not_read_the_numbered_list(monkeypatch):
     )
     assert {hit.chunk_id for hit in expanded.hits} == {"1", "2"}
     assert {item["chunk_id"] for item in trace["added"]} == {"2"}
+
+
+def test_document_metadata_proof_citation_does_not_link_unrelated_chunks_into_continuation():
+    texts = [
+        "Số: 123/TB-ĐHQN",
+        "Gia Lai, ngày 31 tháng 5 năm 2026",
+        "Nội dung mục IV về học phí và lệ phí.",
+        "Nội dung mục V về chỉ tiêu tuyển sinh.",
+    ]
+    rows, bundles = numbered_corpus(texts)
+    proof_ref = next(iter(rows[1].citations))
+    proof_locator = rows[1].citations[proof_ref]
+    meta = [
+        {
+            "target": "document",
+            "values": {"issued_year": 2026},
+            "evidence": [{"quote": texts[1], "citation": proof_ref}],
+        }
+    ]
+    for row in rows:
+        row.citations[proof_ref] = proof_locator
+        row.structure["retrieval_metadata"] = meta
+
+    # Anchoring on chunk 3 (unrelated section) must NOT trigger page-1 header continuation
+    # or drag chunks 0, 1, 2 into the prompt via the shared issued_year metadata proof.
+    assert structure_context.continuation_groups(rows, sources([rows[3]]), bundles) == []
+    # Anchoring on the actual header paragraph (chunk 1) keeps its genuine contiguous chain
+    # (0 -> 1 -> 2, stopping at period) without dragging unrelated chunk 3.
+    groups = structure_context.continuation_groups(rows, sources([rows[1]]), bundles)
+    assert len(groups) == 1
+    assert set(groups[0]["required_ids"]) == {"0", "1", "2"}
+    assert "3" not in groups[0]["required_ids"]

@@ -65,7 +65,8 @@ export function initialState(
     policy: policyForm,
     suggestedPrompts:
       assistant?.rag_policy?.suggested_prompts ??
-      (assistant?.suggested_prompts ?? []),
+      assistant?.suggested_prompts ??
+      [],
     temperature:
       assistant?.rag_policy?.temperature != null
         ? String(assistant.rag_policy.temperature)

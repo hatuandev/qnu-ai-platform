@@ -56,10 +56,34 @@ export type PreparationRequestInput = {
   topic?: string | null;
   provider_id?: string | null;
   max_output_tokens?: number | null;
+  force?: boolean;
 };
 
 export type PreparationCreatedResponse = {
   intent: PreparationIntent;
   created: boolean;
   dispatched: boolean;
+};
+
+export type PreparationOcrProgress = {
+  pages_done: number;
+  pages_total: number | null;
+  pagination?: "page" | "document";
+};
+
+export type PreparationCompilationProgress = {
+  completed: number;
+  total: number;
+  segmented?: boolean;
+  elapsed_seconds?: number | null;
+};
+
+export type PreparationBatchStatusItem = {
+  intent: PreparationIntent;
+  ocr_progress?: PreparationOcrProgress | null;
+  compilation_progress?: PreparationCompilationProgress | null;
+};
+
+export type PreparationBatchStatusResponse = {
+  items: PreparationBatchStatusItem[];
 };

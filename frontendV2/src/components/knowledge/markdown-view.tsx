@@ -1,5 +1,5 @@
 import { Check, Code2, Copy, Download, Eye, FileText } from "lucide-react";
-import { useCallback, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { downloadBlob } from "@/lib/download-blob";
@@ -31,6 +31,16 @@ export function MarkdownView({
   const [subMode, setSubMode] = useState<"preview" | "raw">("preview");
   const [copied, setCopied] = useState(false);
 
+  const previewContent = useMemo(() => {
+    if (!content) return "";
+    return content
+      .replace(
+        /^[ \t]*<!--\s*(?:draft_id|compilation_run_id|source_id|revision_id|document_id|version_id|[a-z0-9_]+_id)\s*:[^>]*-->[ \t]*\r?\n?/gim,
+        "",
+      )
+      .replace(/^\n+/, "");
+  }, [content]);
+
   const handleCopy = async () => {
     if (!content) return;
     try {
@@ -58,7 +68,7 @@ export function MarkdownView({
         return (
           <span
             key={tokenKey}
-            className="inline-flex items-center px-1.5 py-0.2 mx-0.5 text-[10px] font-mono font-medium rounded bg-primary/10 text-primary border border-primary/20 align-baseline cursor-default"
+            className="inline-flex items-center px-1.5 py-0.2 mx-0.5 text-xs font-mono font-medium rounded bg-primary/10 text-primary border border-primary/20 align-baseline cursor-default"
             title={citation.location ?? "Dẫn chứng trong tài liệu"}
           >
             [{citation.index}]
@@ -96,8 +106,8 @@ export function MarkdownView({
   return (
     <div className="space-y-3">
       {/* Submode Toolbar */}
-      <div className="flex items-center justify-between border-b border-border/60 pb-2.5">
-        <div className="flex items-center gap-1 bg-muted/60 p-0.5 rounded-lg border border-border/70 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-2.5">
+        <div className="flex items-center gap-1.5 bg-muted/60 p-0.5 rounded-lg border border-border/70 text-xs shrink-0">
           <button
             type="button"
             onClick={() => setSubMode("preview")}
@@ -164,7 +174,7 @@ export function MarkdownView({
           )}
           {sourceTitle && (
             <div className="pb-3 border-b border-border/60 mb-4">
-              <span className="text-[11px] font-semibold tracking-wider uppercase text-muted-foreground">
+              <span className="text-xs font-semibold tracking-wider uppercase text-muted-foreground">
                 Tài liệu trích xuất
               </span>
               <h2 className="text-base font-bold text-foreground mt-0.5">
@@ -174,7 +184,7 @@ export function MarkdownView({
           )}
 
           <MarkdownContent
-            content={content}
+            content={previewContent}
             renderToken={renderCitationToken}
           />
         </article>

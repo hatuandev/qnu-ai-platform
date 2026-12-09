@@ -1,8 +1,6 @@
 """Attach sealed source dependencies without editing the retrieved chunks."""
 
-from sqlalchemy import select
-
-from qnu.domains.knowledge.index.models import IndexChunk, IndexRun
+from qnu.domains.knowledge.index.models import IndexRun
 from qnu.domains.knowledge.index.query_scope import result_scopes
 from qnu.domains.knowledge.index.search import _eligible, _hits, manifest
 from qnu.domains.knowledge.metadata import matches_metadata
@@ -62,8 +60,8 @@ def supports(primary, rows, relationships, metadata_filter, scopes=None, *, enum
     }
     scopes = scopes or [metadata_filter]
     for hit in primary:
-        source = by_id[hit.chunk_id]
-        if not source.structure or "row_indices" not in source.structure:
+        source = by_id.get(hit.chunk_id)
+        if source is None or not source.structure or "row_indices" not in source.structure:
             continue
         matched = _support_link(source, tables, relationships, scopes)
         if not matched:
@@ -165,14 +163,18 @@ async def attach_table_support(
     if run is None or not run.is_active or run.status != "completed":
         raise Conflict("Index context đã thay đổi.", code="answer_evidence_changed")
     allowed, _ = await _eligible(db, blob, actor, run, req.document_ids)
-    rows = list(
-        await db.scalars(
-            select(IndexChunk).where(
-                IndexChunk.run_id == run.id, IndexChunk.input_id.in_([b.id for b in allowed])
-            )
-        )
+    table_doc_ids = {
+        h.document_id for h in result.hits if (h.structure or {}).get("source_table_citation")
+    }
+    table_allowed = [b for b in allowed if b.document_id in table_doc_ids]
+    if not table_allowed:
+        return result, {}
+    from qnu.domains.rag.answer.context import _load_context_chunks
+
+    rows, _, _ = await _load_context_chunks(
+        db, run, sorted({b.id for b in table_allowed}), result.hits
     )
-    relationships = await bound_dependencies(db, blob, allowed, rows, bundles=bundles)
+    relationships = await bound_dependencies(db, blob, table_allowed, rows, bundles=bundles)
     scopes = result_scopes(result, req.metadata_filter)
     needs = question_needs(req.question)
     needed, links = supports(

@@ -1,4 +1,6 @@
-from fastapi import APIRouter, Depends, Response, status
+from typing import Literal
+
+from fastapi import APIRouter, Depends, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from qnu.api.dependencies import get_db
@@ -14,6 +16,8 @@ from qnu.domains.modelops.connections.schemas import (
     ConnectionTestRequest,
     ConnectionTestResponse,
     ConnectionUpdate,
+    ConnectionUsageResponse,
+    ResetCooldownResponse,
 )
 from qnu.domains.modelops.diagnostics.router import get_diagnostic_client
 from qnu.domains.modelops.providers.service import provider_payload
@@ -83,6 +87,36 @@ async def test(
     client: ProviderDiagnosticClient = Depends(get_diagnostic_client),
 ):
     return await service.test_connection(db, actor, connection_id, req, client)
+
+
+@router.get("/{connection_id}/usage", response_model=ConnectionUsageResponse)
+async def usage(
+    connection_id: str,
+    days: int | None = Query(None, ge=1, le=365),
+    scope: Literal["connection", "pool"] = Query("connection"),
+    db: AsyncSession = Depends(get_db),
+    actor: AuthActor = Depends(admin),
+):
+    return await service.connection_usage(db, connection_id, days=days, scope=scope)
+
+
+@router.post("/{connection_id}/keys/reset-cooldown", response_model=ResetCooldownResponse)
+async def reset_all_cooldowns(
+    connection_id: str,
+    db: AsyncSession = Depends(get_db),
+    actor: AuthActor = Depends(admin),
+):
+    return await service.reset_key_cooldown(db, actor, connection_id, None)
+
+
+@router.post("/{connection_id}/keys/{key_id}/reset-cooldown", response_model=ResetCooldownResponse)
+async def reset_single_cooldown(
+    connection_id: str,
+    key_id: str,
+    db: AsyncSession = Depends(get_db),
+    actor: AuthActor = Depends(admin),
+):
+    return await service.reset_key_cooldown(db, actor, connection_id, key_id)
 
 
 @router.get("/{connection_id}/models", response_model=list[ProviderResponse])

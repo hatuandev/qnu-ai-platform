@@ -208,3 +208,84 @@ async def test_logs_never_contain_the_credential_or_the_image(stub_http, capsys)
     assert "secret-key-value" not in combined
     assert "data:image/png;base64" not in combined
     assert base64.b64encode(PNG).decode("ascii") not in combined
+
+
+async def test_cloudflare_moondream_routes_to_run_endpoint_and_decodes_answer(stub_http) -> None:
+    seen: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["auth"] = request.headers.get("Authorization")
+        seen["body"] = json.loads(request.content)
+        return _answer(
+            {
+                "success": True,
+                "result": {
+                    "result": {"answer": "QNU TEST 123", "finish_reason": "stop"},
+                    "usage": {"total_tokens": 748},
+                },
+            }
+        )
+
+    req = OcrRequest(
+        endpoint="https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID}/ai/v1",
+        model="@cf/moondream/moondream3.1-9B-A2B",
+        prompt="</s><s><predict_bbox><predict_classes>",
+        max_tokens=4096,
+        timeout_seconds=10.0,
+        api_key="acc_123:tok_secret",
+    )
+    response = await stub_http(handler).extract_page(PNG, req)
+    assert seen["url"] == (
+        "https://api.cloudflare.com/client/v4/accounts/acc_123/ai/run/@cf/moondream/moondream3.1-9B-A2B"
+    )
+    assert seen["auth"] == "Bearer tok_secret"
+    assert seen["body"]["task"] == "query"
+    assert seen["body"]["reasoning"] is False
+    assert seen["body"]["stream"] is False
+    assert seen["body"]["image"].startswith("data:image/png;base64,")
+    assert response.usage_tokens == 748
+    assert "<x_0.0000><y_0.0000>QNU TEST 123<x_1.0000><y_1.0000><class_Text>" == response.text
+
+
+async def test_general_vlm_ocr_omits_nemotron_kwargs_and_projects_blocks(stub_http) -> None:
+    seen: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        return _answer(_ok("Điều 1. Quy định chung\n\n| Cột | Giá trị |\n| --- | --- |\n| Điểm | 8.5 |", total_tokens=321))
+
+    req = OcrRequest(
+        endpoint="https://generativelanguage.googleapis.com/v1beta/openai",
+        model="gemini-3-flash-preview",
+        prompt="</s><s><predict_bbox>",
+        max_tokens=4096,
+        timeout_seconds=15.0,
+        api_key="AIza-test",
+    )
+    response = await stub_http(handler).extract_page(PNG, req)
+    body = seen["body"]
+    assert "repetition_penalty" not in body
+    assert "skip_special_tokens" not in body
+    assert "top_k" not in body
+    assert response.usage_tokens == 321
+    assert "<x_0.0000><y_0.0000>Điều 1. Quy định chung<x_1.0000><y_1.0000><class_Text>" in response.text
+    assert "| Điểm | 8.5 |" in response.text
+
+
+async def test_recitation_filter_without_content_is_incomplete_response(stub_http) -> None:
+    payload = {
+        "choices": [
+            {
+                "finish_reason": "content_filter: RECITATION",
+                "index": 0,
+                "message": {"role": "assistant"},
+            }
+        ],
+        "usage": {"total_tokens": 1108},
+    }
+    engine = stub_http(lambda request: _answer(payload))
+    with pytest.raises(AppException) as caught:
+        await engine.extract_page(PNG, REQUEST)
+    assert caught.value.code == "ocr_response_incomplete"
+    assert caught.value.usage_tokens == 1108

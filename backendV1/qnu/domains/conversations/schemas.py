@@ -12,7 +12,7 @@ class ConversationCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     assistant_id: str = Field(min_length=1, max_length=64)
     title: str = Field("Hội thoại mới", min_length=1, max_length=160)
-    document_ids: list[str] | None = Field(None, min_length=1, max_length=100)
+    document_ids: list[str] | None = Field(None, min_length=1, max_length=500)
 
     @field_validator("document_ids")
     @classmethod

@@ -24,6 +24,7 @@ class OcrRequest:
     api_key: str | None = field(default=None, repr=False)
     auth_optional: bool = False
     execution: ProviderExecution | None = field(default=None, repr=False)
+    provider_type: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +46,14 @@ class OcrDocumentRequest:
     execution: ProviderExecution | None = field(default=None, repr=False)
     wait_for_completion: bool = False
     ocr_mode: Literal["auto", "ocr"] = "auto"
+    file_name: str | None = None
+    batch_position: str | None = None
+    max_concurrency: int | None = None
+    cooldown_seconds: float | None = None
+    lock_timeout_seconds: float | None = None
+    poll_timeout_seconds: float | None = None
+    http_timeout_seconds: float | None = None
+    provider_type: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

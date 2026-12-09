@@ -261,8 +261,11 @@ async def decide(
     )
     if result.action in {"publish", "withdraw"}:
         from qnu.domains.knowledge.index.sync import wake
+        from qnu.platform.config import get_settings
 
-        await wake(queue, collection_id)
+        await wake(
+            queue, collection_id, defer_seconds=get_settings().INDEX_SYNC_DEBOUNCE_SECONDS
+        )
     return result
 
 

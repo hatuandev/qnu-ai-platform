@@ -13,6 +13,7 @@ _ASSISTANT_ONLY_POLICY_FIELDS = frozenset(
         "allow_export_docx",
         "allow_export_pdf",
         "allow_export_xlsx",
+        "visible_chat_provider_ids",
     }
 )
 
@@ -25,12 +26,25 @@ class AssistantRagPolicy(RagPolicy):
     allow_export_docx: bool = False
     allow_export_pdf: bool = False
     allow_export_xlsx: bool = False
+    visible_chat_provider_ids: list[str] | None = Field(default=None, max_length=100)
 
     @field_validator("suggested_prompts")
     @classmethod
     def clean_suggested_prompts(cls, values: list[str]) -> list[str]:
         cleaned = [v.strip() for v in values if isinstance(v, str) and v.strip()]
         return cleaned[:10]
+
+    @field_validator("visible_chat_provider_ids")
+    @classmethod
+    def clean_visible_chat_provider_ids(cls, values: list[str] | None) -> list[str] | None:
+        if values is None:
+            return None
+        cleaned = list(
+            dict.fromkeys(v.strip() for v in values if isinstance(v, str) and v.strip())
+        )
+        if not cleaned:
+            raise ValueError("Cần chọn ít nhất một mô hình hiển thị khi bật chọn lọc.")
+        return cleaned[:100]
 
     def model_dump(self, *args, **kwargs):
         exclude = kwargs.get("exclude")
@@ -43,7 +57,7 @@ class AssistantConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(min_length=1, max_length=160)
     description: str = Field("", max_length=2000)
-    persona: str = Field("", max_length=4000)
+    persona: str = Field("", max_length=16000)
     # Mirrors ``collection_ids[0]`` for older readers; None means no binding yet.
     collection_id: str | None = Field(None, max_length=64)
     chat_provider_id: str | None = Field(None, min_length=1, max_length=64)
@@ -68,6 +82,7 @@ class AssistantConfig(BaseModel):
 
 
 class NewAssistantRagPolicy(AssistantRagPolicy):
+    retrieval_mode: Literal["dense", "hybrid", "hybrid_rerank"] = "hybrid"
     scope_resolution: Literal["explicit", "catalog"] = "catalog"
     context_window: int = Field(1, strict=True, ge=0, le=5)
 
@@ -90,14 +105,14 @@ class AssistantCreate(AssistantConfig):
     rag_policy: NewAssistantRagPolicy = Field(default_factory=NewAssistantRagPolicy)
     # Single source of truth when present; ``collection_id`` then mirrors the first
     # entry. Older clients that send only ``collection_id`` stay on one collection.
-    collection_ids: list[str] | None = Field(None, max_length=20)
+    collection_ids: list[str] | None = Field(None, max_length=100)
 
     _collection_ids = field_validator("collection_ids")(_normalize_collection_ids)
 
 
 class AssistantUpdate(AssistantConfig):
     expected_revision: int = Field(strict=True, ge=1)
-    collection_ids: list[str] | None = Field(None, max_length=20)
+    collection_ids: list[str] | None = Field(None, max_length=100)
 
     _collection_ids = field_validator("collection_ids")(_normalize_collection_ids)
 

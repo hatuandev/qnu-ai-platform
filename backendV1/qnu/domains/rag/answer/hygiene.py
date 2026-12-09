@@ -38,8 +38,6 @@ CJK_PUNCT_MAP = {
     "）": ") ",
     "【": " [",
     "】": "] ",
-    "“": '"',
-    "”": '"',
     "　": " ",
 }
 CJK_REPLACEMENTS = (
@@ -69,7 +67,12 @@ REASONING_SIGNALS = (
         r"\b(?:chain[- ]of[- ]thought|reasoning_content|message format|prompt format)\b", re.IGNORECASE
     ),
     re.compile(
-        r"^\s*(?:phân tích|suy luận|quá trình (?:suy nghĩ|tư duy)|ghi chú nội bộ|nháp)\s*[:：]",
+        r"^\s*(?:quá trình (?:suy nghĩ|tư duy)|ghi chú nội bộ|nháp)\s*[:：]",
+        re.IGNORECASE | re.MULTILINE,
+    ),
+    re.compile(
+        r"^\s*(?:phân tích|suy luận)\s*[:：]\s*(?:the user|let me|i need|người dùng\s+(?:hỏi|muốn|yêu cầu)|"
+        r"câu hỏi\s+(?:yêu cầu|này)|tôi\s+(?:cần|sẽ|phải)\s+(?:kiểm tra|xem xét|trả lời))",
         re.IGNORECASE | re.MULTILINE,
     ),
     re.compile(r"\b(?:chỉ dẫn|hướng dẫn|prompt) hệ thống\b", re.IGNORECASE),
@@ -108,7 +111,7 @@ def sanitize_cjk(text: str) -> tuple[str, bool]:
     for punct, replacement in CJK_PUNCT_MAP.items():
         result = result.replace(punct, replacement)
     result = CJK_IDEOGRAPH_PATTERN.sub("", result)
-    result = re.sub(r"[ \t]+", " ", result)
+    result = re.sub(r"(?<=\S)[ \t]+", " ", result)
     result = re.sub(r" +([,.:;!?])", r"\1", result)
     return result.strip(), True
 
@@ -168,13 +171,20 @@ def without_repeated_tail(text: str) -> str:
     return text
 
 
+_ASSESSMENT_LEAK_LINE_RE = re.compile(
+    r"(?:^|\n)[ \t]*(?:[-*•][ \t]*)?\*{0,2}[^:\n]{1,60}:\*{0,2}[ \t]*(?:Covered|Missing|Conflicting)\b[^\n]*",
+    re.IGNORECASE,
+)
+
+
 def clean_text(text: str) -> tuple[str, dict]:
     original = text.strip()
     no_reasoning = without_reasoning(original).strip()
-    cjk_cleaned, cjk_removed = sanitize_cjk(no_reasoning)
+    no_leak = _ASSESSMENT_LEAK_LINE_RE.sub("", no_reasoning).strip()
+    cjk_cleaned, cjk_removed = sanitize_cjk(no_leak)
     trimmed = without_repeated_tail(cjk_cleaned)
     return trimmed, {
-        "reasoning_removed": no_reasoning != original,
+        "reasoning_removed": no_reasoning != original or no_leak != no_reasoning,
         "repeated_tail_trimmed": trimmed != cjk_cleaned,
         "cjk_removed": cjk_removed,
     }

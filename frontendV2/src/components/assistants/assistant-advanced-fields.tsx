@@ -1,7 +1,7 @@
+import { CircleHelp } from "lucide-react";
 import type { RagPolicy } from "@/api/assistants";
 import type { CatalogItem } from "@/api/modelops";
 import { Field, FieldDescription, FieldLabel } from "@/components/admin/field";
-import { DatePicker } from "@/components/ui/date-picker";
 import { Input } from "@/components/ui/input";
 import {
   Select,
@@ -12,8 +12,36 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Slider } from "@/components/ui/slider";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import { localityLabel, providerLabel } from "./model-label";
+
+export function FieldHelpTooltip({ text }: { text: string }) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button
+          type="button"
+          className="inline-flex size-4 shrink-0 cursor-help items-center justify-center rounded-full text-muted-foreground/70 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          aria-label="Giải thích cấu hình"
+        >
+          <CircleHelp className="size-3.5" />
+        </button>
+      </TooltipTrigger>
+      <TooltipContent
+        side="top"
+        className="max-w-xs text-xs font-normal leading-relaxed"
+      >
+        {text}
+      </TooltipContent>
+    </Tooltip>
+  );
+}
 
 export const AUTO_POLICY_TARGET = "auto";
 
@@ -38,7 +66,7 @@ export type RagPolicyFormState = {
 
 /** Creation defaults match `NewAssistantRagPolicy` in the backend schema. */
 export const NEW_ASSISTANT_POLICY: RagPolicy = {
-  retrieval_mode: "hybrid_rerank",
+  retrieval_mode: "hybrid",
   candidate_k: 30,
   rrf_k: 60,
   rerank_provider_id: null,
@@ -61,14 +89,14 @@ type ChoiceOption<T extends string> = {
 
 export const RETRIEVAL_OPTIONS: ChoiceOption<RagPolicy["retrieval_mode"]>[] = [
   {
-    value: "hybrid_rerank",
-    label: "Kết hợp + xếp hạng lại",
-    hint: "Ngữ nghĩa và từ khoá, rồi xếp hạng lại.",
+    value: "hybrid",
+    label: "Smart Hybrid (Khuyên dùng)",
+    hint: "Ngữ nghĩa, từ khoá và lọc cấu trúc — nhanh, không cần reranker.",
   },
   {
-    value: "hybrid",
-    label: "Kết hợp",
-    hint: "Ngữ nghĩa và từ khoá, không xếp hạng lại.",
+    value: "hybrid_rerank",
+    label: "Kết hợp + xếp hạng lại",
+    hint: "Thêm mô hình reranker ngoài (tốn thêm token và độ trễ).",
   },
   {
     value: "dense",
@@ -140,7 +168,8 @@ export function ragPolicyToForm(policy: RagPolicy): RagPolicyFormState {
       policy.verification_max_output_tokens != null
         ? String(policy.verification_max_output_tokens)
         : "",
-    temperature: policy.temperature != null ? String(policy.temperature) : "auto",
+    temperature:
+      policy.temperature != null ? String(policy.temperature) : "auto",
   };
 }
 
@@ -195,6 +224,7 @@ export function formToRagPolicy(
         ? null
         : Number(form.temperature),
     suggested_prompts: base.suggested_prompts ?? [],
+    visible_chat_provider_ids: base.visible_chat_provider_ids ?? null,
   };
 }
 
@@ -262,7 +292,7 @@ export function ModelOption({ item }: { item: CatalogItem }) {
       <span className="truncate font-medium text-foreground">
         {item.model_name}
       </span>
-      <span className="shrink-0 text-[11px] text-muted-foreground">{meta}</span>
+      <span className="shrink-0 text-xs text-muted-foreground">{meta}</span>
     </span>
   );
 }
@@ -316,38 +346,91 @@ export function RetrievalFields({
   disabled?: boolean;
 }) {
   return (
-    <div className="space-y-4">
-      <Field>
-        <FieldLabel className="text-xs font-medium">
-          Cách tìm tri thức
-        </FieldLabel>
-        <PolicySelect
-          label="Cách tìm tri thức"
-          value={form.retrievalMode}
-          options={RETRIEVAL_OPTIONS}
-          disabled={disabled}
-          onChange={(value) =>
-            onChange({
-              retrievalMode: value,
-              ...(value !== "hybrid_rerank"
-                ? { rerankProviderId: AUTO_POLICY_TARGET }
-                : {}),
-            })
-          }
-        />
-      </Field>
-
-      <div className="grid gap-3 sm:grid-cols-2">
-        <Field className="space-y-1.5 rounded-lg border border-border/60 bg-muted/20 p-3">
-          <div className="flex items-center justify-between">
+    <div className="space-y-3.5">
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+        <Field>
+          <div className="flex items-center gap-1.5">
             <FieldLabel className="text-xs font-medium">
-              Ứng viên trước xếp hạng lại
+              Cách tìm tri thức
             </FieldLabel>
+            <FieldHelpTooltip text="Kết hợp tìm theo ngữ nghĩa (vector) và từ khóa (BM25), có thể kèm xếp hạng lại để tăng độ chính xác cho mã ngành, số hiệu văn bản và số liệu." />
+          </div>
+          <PolicySelect
+            label="Cách tìm tri thức"
+            value={form.retrievalMode}
+            options={RETRIEVAL_OPTIONS}
+            disabled={disabled}
+            onChange={(value) =>
+              onChange({
+                retrievalMode: value,
+                ...(value !== "hybrid_rerank"
+                  ? { rerankProviderId: AUTO_POLICY_TARGET }
+                  : {}),
+              })
+            }
+          />
+        </Field>
+
+        {form.retrievalMode === "hybrid_rerank" && (
+          <Field>
+            <div className="flex items-center gap-1.5">
+              <FieldLabel className="text-xs font-medium">
+                Mô hình xếp hạng lại
+              </FieldLabel>
+              <FieldHelpTooltip text="Mô hình Rerank chấm điểm lại các đoạn ứng viên để đưa đoạn liên quan nhất lên đầu. Nếu tạm gián đoạn, hệ thống tự chuyển về tìm kiếm kết hợp." />
+            </div>
+            <Select
+              value={form.rerankProviderId}
+              onValueChange={(value) => onChange({ rerankProviderId: value })}
+              disabled={disabled}
+            >
+              <SelectTrigger className="h-9 bg-background text-xs">
+                <SelectValue placeholder="Chọn mô hình xếp hạng" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value={AUTO_POLICY_TARGET} description="Mặc định">
+                  Tự động theo hệ thống
+                </SelectItem>
+                <SelectSeparator />
+                {rerankModels.map((item) => (
+                  <SelectItem
+                    key={item.id}
+                    value={item.id}
+                    description={
+                      localityLabel(item.provider_type)
+                        ? `${providerLabel(item)} · ${localityLabel(item.provider_type)}`
+                        : providerLabel(item)
+                    }
+                  >
+                    {item.model_name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            {rerankModels.length === 0 ? (
+              <p className="rounded-md border border-warning/30 bg-warning/10 px-2.5 py-1.5 text-xs text-warning">
+                Chưa có mô hình xếp hạng khả dụng; hệ thống dùng truy xuất kết
+                hợp.
+              </p>
+            ) : null}
+          </Field>
+        )}
+      </div>
+
+      <div className="grid grid-cols-1 items-stretch gap-3 md:grid-cols-2">
+        <Field className="space-y-1.5 rounded-lg border border-border/60 bg-muted/20 p-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <FieldLabel className="text-xs font-medium">
+                Ứng viên trước xếp hạng lại
+              </FieldLabel>
+              <FieldHelpTooltip text="Số đoạn ứng viên lấy ra ở bước tìm kiếm thô trước khi xếp hạng lại (tối thiểu bằng số đoạn trích dẫn Top-K)." />
+            </div>
             <span className="rounded-md bg-primary/10 px-2 py-0.5 text-xs font-bold text-primary">
               {form.candidateK || 40} đoạn
             </span>
           </div>
-          <div className="pt-2">
+          <div className="pt-1.5">
             <Slider
               min={10}
               max={100}
@@ -357,19 +440,19 @@ export function RetrievalFields({
               disabled={disabled}
             />
           </div>
-          <div className="flex justify-between text-[10px] font-medium text-muted-foreground/60">
+          <div className="flex justify-between text-xs font-medium text-muted-foreground/60">
             <span>10</span>
             <span>40 (khuyên dùng)</span>
             <span>100</span>
           </div>
-          <FieldDescription>
-            Số đoạn lấy ra trước khi xếp hạng; tối thiểu bằng số đoạn trích dẫn.
-          </FieldDescription>
         </Field>
         <Field className="space-y-1.5 rounded-lg border border-border/60 bg-muted/20 p-3">
-          <FieldLabel className="text-xs font-medium">
-            Ngưỡng hợp nhất thứ hạng
-          </FieldLabel>
+          <div className="flex items-center gap-1.5">
+            <FieldLabel className="text-xs font-medium">
+              Ngưỡng hợp nhất thứ hạng (RRF)
+            </FieldLabel>
+            <FieldHelpTooltip text="Hằng số cân bằng thứ hạng giữa tìm kiếm ngữ nghĩa và từ khóa (Reciprocal Rank Fusion). Mặc định 60 phù hợp cho đa số trường hợp." />
+          </div>
           <Input
             type="number"
             min={1}
@@ -380,58 +463,10 @@ export function RetrievalFields({
             disabled={disabled || form.retrievalMode === "dense"}
           />
           <FieldDescription>
-            Điều hoà thứ hạng giữa các nguồn tìm kiếm; chỉ dùng ở chế độ kết
-            hợp.
+            Chỉ áp dụng ở chế độ truy xuất kết hợp.
           </FieldDescription>
         </Field>
       </div>
-
-      {form.retrievalMode === "hybrid_rerank" && (
-        <Field>
-          <FieldLabel className="text-xs font-medium">
-            Mô hình xếp hạng lại
-          </FieldLabel>
-          <Select
-            value={form.rerankProviderId}
-            onValueChange={(value) => onChange({ rerankProviderId: value })}
-            disabled={disabled}
-          >
-            <SelectTrigger className="h-9 bg-background text-xs">
-              <SelectValue placeholder="Chọn mô hình xếp hạng" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value={AUTO_POLICY_TARGET} description="Mặc định">
-                Tự động theo hệ thống
-              </SelectItem>
-              <SelectSeparator />
-              {rerankModels.map((item) => (
-                <SelectItem
-                  key={item.id}
-                  value={item.id}
-                  description={
-                    localityLabel(item.provider_type)
-                      ? `${providerLabel(item)} · ${localityLabel(item.provider_type)}`
-                      : providerLabel(item)
-                  }
-                >
-                  {item.model_name}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          {rerankModels.length === 0 ? (
-            <p className="rounded-md border border-warning/30 bg-warning/10 px-2.5 py-2 text-[11px] text-warning">
-              Chưa có mô hình xếp hạng khả dụng: câu trả lời dùng truy xuất kết
-              hợp và ghi nhận việc giảm cấp trong nhật ký.
-            </p>
-          ) : (
-            <FieldDescription>
-              Nếu mô hình xếp hạng tạm không khả dụng, câu trả lời chuyển về
-              truy xuất kết hợp và ghi nhận trong nhật ký.
-            </FieldDescription>
-          )}
-        </Field>
-      )}
     </div>
   );
 }
@@ -446,60 +481,31 @@ export function ContextFields({
   disabled?: boolean;
 }) {
   return (
-    <div className="space-y-4">
-      <Field>
-        <FieldLabel className="text-xs font-medium">Phạm vi dữ kiện</FieldLabel>
-        <PolicySelect
-          label="Phạm vi dữ kiện"
-          value={form.scopeResolution}
-          options={SCOPE_OPTIONS}
-          disabled={disabled}
-          onChange={(value) => onChange({ scopeResolution: value })}
-        />
-      </Field>
-
-      <div className="grid gap-3 sm:grid-cols-2">
+    <div className="space-y-3.5">
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
         <Field>
-          <div className="flex items-center justify-between">
+          <div className="flex items-center gap-1.5">
             <FieldLabel className="text-xs font-medium">
-              Đoạn liền kề mở rộng
+              Phạm vi dữ kiện
             </FieldLabel>
-            <span className="rounded-md bg-primary/10 px-1.5 py-0.5 text-[11px] font-semibold text-primary">
-              {Number(form.contextWindow) === 0
-                ? "Tự động"
-                : `+${form.contextWindow} đoạn`}
-            </span>
+            <FieldHelpTooltip text="Cách hệ thống tự động thu hẹp phạm vi theo năm, tên văn bản hoặc mục lục khi câu hỏi nêu rõ phạm vi." />
           </div>
-          <div className="grid grid-cols-6 gap-1 pt-1">
-            {[0, 1, 2, 3, 4, 5].map((num) => {
-              const isSelected = Number(form.contextWindow) === num;
-              return (
-                <button
-                  key={num}
-                  type="button"
-                  disabled={disabled}
-                  onClick={() => onChange({ contextWindow: String(num) })}
-                  className={cn(
-                    "flex h-9 cursor-pointer items-center justify-center rounded-md text-xs font-medium transition-colors",
-                    isSelected
-                      ? "bg-primary font-semibold text-primary-foreground shadow-2xs"
-                      : "border border-input bg-background text-muted-foreground hover:bg-muted hover:text-foreground",
-                  )}
-                >
-                  {num === 0 ? "Tự động" : `+${num}`}
-                </button>
-              );
-            })}
-          </div>
-          <FieldDescription>
-            Lấy thêm các đoạn văn liền kề trước và sau mỗi trích dẫn để giữ trọn
-            vẹn ngữ cảnh.
-          </FieldDescription>
+          <PolicySelect
+            label="Phạm vi dữ kiện"
+            value={form.scopeResolution}
+            options={SCOPE_OPTIONS}
+            disabled={disabled}
+            onChange={(value) => onChange({ scopeResolution: value })}
+          />
         </Field>
+
         <Field>
-          <FieldLabel className="text-xs font-medium">
-            Ngân sách ngữ cảnh (byte)
-          </FieldLabel>
+          <div className="flex items-center gap-1.5">
+            <FieldLabel className="text-xs font-medium">
+              Ngân sách ngữ cảnh (byte)
+            </FieldLabel>
+            <FieldHelpTooltip text="Dung lượng tối đa của phần trích dẫn gửi cho mô hình (256 – 128.000 byte) để kiểm soát chi phí và tránh tràn ngữ cảnh." />
+          </div>
           <Input
             type="number"
             min={256}
@@ -512,93 +518,46 @@ export function ContextFields({
             className="h-9 bg-background text-xs"
             disabled={disabled}
           />
-          <FieldDescription>
-            Giới hạn bằng chứng gửi cho mô hình, từ 256 đến 128000 byte.
-          </FieldDescription>
-        </Field>
-      </div>
-    </div>
-  );
-}
-
-export function MetadataScopeFields({
-  form,
-  onChange,
-  disabled,
-}: {
-  form: RagPolicyFormState;
-  onChange: (patch: Partial<RagPolicyFormState>) => void;
-  disabled?: boolean;
-}) {
-  return (
-    <div className="space-y-4">
-      <p className="text-[11px] text-muted-foreground">
-        Chỉ tài liệu đã gắn metadata khớp bộ lọc mới được dùng; tài liệu chưa
-        xác định không khớp.
-      </p>
-
-      <div className="grid gap-3 sm:grid-cols-3">
-        <Field>
-          <FieldLabel className="text-xs font-medium">Năm dữ liệu</FieldLabel>
-          <Input
-            type="number"
-            min={1000}
-            max={9999}
-            value={form.dataYear}
-            onChange={(event) => onChange({ dataYear: event.target.value })}
-            placeholder="Mọi năm"
-            className="h-9 bg-background text-xs"
-            disabled={disabled}
-          />
-        </Field>
-        <Field>
-          <FieldLabel className="text-xs font-medium">Năm ban hành</FieldLabel>
-          <Input
-            type="number"
-            min={1000}
-            max={9999}
-            value={form.issuedYear}
-            onChange={(event) => onChange({ issuedYear: event.target.value })}
-            placeholder="Mọi năm"
-            className="h-9 bg-background text-xs"
-            disabled={disabled}
-          />
-        </Field>
-        <Field>
-          <FieldLabel className="text-xs font-medium">
-            Hiệu lực đến ngày
-          </FieldLabel>
-          <DatePicker
-            value={form.effectiveOn}
-            onChange={(val) => onChange({ effectiveOn: val })}
-            disabled={disabled}
-            placeholder="Không giới hạn"
-          />
+          <FieldDescription>Từ 256 đến 128.000 byte.</FieldDescription>
         </Field>
       </div>
 
-      <div className="grid gap-3 sm:grid-cols-2">
-        <Field>
-          <FieldLabel className="text-xs font-medium">Ngành</FieldLabel>
-          <Input
-            value={form.program}
-            onChange={(event) => onChange({ program: event.target.value })}
-            placeholder="Mọi ngành"
-            className="h-9 bg-background text-xs"
-            disabled={disabled}
-          />
-        </Field>
-        <Field>
-          <FieldLabel className="text-xs font-medium">Đợt</FieldLabel>
-          <Input
-            value={form.intake}
-            onChange={(event) => onChange({ intake: event.target.value })}
-            placeholder="Mọi đợt"
-            className="h-9 bg-background text-xs"
-            disabled={disabled}
-          />
-        </Field>
-      </div>
+      <Field>
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <FieldLabel className="text-xs font-medium">
+              Đoạn liền kề mở rộng
+            </FieldLabel>
+            <FieldHelpTooltip text="Tự động lấy thêm các đoạn văn đứng ngay trước và sau mỗi đoạn tìm thấy để tránh bị cắt ngang ý hoặc mất tiêu đề bảng." />
+          </div>
+          <span className="rounded-md bg-primary/10 px-1.5 py-0.5 text-xs font-semibold text-primary">
+            {Number(form.contextWindow) === 0
+              ? "Tự động"
+              : `+${form.contextWindow} đoạn`}
+          </span>
+        </div>
+        <div className="grid grid-cols-6 gap-1.5 pt-1 md:max-w-md">
+          {[0, 1, 2, 3, 4, 5].map((num) => {
+            const isSelected = Number(form.contextWindow) === num;
+            return (
+              <button
+                key={num}
+                type="button"
+                disabled={disabled}
+                onClick={() => onChange({ contextWindow: String(num) })}
+                className={cn(
+                  "flex h-8 cursor-pointer items-center justify-center rounded-md text-xs font-medium transition-colors",
+                  isSelected
+                    ? "bg-primary font-semibold text-primary-foreground shadow-2xs"
+                    : "border border-input bg-background text-muted-foreground hover:bg-muted hover:text-foreground",
+                )}
+              >
+                {num === 0 ? "Tự động" : `+${num}`}
+              </button>
+            );
+          })}
+        </div>
+      </Field>
     </div>
   );
 }
@@ -615,98 +574,108 @@ export function VerificationFields({
   disabled?: boolean;
 }) {
   return (
-    <div className="space-y-4">
-      <Field>
-        <FieldLabel className="text-xs font-medium">
-          Chế độ kiểm chứng
-        </FieldLabel>
-        <PolicySelect
-          label="Chế độ kiểm chứng"
-          value={form.verificationMode}
-          options={VERIFICATION_OPTIONS}
-          disabled={disabled}
-          onChange={(value) =>
-            onChange({
-              verificationMode: value,
-              ...(value === "off"
-                ? { verificationProviderId: AUTO_POLICY_TARGET }
-                : {}),
-            })
-          }
-        />
-        <FieldDescription>
-          {form.verificationMode === "off" &&
-            "Tắt hoàn toàn bước kiểm chứng để phản hồi nhanh nhất."}
-          {form.verificationMode === "observe" &&
-            "Vẫn gửi câu trả lời cho người dùng nhưng ghi nhận cảnh báo vi phạm căn cứ vào nhật ký."}
-          {form.verificationMode === "enforce" &&
-            "Chặn và từ chối trả lời nếu phát hiện thông tin suy diễn không có trong tài liệu xuất bản."}
-        </FieldDescription>
-      </Field>
+    <div className="space-y-3">
+      <div
+        className={cn(
+          "grid grid-cols-1 gap-3",
+          form.verificationMode !== "off" ? "md:grid-cols-3" : "md:grid-cols-2",
+        )}
+      >
+        <Field>
+          <div className="flex items-center gap-1.5">
+            <FieldLabel className="text-xs font-medium">
+              Chế độ kiểm chứng
+            </FieldLabel>
+            <FieldHelpTooltip text="Đối chiếu lại câu trả lời với tài liệu gốc: Tắt (nhanh nhất), Chỉ ghi nhật ký (cảnh báo nền), hoặc Bắt buộc (chặn thông tin suy diễn ngoài tài liệu)." />
+          </div>
+          <PolicySelect
+            label="Chế độ kiểm chứng"
+            value={form.verificationMode}
+            options={VERIFICATION_OPTIONS}
+            disabled={disabled}
+            onChange={(value) =>
+              onChange({
+                verificationMode: value,
+                ...(value === "off"
+                  ? { verificationProviderId: AUTO_POLICY_TARGET }
+                  : {}),
+              })
+            }
+          />
+          <FieldDescription>
+            {form.verificationMode === "off" &&
+              "Tắt bước kiểm chứng để phản hồi nhanh nhất."}
+            {form.verificationMode === "observe" &&
+              "Ghi nhận cảnh báo căn cứ vào nhật ký."}
+            {form.verificationMode === "enforce" &&
+              "Chặn câu trả lời nếu phát hiện suy diễn ngoài tài liệu."}
+          </FieldDescription>
+        </Field>
 
-      {form.verificationMode !== "off" && (
-        <div className="grid gap-3 sm:grid-cols-2">
-          <Field>
-            <FieldLabel className="text-xs font-medium">
-              Mô hình kiểm chứng
-            </FieldLabel>
-            <Select
-              value={form.verificationProviderId}
-              onValueChange={(value) =>
-                onChange({ verificationProviderId: value })
-              }
-              disabled={disabled}
-            >
-              <SelectTrigger className="h-9 bg-background text-xs">
-                <SelectValue placeholder="Chọn mô hình kiểm chứng" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value={AUTO_POLICY_TARGET} description="Mặc định">
-                  Mô hình trò chuyện của trợ lý
-                </SelectItem>
-                <SelectSeparator />
-                {chatModels.map((item) => (
-                  <SelectItem
-                    key={item.id}
-                    value={item.id}
-                    description={
-                      localityLabel(item.provider_type)
-                        ? `${providerLabel(item)} · ${localityLabel(item.provider_type)}`
-                        : providerLabel(item)
-                    }
-                  >
-                    {item.model_name}
+        {form.verificationMode !== "off" && (
+          <>
+            <Field>
+              <div className="flex items-center gap-1.5">
+                <FieldLabel className="text-xs font-medium">
+                  Mô hình kiểm chứng
+                </FieldLabel>
+                <FieldHelpTooltip text="Mô hình ngôn ngữ chuyên trách kiểm tra từng ý trong câu trả lời có căn cứ từ tài liệu hay không." />
+              </div>
+              <Select
+                value={form.verificationProviderId}
+                onValueChange={(value) =>
+                  onChange({ verificationProviderId: value })
+                }
+                disabled={disabled}
+              >
+                <SelectTrigger className="h-9 bg-background text-xs">
+                  <SelectValue placeholder="Chọn mô hình kiểm chứng" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={AUTO_POLICY_TARGET} description="Mặc định">
+                    Mô hình trò chuyện của trợ lý
                   </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-            <FieldDescription>
-              Mô hình chuyên trách kiểm tra độ chính xác và đối chiếu căn cứ.
-            </FieldDescription>
-          </Field>
-          <Field>
-            <FieldLabel className="text-xs font-medium">
-              Giới hạn kiểm chứng (tokens)
-            </FieldLabel>
-            <Input
-              type="number"
-              min={1}
-              value={form.verificationMaxOutputTokens}
-              onChange={(event) =>
-                onChange({
-                  verificationMaxOutputTokens: event.target.value,
-                })
-              }
-              placeholder="Tự động theo mô hình"
-              className="h-9 bg-background text-xs"
-              disabled={disabled}
-            />
-            <FieldDescription>
-              Để trống để hệ thống tự tối ưu ngân sách token kiểm chứng.
-            </FieldDescription>
-          </Field>
-        </div>
-      )}
+                  <SelectSeparator />
+                  {chatModels.map((item) => (
+                    <SelectItem
+                      key={item.id}
+                      value={item.id}
+                      description={
+                        localityLabel(item.provider_type)
+                          ? `${providerLabel(item)} · ${localityLabel(item.provider_type)}`
+                          : providerLabel(item)
+                      }
+                    >
+                      {item.model_name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </Field>
+            <Field>
+              <div className="flex items-center gap-1.5">
+                <FieldLabel className="text-xs font-medium">
+                  Giới hạn kiểm chứng (tokens)
+                </FieldLabel>
+                <FieldHelpTooltip text="Ngân sách token tối đa cho bước kiểm chứng. Để trống để hệ thống tự tối ưu." />
+              </div>
+              <Input
+                type="number"
+                min={1}
+                value={form.verificationMaxOutputTokens}
+                onChange={(event) =>
+                  onChange({
+                    verificationMaxOutputTokens: event.target.value,
+                  })
+                }
+                placeholder="Tự động theo mô hình"
+                className="h-9 bg-background text-xs"
+                disabled={disabled}
+              />
+            </Field>
+          </>
+        )}
+      </div>
     </div>
   );
 }
@@ -725,66 +694,52 @@ export function AssistantAdvancedFields({
   disabled?: boolean;
 }) {
   return (
-    <div className="space-y-5">
-      <section className="space-y-3">
-        <div>
-          <h3 className="text-xs font-semibold text-foreground">Truy xuất</h3>
-          <p className="text-[11px] text-muted-foreground">
-            Cách hệ thống tìm và xếp hạng đoạn trích dẫn trong kho tri thức.
-          </p>
-        </div>
-        <RetrievalFields
-          form={form}
-          onChange={onChange}
-          rerankModels={rerankModels}
-          disabled={disabled}
-        />
-      </section>
+    <TooltipProvider delayDuration={180}>
+      <div className="space-y-5">
+        <section className="space-y-3">
+          <div>
+            <h3 className="text-xs font-semibold text-foreground">Truy xuất</h3>
+            <p className="text-xs text-muted-foreground">
+              Cách hệ thống tìm và xếp hạng đoạn trích dẫn trong kho tri thức.
+            </p>
+          </div>
+          <RetrievalFields
+            form={form}
+            onChange={onChange}
+            rerankModels={rerankModels}
+            disabled={disabled}
+          />
+        </section>
 
-      <section className="space-y-3 border-t border-border/60 pt-4">
-        <div>
-          <h3 className="text-xs font-semibold text-foreground">
-            Ngữ cảnh trả lời
-          </h3>
-          <p className="text-[11px] text-muted-foreground">
-            Lượng ngữ cảnh lân cận và giới hạn bằng chứng gửi cho mô hình.
-          </p>
-        </div>
-        <ContextFields form={form} onChange={onChange} disabled={disabled} />
-      </section>
+        <section className="space-y-3 border-t border-border/60 pt-4">
+          <div>
+            <h3 className="text-xs font-semibold text-foreground">
+              Ngữ cảnh trả lời
+            </h3>
+            <p className="text-xs text-muted-foreground">
+              Lượng ngữ cảnh lân cận và giới hạn bằng chứng gửi cho mô hình.
+            </p>
+          </div>
+          <ContextFields form={form} onChange={onChange} disabled={disabled} />
+        </section>
 
-      <section className="space-y-3 border-t border-border/60 pt-4">
-        <div>
-          <h3 className="text-xs font-semibold text-foreground">
-            Phạm vi dữ kiện
-          </h3>
-          <p className="text-[11px] text-muted-foreground">
-            Chỉ tài liệu đã gắn metadata khớp bộ lọc mới được dùng.
-          </p>
-        </div>
-        <MetadataScopeFields
-          form={form}
-          onChange={onChange}
-          disabled={disabled}
-        />
-      </section>
-
-      <section className="space-y-3 border-t border-border/60 pt-4">
-        <div>
-          <h3 className="text-xs font-semibold text-foreground">
-            Kiểm chứng câu trả lời
-          </h3>
-          <p className="text-[11px] text-muted-foreground">
-            Đối chiếu câu trả lời với dẫn chứng bằng một mô hình ngôn ngữ.
-          </p>
-        </div>
-        <VerificationFields
-          form={form}
-          onChange={onChange}
-          chatModels={chatModels}
-          disabled={disabled}
-        />
-      </section>
-    </div>
+        <section className="space-y-3 border-t border-border/60 pt-4">
+          <div>
+            <h3 className="text-xs font-semibold text-foreground">
+              Kiểm chứng câu trả lời
+            </h3>
+            <p className="text-xs text-muted-foreground">
+              Đối chiếu câu trả lời với dẫn chứng bằng một mô hình ngôn ngữ.
+            </p>
+          </div>
+          <VerificationFields
+            form={form}
+            onChange={onChange}
+            chatModels={chatModels}
+            disabled={disabled}
+          />
+        </section>
+      </div>
+    </TooltipProvider>
   );
 }

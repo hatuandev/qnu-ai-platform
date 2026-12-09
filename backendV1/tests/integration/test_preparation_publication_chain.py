@@ -5,6 +5,8 @@ the pinned compilation the preparation produced. Nothing is served before
 publication, and withdrawal hides old content without waiting for a rebuild.
 """
 
+import pytest
+
 from tests.integration.compiler_support import FakeChat, chat_provider, execute_compile
 from tests.integration.index_support import FakeEmbedding, execute_index
 from tests.integration.knowledge_support import (
@@ -39,7 +41,10 @@ def sync_now(client, collection_id: str) -> str:
     return client.portal.call(execute)
 
 
-def test_explicit_skip_approval_publishes_and_only_then_serves_the_exact_version(client):
+@pytest.mark.parametrize("finish_publication", [False, True], ids=["approve_only", "publish"])
+def test_explicit_skip_approval_publishes_and_only_then_serves_the_exact_version(
+    client, finish_publication
+):
     with FakeNemotron() as ocr_api:
         data = prepared_workspace(client, "prep-skip-publish", ocr_api)
         add_member(client, data["workspace"]["id"], PLATFORM.actor_id, "admin")
@@ -135,6 +140,13 @@ def test_explicit_skip_approval_publishes_and_only_then_serves_the_exact_version
         assert retried.status_code == 200 and retried.json()["id"] == approved.json()["id"]
         assert client.get(version_url).json()["status"] == "approved"
         assert client.get(doc_url + "/published").status_code == 404
+        listing = client.get(collection_base + "/sources")
+        assert listing.status_code == 200, listing.text
+        [source] = listing.json()["items"]
+        assert source["review"]["version_status"] == "approved"
+        assert source["review"]["can_approve"] is False
+        if not finish_publication:
+            return
 
         as_actor(PLATFORM)
         publish_preview = client.post(

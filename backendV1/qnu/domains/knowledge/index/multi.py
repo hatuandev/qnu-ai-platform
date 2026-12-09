@@ -8,8 +8,16 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from qnu.domains.identity.actor import AuthActor
-from qnu.domains.knowledge.index.hybrid import exact_anchors, fuse
-from qnu.domains.knowledge.index.hybrid import rerank as rerank_hits
+from qnu.domains.knowledge.index.hybrid import (
+    exact_anchors,
+    extract_entity_phrases,
+    fuse,
+    is_single_document_scope,
+    select_hybrid,
+)
+from qnu.domains.knowledge.index.hybrid import (
+    rerank as rerank_hits,
+)
 from qnu.domains.knowledge.index.schemas import SearchRequest, SearchResponse
 from qnu.domains.knowledge.index.search import search
 from qnu.domains.knowledge.index.validation import validate_results
@@ -173,7 +181,7 @@ async def search_collections(
             "rerank_provider_id": None,
         }
     )
-    await resolve_workspace_access(db, actor, workspace_id, for_update=True)
+    await resolve_workspace_access(db, actor, workspace_id, for_share=True)
     # A pinned document only constrains the collection that owns it.
     pinned = await pinned_by_collection(db, workspace_id, ids, req.document_ids)
     if pinned is not None:
@@ -284,9 +292,31 @@ async def search_collections(
             if exc.code != "model_not_configured":
                 raise
             trace["rerank_skipped"] = "model_not_configured"
-            hits = hits[: req.top_k]
+            hits = select_hybrid(
+                hits,
+                req.top_k,
+                is_single_doc_target=is_single_document_scope(
+                    req.query,
+                    document_ids=req.document_ids,
+                    metadata_filter=req.metadata_filter,
+                ),
+                query=req.query,
+                entity_phrases=extract_entity_phrases(req.query),
+                anchors=exact_anchors(req.query),
+            )
     elif hits:
-        hits = hits[: req.top_k]
+        hits = select_hybrid(
+            hits,
+            req.top_k,
+            is_single_doc_target=is_single_document_scope(
+                req.query,
+                document_ids=req.document_ids,
+                metadata_filter=req.metadata_filter,
+            ),
+            query=req.query,
+            entity_phrases=extract_entity_phrases(req.query),
+            anchors=exact_anchors(req.query),
+        )
     result = SearchResponse(
         index_run_id=served[0][1].index_run_id,
         generation=served[0][1].generation,

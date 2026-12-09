@@ -101,6 +101,51 @@ def test_mixed_answer_retains_only_paragraph_narrative_and_original_table_values
     assert "999" not in str(answer) and "extra fee" not in str(answer)
 
 
+def test_mixed_answer_skips_duplicate_cell_projection_when_statement_already_covers_value():
+    table = source(
+        [["Major", "Combinations"], ["IT", "(Toán, Anh, Lý)\n(Toán, Anh, Văn)\n(Toán, Anh, Tin)"]]
+    )
+    note = paragraph("E2", ["run:a"], documents())
+    value = {
+        "status": "answered",
+        "lookups": [{"cell_id": "E1:r1:k1"}],
+        "statements": [
+            {
+                "text": "Các tổ hợp môn:\n- (Toán, Anh, Lý)\n- (Toán, Anh, Văn)\n- (Toán, Anh, Tin)",
+                "evidence_ids": ["E2"],
+            }
+        ],
+    }
+    answer = materialize(
+        parse_answer(json.dumps(value), [table, note]), [table, note], catalog([table])
+    )
+    assert len(answer.statements) == 1
+    assert "E1" in answer.statements[0].evidence_ids
+    assert "E2" in answer.statements[0].evidence_ids
+    assert "IT — Combinations" not in answer.statements[0].text
+
+
+def test_mixed_answer_skips_duplicate_short_numeric_cell_when_subject_and_value_present():
+    table = source([["Ngành", "Điểm chuẩn"], ["Sư phạm Toán học", "25.85"]])
+    note = paragraph("E2", ["run:a"], documents())
+    value = {
+        "status": "answered",
+        "lookups": [{"cell_id": "E1:r1:k1"}],
+        "statements": [
+            {
+                "text": "Điểm trúng tuyển ngành Sư phạm Toán học gần nhất là 25.85 điểm.",
+                "evidence_ids": ["E2"],
+            }
+        ],
+    }
+    answer = materialize(
+        parse_answer(json.dumps(value), [table, note]), [table, note], catalog([table])
+    )
+    assert len(answer.statements) == 1
+    assert "E1" in answer.statements[0].evidence_ids
+    assert "Sư phạm Toán học — Điểm chuẩn" not in answer.statements[0].text
+
+
 def test_mixed_response_still_rejects_foreign_cell_and_citation():
     table = source([["Level", "Value"], ["Basic", "12"]])
     value = {"status": "answered", "lookups": [{"cell_id": "E9:r1:k1"}], "statements": []}
@@ -211,3 +256,45 @@ def test_same_alias_requires_identical_complete_ordered_passages():
     different = duplicate.model_copy(update={"publication_decision_id": "other"})
     view = json.loads(messages_for("Rules?", [first, different])[-1].content)
     assert all("text" in item for item in view["evidence"])
+
+
+def test_materialize_dedups_vietnamese_decimal_comma_and_suppresses_stt_and_off_topic_tail():
+    # Covers Wave 6 bugs W6_06 (off-topic sibling lookup), W6_09 (comma vs dot decimal),
+    # and W6_10 (STT row index & merged group major-code repeat).
+    table = source(
+        [
+            ["Ngành", "STT", "Mã ngành", "2025 / Điểm trúng tuyển"],
+            ["Quản trị kinh doanh", "1", "7340101", "21.7"],
+            ["Quản trị khách sạn", "2", "7810201", "22.65"],
+            ["Sư phạm Tiếng Anh", "3", "7140231", "25.5"],
+        ]
+    )
+    cat = catalog([table])
+    # Select >3 cells so table prose is retained, including decimal dot values, STT,
+    # and an off-topic sibling row ("Sư phạm Tiếng Anh") not asked by the user.
+    value = {
+        "status": "answered",
+        "lookups": [
+            {"cell_id": "E1:r1:k1"},  # STT: 1
+            {"cell_id": "E1:r1:k2"},  # Mã ngành: 7340101
+            {"cell_id": "E1:r1:k3"},  # 21.7 (prose writes 21,7)
+            {"cell_id": "E1:r2:k3"},  # 22.65 (prose writes 22,65)
+            {"cell_id": "E1:r3:k3"},  # Off-topic Sư phạm Tiếng Anh
+        ],
+        "statements": [
+            {
+                "text": (
+                    "Điểm trúng tuyển năm 2025: Quản trị kinh doanh (mã 7340101) là 21,7; "
+                    "Quản trị khách sạn là 22,65."
+                ),
+                "evidence_ids": ["E1"],
+            }
+        ],
+    }
+    question = "So sánh điểm trúng tuyển năm 2025 của Quản trị kinh doanh và Quản trị khách sạn."
+    out = materialize(parse_answer(json.dumps(value), [table]), [table], cat, question=question)
+    assert len(out.statements) == 1
+    rendered = "\n".join(st.text for st in out.statements)
+    assert "STT" not in rendered
+    assert "Sư phạm Tiếng Anh" not in rendered
+    assert "21,7" in rendered and "22,65" in rendered

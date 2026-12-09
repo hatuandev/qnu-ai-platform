@@ -95,7 +95,7 @@ function SignInOidcPage() {
                 <AlertTriangle className="size-3.5 shrink-0" />
                 <span>Chi tiết lỗi:</span>
               </div>
-              <p className="font-mono text-[11px] leading-relaxed break-words">
+              <p className="font-mono text-xs leading-relaxed break-words">
                 {error.message}
               </p>
             </div>
@@ -105,7 +105,7 @@ function SignInOidcPage() {
                 <KeyRound className="size-3.5 text-primary" />
                 <span>Hướng dẫn xử lý:</span>
               </div>
-              <p className="text-[11px] leading-relaxed">
+              <p className="text-xs leading-relaxed">
                 Bấm Đăng nhập lại để tạo yêu cầu mới. Nếu lỗi lặp lại, phiên
                 đăng nhập SSO trên trình duyệt có thể đã hết hạn hoặc trình
                 duyệt đang chặn sessionStorage.

@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from qnu.adapters.providers.diagnostics import HttpProviderDiagnosticClient
 from qnu.domains.identity.actor import AuthActor
 from qnu.domains.modelops.access import require_model_admin
 from qnu.domains.modelops.audit import record_event
@@ -26,9 +27,11 @@ from qnu.domains.modelops.diagnostics.schemas import (
     ProviderDiagnostics,
 )
 from qnu.domains.modelops.embedding.configuration import read_dimension
-from qnu.domains.modelops.keys.scope import key_scope
+from qnu.domains.modelops.keys.scope import key_scope_for
 from qnu.domains.modelops.models import Provider, ProviderKey
 from qnu.domains.modelops.providers.service import provider_service
+from qnu.domains.modelops.reasoning import EXTRA_CONFIG_KEY, parse_policy
+from qnu.domains.modelops.reasoning_probe import probe_reasoning_policy
 from qnu.platform.crypto import decrypt
 from qnu.platform.errors import AppException, Conflict
 from qnu.ports.provider_diagnostics import (
@@ -78,10 +81,11 @@ def _observed_limits(provider: Provider) -> list[ObservedOutputLimit]:
 
 
 async def identity(db: AsyncSession, provider: Provider) -> str:
+    scope = await key_scope_for(db, provider)
     key = (
         await db.scalars(
             select(ProviderKey)
-            .where(key_scope(provider), ProviderKey.status == "active")
+            .where(scope, ProviderKey.status == "active")
             .order_by(ProviderKey.priority, ProviderKey.created_at)
             .limit(1)
         )
@@ -130,11 +134,12 @@ async def read_diagnostics(
 ) -> ProviderDiagnostics:
     require_model_admin(actor)
     provider = await provider_service.get(db, provider_id)
+    scope = await key_scope_for(db, provider)
     keys = list(
         (
             await db.scalars(
                 select(ProviderKey)
-                .where(key_scope(provider), ProviderKey.status == "active")
+                .where(scope, ProviderKey.status == "active")
                 .order_by(ProviderKey.priority, ProviderKey.created_at, ProviderKey.id)
             )
         ).all()
@@ -174,10 +179,11 @@ async def run_diagnostic(
             "Chức năng chưa được khai báo cho provider.", code="provider_capability_mismatch"
         )
     fingerprint = await identity(db, provider)
+    scope = await key_scope_for(db, provider)
     key = (
         await db.scalars(
             select(ProviderKey)
-            .where(key_scope(provider), ProviderKey.status == "active")
+            .where(scope, ProviderKey.status == "active")
             .order_by(ProviderKey.priority, ProviderKey.created_at)
             .limit(1)
         )
@@ -209,6 +215,22 @@ async def run_diagnostic(
         if credential_error
         else await client.check(kind, target)
     )
+    probed_reasoning = None
+    if (
+        not credential_error
+        and kind == "chat"
+        and result.outcome == "ok"
+        and isinstance(client, HttpProviderDiagnosticClient)
+        and parse_policy((provider.extra_config or {}).get(EXTRA_CONFIG_KEY)) is None
+    ):
+        proto = str((provider.extra_config or {}).get("api_type") or provider.provider_type)
+        probed_reasoning = await probe_reasoning_policy(
+            endpoint=provider.base_url,
+            model_name=provider.model_name,
+            api_key=target.api_key,
+            protocol=proto,
+            timeout_seconds=min(float(provider.timeout_seconds), 10.0),
+        )
     current = (
         await db.execute(
             select(Provider)
@@ -244,6 +266,8 @@ async def run_diagnostic(
         {**check.model_dump(mode="json"), "identity": fingerprint},
         *config.get(HISTORY_KEY, []),
     ][:20]
+    if probed_reasoning is not None and probed_reasoning.mode != "server_default" and parse_policy(config.get(EXTRA_CONFIG_KEY)) is None:
+        config[EXTRA_CONFIG_KEY] = probed_reasoning.model_dump(mode="json")
     current.extra_config = config
     record_event(db, actor, "provider.diagnostic." + kind, provider_id, [check.code])
     await db.commit()

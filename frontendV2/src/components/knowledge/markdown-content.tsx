@@ -47,7 +47,7 @@ export function renderInlineMarkdown(
       return (
         <code
           key={tokenKey}
-          className="rounded bg-muted/80 px-1 py-0.5 font-mono text-[11px] font-medium text-foreground border border-border/40"
+          className="rounded bg-muted/80 px-1 py-0.5 font-mono text-xs font-medium text-foreground border border-border/40"
         >
           {inner}
         </code>

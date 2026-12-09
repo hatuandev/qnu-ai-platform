@@ -127,7 +127,7 @@ function SourceItem({
   return (
     <li
       key={source.evidence_id}
-      className="rounded-md border border-border/60 bg-muted/25 p-2.5 text-[11px] space-y-1.5 transition-colors hover:bg-muted/40"
+      className="rounded-md border border-border/60 bg-muted/25 p-2.5 text-xs space-y-1.5 transition-colors hover:bg-muted/40"
     >
       <div className="flex flex-wrap items-center justify-between gap-1.5">
         <div className="flex items-center gap-1.5 flex-wrap">
@@ -135,7 +135,7 @@ function SourceItem({
           <Badge
             variant="outline"
             className={cn(
-              "h-4 px-1.5 text-[10px] font-medium",
+              "h-5 px-1.5 text-xs font-medium",
               isTableOrCard && "border-primary/40 bg-primary/10 text-primary",
             )}
           >
@@ -155,7 +155,7 @@ function SourceItem({
           <button
             type="button"
             onClick={() => setExpanded((prev) => !prev)}
-            className="text-[10px] text-primary hover:underline font-medium cursor-pointer"
+            className="text-xs text-primary hover:underline font-medium cursor-pointer"
           >
             {expanded ? "Thu gọn" : `Xem trọn vẹn (${text.length} ký tự)`}
           </button>
@@ -167,7 +167,7 @@ function SourceItem({
           "whitespace-pre-wrap text-foreground/85 leading-relaxed select-text",
           !expanded && "line-clamp-3",
           expanded &&
-            "font-mono text-[10.5px] max-h-72 overflow-y-auto bg-card/70 p-2 rounded border border-border/40",
+            "font-mono text-xs max-h-72 overflow-y-auto bg-card/70 p-2 rounded border border-border/40",
         )}
       >
         {text}
@@ -211,11 +211,11 @@ function InsufficientEvidenceCallout({ result }: { result: AnswerResult }) {
           <MarkdownContent content={messageText} compact />
         </div>
 
-        <div className="border-t border-amber-500/20 pt-2 text-[11px] text-muted-foreground space-y-1">
+        <div className="border-t border-amber-500/20 pt-2 text-xs text-muted-foreground space-y-1">
           <p className="font-medium text-foreground/80">
             Gợi ý để có câu trả lời chính xác:
           </p>
-          <ul className="list-disc pl-4 space-y-0.5 text-[11px]">
+          <ul className="list-disc pl-4 space-y-0.5 text-xs">
             <li>
               Cung cấp tên hoặc số hiệu văn bản cụ thể (ví dụ:{" "}
               <span className="font-mono text-primary font-medium">
@@ -258,7 +258,7 @@ function InsufficientEvidenceCallout({ result }: { result: AnswerResult }) {
             <Button
               variant="ghost"
               size="sm"
-              className="h-7 gap-1.5 px-2 text-[11px] text-muted-foreground cursor-pointer hover:text-foreground"
+              className="h-7 gap-1.5 px-2 text-xs text-muted-foreground cursor-pointer hover:text-foreground"
             >
               <Quote className="size-3.5" />
               <span>
@@ -316,8 +316,10 @@ export function AnswerBody({
               type="button"
               variant="outline"
               size="sm"
-              className="h-7 gap-1.5 px-2.5 text-[11px] font-medium text-primary border-primary/30 hover:bg-primary/10 cursor-pointer shadow-2xs"
-              onClick={() => onSelectEvidence(result.sources[0]?.evidence_id, 1)}
+              className="h-7 gap-1.5 px-2.5 text-xs font-medium text-primary border-primary/30 hover:bg-primary/10 cursor-pointer shadow-2xs"
+              onClick={() =>
+                onSelectEvidence(result.sources[0]?.evidence_id, 1)
+              }
             >
               <Quote className="size-3" />
               <span>Xem {result.sources.length} nguồn dẫn chứng đối soát</span>
@@ -328,9 +330,13 @@ export function AnswerBody({
               <Button
                 variant="ghost"
                 size="sm"
-                className="h-7 gap-1 px-2 text-[11px] text-muted-foreground cursor-pointer hover:text-foreground"
+                className="h-7 gap-1 px-2 text-xs text-muted-foreground cursor-pointer hover:text-foreground"
               >
-                <span>{onSelectEvidence ? "Xem nhanh tại chỗ" : `${result.sources.length} nguồn trích dẫn`}</span>
+                <span>
+                  {onSelectEvidence
+                    ? "Xem nhanh tại chỗ"
+                    : `${result.sources.length} nguồn trích dẫn`}
+                </span>
                 <ChevronDown className="size-3 transition-transform data-[state=open]:rotate-180" />
               </Button>
             </CollapsibleTrigger>

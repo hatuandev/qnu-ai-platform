@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 if TYPE_CHECKING:
     from qnu.domains.knowledge.index.chunking import Chunk
 
+from qnu.domains.knowledge.document_identity import DocumentIdentity, format_document_label
 from qnu.domains.knowledge.index.facts import (
     FactAttributeValue,
     RowKind,
@@ -26,11 +27,40 @@ from qnu.domains.knowledge.index.facts import (
 VERSION = "qnu.row-cards/v1"
 
 
+_HISTORICAL_TABLE_CUE = re.compile(
+    r"\b(?:năm\s+trước|các\s+năm|gần\s+nhất|trước\s+đó|lịch\s+sử|giai\s+đoạn|"
+    r"previous\s+years?|recent\s+years?|historical)\b",
+    re.IGNORECASE,
+)
+_LABEL_YEAR_RE = re.compile(r"\b((?:19|20)\d{2})\b")
+
+
+def eligible_table_scope_year(
+    scope_year: int | None,
+    *,
+    heading: str = "",
+    title: str = "",
+    data_years: list[int] | None = None,
+) -> int | None:
+    """Return scope_year only when a table has no explicit data_years and no historical/conflicting year cue."""
+    if scope_year is None or data_years:
+        return None
+    label = f"{heading} {title}".strip()
+    if label:
+        if _HISTORICAL_TABLE_CUE.search(label):
+            return None
+        mentioned = {int(m.group(1)) for m in _LABEL_YEAR_RE.finditer(label)}
+        if mentioned and mentioned != {scope_year}:
+            return None
+    return scope_year
+
+
 class DocumentCardMeta(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     doc_number: str = ""
     doc_year: int | None = None
+    scope_year: int | None = None
     title: str = ""
 
 
@@ -112,6 +142,14 @@ def _header_line(
     elif projection.data_years:
         years_str = ", ".join(str(y) for y in sorted(set(projection.data_years)))
         parts.append(f"Dữ liệu năm: {years_str}")
+    else:
+        scope_yr = eligible_table_scope_year(
+            document_meta.scope_year if document_meta else None,
+            title=projection.title or "",
+            data_years=None,
+        )
+        if scope_yr is not None:
+            parts.append(f"Phạm vi tài liệu: năm {scope_yr}")
     table_label = projection.title or projection.table_id
     parts.append(f"Bảng: {table_label}")
     return "[" + " | ".join(parts) + "]"
@@ -490,6 +528,11 @@ def row_card_to_chunk(
     card: RowCard,
     index: dict | None = None,
     retrieval_metadata: list[dict] | None = None,
+    *,
+    table_role: str | None = None,
+    logical_table_citation: str | None = None,
+    scope_year: int | None = None,
+    scope_year_evidence: tuple[dict[str, str], ...] | list[dict[str, str]] = (),
 ) -> Chunk:
     from qnu.domains.knowledge.index.chunking import Chunk
 
@@ -498,12 +541,18 @@ def row_card_to_chunk(
             ref: (index[ref] if isinstance(index.get(ref), dict) else ref)
             for ref in card.source_cell_refs
         }
+        if scope_year is not None:
+            for ev in scope_year_evidence:
+                ev_cit = ev.get("citation")
+                if ev_cit and ev_cit in index and ev_cit not in citations:
+                    citations[ev_cit] = index[ev_cit]
     else:
         citations = {ref: ref for ref in card.source_cell_refs}
     structure = {
         "card_id": card.card_id,
         "table_id": card.table_id,
         "source_table_citation": card.source_table_citation,
+        "logical_table_citation": logical_table_citation or card.source_table_citation,
         "fact_ids": card.fact_ids,
         "row_kind": card.row_kind,
         "data_years": card.data_years,
@@ -513,6 +562,13 @@ def row_card_to_chunk(
         "table": True,
         "retrieval_metadata": retrieval_metadata or [],
     }
+    if table_role:
+        structure["table_role"] = table_role
+    if scope_year is not None and not card.data_years:
+        structure["scope_year"] = scope_year
+        structure["scope_year_source"] = "document_title"
+        if scope_year_evidence:
+            structure["scope_year_evidence"] = [dict(ev) for ev in scope_year_evidence]
     return Chunk(
         kind="row_card",
         text=card.text,
@@ -529,9 +585,14 @@ def build_row_card_chunks(
     headings: dict[str, str] | None = None,
     max_chunk_bytes: int | None = None,
     section_citations: dict[str, str] | None = None,
+    doc_identity: DocumentIdentity | None = None,
 ) -> list[Chunk]:
     from qnu.domains.knowledge.index.facts import project_table
-    from qnu.domains.knowledge.index.table_layout import can_inherit_headers
+    from qnu.domains.knowledge.index.table_dependencies import resolve_table_headers
+    from qnu.domains.knowledge.index.table_layout import (
+        TableHeaderInheritanceTracker,
+        classify_table_role,
+    )
     from qnu.domains.knowledge.metadata import chunk_metadata
 
     chunks = []
@@ -547,20 +608,32 @@ def build_row_card_chunks(
         ),
         None,
     )
+    resolved_doc_num = (
+        doc_identity.document_number
+        if doc_identity and doc_identity.document_number
+        else (doc_num_match.group(1) if doc_num_match else "")
+    )
+    resolved_label = (
+        format_document_label(doc_title, resolved_doc_num, doc_identity.document_kind)
+        if doc_identity and resolved_doc_num
+        else resolved_doc_num
+    )
     doc_meta = DocumentCardMeta(
         title=doc_title,
-        doc_number=doc_num_match.group(1) if doc_num_match else "",
+        doc_number=resolved_label,
         doc_year=verified_issued_year,
+        scope_year=doc_identity.scope_year if doc_identity else None,
     )
-    last_opening_headers: dict[int, list[list[dict]]] = {}
+    header_tracker = TableHeaderInheritanceTracker()
     for entry in tables:
         table = entry.get("table") or {}
         citation = entry.get("citation") or ""
         if table.get("status") != "parsed" or not table.get("rows") or not citation:
             continue
+        role = classify_table_role(table)
+        if role == "layout_grid":
+            continue
         cols = table.get("column_count", 0)
-        inherit_headers = can_inherit_headers(table)
-        inherited = last_opening_headers.get(cols) if inherit_headers else None
         column_years = column_years_for_table(citation, annotations)
 
         heading_prefix = (
@@ -592,6 +665,34 @@ def build_row_card_chunks(
             if isinstance(p_num, int)
             else (p_num if isinstance(p_num, list) else [])
         )
+        page_no = page_list[0] if page_list and isinstance(page_list[0], int) else None
+        sec_cit = (section_citations or {}).get(citation)
+        heading_key = sec_cit or heading_prefix or ""
+        proven = resolve_table_headers(table)
+        inherited_payload = header_tracker.resolve(
+            table,
+            citation=citation,
+            page_number=page_no,
+            heading_key=heading_key,
+            proven_headers=proven,
+        )
+        inherited = inherited_payload["rows"] if inherited_payload else None
+        logical_cit = (
+            inherited_payload.get("source_table_citation")
+            if isinstance(inherited_payload, dict)
+            else None
+        ) or citation
+        table_scope_year = eligible_table_scope_year(
+            doc_identity.scope_year if doc_identity else None,
+            heading=heading_prefix,
+            title=table_title,
+            data_years=list(column_years.values()) if column_years else None,
+        )
+        entry_doc_meta = (
+            doc_meta.model_copy(update={"scope_year": table_scope_year})
+            if doc_meta.scope_year != table_scope_year
+            else doc_meta
+        )
 
         projected = project_table(
             table,
@@ -603,39 +704,10 @@ def build_row_card_chunks(
         )
         if not projected.facts:
             continue
-        if (
-            inherit_headers
-            and projected.has_header
-            and projected.storage_mode == "facts"
-            and not inherited
-        ):
-            from qnu.domains.knowledge.index.table_layout import header_rows, table_structure
-
-            st = table_structure(table)
-            hr = header_rows(st)
-            if not hr:
-                from qnu.domains.knowledge.index.table_dependencies import (
-                    administrative_header,
-                    header_row,
-                    multitier_header,
-                    typed_header,
-                )
-
-                multi = multitier_header(table)
-                if multi is not None:
-                    hr = multi
-                elif (
-                    typed_header(table)
-                    or header_row(table)
-                    or administrative_header(table)
-                ):
-                    hr = [0]
-            if hr:
-                last_opening_headers[cols] = [table["rows"][r] for r in hr]
 
         cards = render_projection_to_cards(
             projected,
-            document_meta=doc_meta,
+            document_meta=entry_doc_meta,
             page_numbers=page_list,
             max_chunk_bytes=max_chunk_bytes,
         )
@@ -654,5 +726,24 @@ def build_row_card_chunks(
                 targets.add(f"{parent}:row:{r_idx}")
                 targets.update(f"{parent}:row:{r_idx}:column:{c}" for c in range(cols))
             card_meta = chunk_metadata(annotations, targets)
-            chunks.append(row_card_to_chunk(card, index=index, retrieval_metadata=card_meta))
+            card_scope_year = eligible_table_scope_year(
+                table_scope_year,
+                heading=heading_prefix,
+                title=table_title,
+                data_years=card.data_years,
+            )
+            card_chunk = row_card_to_chunk(
+                card,
+                index=index,
+                retrieval_metadata=card_meta,
+                table_role=role,
+                logical_table_citation=logical_cit,
+                scope_year=card_scope_year,
+                scope_year_evidence=doc_identity.scope_year_evidence if doc_identity else (),
+            )
+            if doc_identity:
+                identity_fields = doc_identity.as_context_fields()
+                if identity_fields:
+                    card_chunk.structure.setdefault("context", {}).update(identity_fields)
+            chunks.append(card_chunk)
     return chunks

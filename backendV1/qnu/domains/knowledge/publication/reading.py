@@ -29,7 +29,7 @@ async def read_published(
     document_id: str,
 ) -> PublishedResponse:
     await authorize(db, actor, workspace_id, collection_id)
-    doc = await document(db, workspace_id, collection_id, document_id, lock=True)
+    doc = await document(db, workspace_id, collection_id, document_id, lock="share")
     active = await active_version(db, doc)
     if active is None:
         raise EntityNotFound(

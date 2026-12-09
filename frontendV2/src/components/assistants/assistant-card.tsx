@@ -32,12 +32,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import {
-  READINESS_MAP,
-  readinessDetail,
-  UNBOUND_DETAIL,
-  UNBOUND_LABEL,
-} from "./readiness";
+import { READINESS_MAP, UNBOUND_LABEL } from "./readiness";
 
 const dateFormatter = new Intl.DateTimeFormat("vi-VN", {
   day: "2-digit",
@@ -47,19 +42,11 @@ const dateFormatter = new Intl.DateTimeFormat("vi-VN", {
   minute: "2-digit",
 });
 
-function modelLabel(
-  model: CatalogItem | null | undefined,
-  providerId: string | null,
-): string {
-  if (!providerId) return "Mô hình tự động theo hệ thống";
-  return model?.model_name ?? "Mô hình không còn trong danh mục";
-}
-
 export function AssistantCard({
   workspaceId,
   assistant,
   collectionName,
-  model,
+  model: _model,
   onEdit,
   onToggleActive,
   onDelete,
@@ -90,27 +77,23 @@ export function AssistantCard({
     Boolean(publication?.system_enabled);
 
   return (
-    <Card className="relative flex flex-col border-border/60 shadow-2xs transition-colors hover:border-primary/50">
-      <CardHeader className="flex flex-row items-start justify-between space-y-0 pb-3">
+    <Card className="relative flex h-full flex-col border-border/60 shadow-2xs transition-colors hover:border-primary/50">
+      <CardHeader className="flex flex-row items-center justify-between gap-2 space-y-0 pb-2.5">
         <div className="flex min-w-0 items-center gap-2.5">
           <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
             <Bot className="size-4" />
           </div>
-          <div className="min-w-0">
-            <CardTitle className="truncate text-sm font-semibold">
-              <Link
-                to="/assistants/$assistantId"
-                params={{ assistantId: assistant.id }}
-                search={{ tab: "overview" }}
-                className="text-left hover:underline"
-              >
-                {assistant.name}
-              </Link>
-            </CardTitle>
-            <p className="truncate text-[11px] text-muted-foreground">
-              {modelLabel(model, assistant.chat_provider_id)}
-            </p>
-          </div>
+          <CardTitle className="min-w-0 truncate">
+            <Link
+              to="/assistants/$assistantId"
+              params={{ assistantId: assistant.id }}
+              search={{ tab: "overview" }}
+              title={assistant.name}
+              className="text-left hover:text-primary hover:underline"
+            >
+              {assistant.name}
+            </Link>
+          </CardTitle>
         </div>
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
@@ -164,38 +147,36 @@ export function AssistantCard({
       </CardHeader>
 
       <CardContent className="flex-1 space-y-3 pb-3">
-        <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">
+        <p className="type-supporting line-clamp-2 min-h-[2.4rem] text-muted-foreground">
           {assistant.description || "Chưa có mô tả."}
         </p>
         <div className="flex flex-wrap items-center gap-1.5">
           {isUnbound ? (
             <Badge
               variant="secondary"
-              className="h-4 px-1.5 text-[10px] font-normal text-primary bg-primary/10"
+              className="h-5 px-1.5 text-xs font-normal text-primary bg-primary/10"
             >
               {UNBOUND_LABEL}
             </Badge>
           ) : (
             <Badge
               variant="secondary"
-              className="h-4 gap-1 px-1.5 text-[10px] font-normal"
+              title={collectionName}
+              className="h-5 max-w-full gap-1 px-1.5 text-xs font-normal"
             >
-              <Database className="size-3" />
-              <span className="max-w-52 truncate">{collectionName}</span>
+              <Database className="size-3 shrink-0" />
+              <span className="max-w-44 truncate">{collectionName}</span>
             </Badge>
           )}
           {!assistant.is_active && (
-            <Badge
-              variant="warning"
-              className="h-4 px-1.5 text-[10px] font-normal"
-            >
+            <Badge variant="warning" className="h-5 px-1.5 text-xs font-normal">
               Tạm dừng
             </Badge>
           )}
           {!isUnbound && readinessBadge && (
             <Badge
               variant={readinessBadge.variant}
-              className="h-4 px-1.5 text-[10px] font-normal"
+              className="h-5 px-1.5 text-xs font-normal"
             >
               {readinessBadge.label}
             </Badge>
@@ -203,31 +184,20 @@ export function AssistantCard({
           {publication?.configured && publication.enabled && (
             <Badge
               variant={isPubliclyLive ? "info" : "secondary"}
-              className="h-4 gap-1 px-1.5 text-[10px] font-normal"
+              className="h-5 gap-1 px-1.5 text-xs font-normal"
             >
-              <Globe className="size-3" />
+              <Globe className="size-3 shrink-0" />
               <span>{isPubliclyLive ? "Công khai" : "Công khai tạm ẩn"}</span>
             </Badge>
           )}
         </div>
-        {readiness && (
-          <p className="text-[11px] text-muted-foreground">
-            {isUnbound
-              ? UNBOUND_DETAIL
-              : readinessDetail(
-                  readiness.status,
-                  readiness.served_document_count,
-                  readiness.published_document_count,
-                )}
-          </p>
-        )}
       </CardContent>
 
-      <CardFooter className="flex items-center justify-between border-t border-border/40 pt-2 text-[11px] text-muted-foreground">
-        <span>
+      <CardFooter className="mt-auto flex items-center justify-between gap-2 border-t border-border/40 pt-2.5 text-xs text-muted-foreground">
+        <span className="truncate">
           Cập nhật {dateFormatter.format(new Date(assistant.updated_at))}
         </span>
-        <span>Phiên bản {assistant.revision}</span>
+        <span className="shrink-0">Phiên bản {assistant.revision}</span>
       </CardFooter>
     </Card>
   );

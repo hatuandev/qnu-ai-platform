@@ -109,9 +109,16 @@ export function AskTestPanel({
           <AlertTitle>Chế độ hội thoại trực tiếp</AlertTitle>
           <AlertDescription className="space-y-2">
             <p>
-              Trợ lý đang hoạt động ở chế độ hội thoại LLM trực tiếp (không gắn kho tri thức). Bạn có thể trò chuyện trực tiếp với trợ lý trong màn hình Hội thoại.
+              Trợ lý đang hoạt động ở chế độ hội thoại LLM trực tiếp (không gắn
+              kho tri thức). Bạn có thể trò chuyện trực tiếp với trợ lý trong
+              màn hình Hội thoại.
             </p>
-            <Button size="sm" variant="outline" asChild className="h-7 text-xs gap-1.5 mt-1">
+            <Button
+              size="sm"
+              variant="outline"
+              asChild
+              className="h-7 text-xs gap-1.5 mt-1"
+            >
               <Link to="/chat">
                 <MessageSquare className="size-3 text-primary" />
                 <span>Mở màn hình Hội thoại để trò chuyện</span>
@@ -185,7 +192,7 @@ export function AskTestPanel({
               className="resize-none bg-background text-xs leading-relaxed"
             />
             <div className="flex flex-wrap items-center gap-1.5 pt-1">
-              <span className="text-[11px] text-muted-foreground mr-1">
+              <span className="text-xs text-muted-foreground mr-1">
                 Gợi ý nhanh:
               </span>
               {[
@@ -198,7 +205,7 @@ export function AskTestPanel({
                   type="button"
                   disabled={isBlocked || isPending}
                   onClick={() => setQuestion(sample)}
-                  className="rounded-md border border-border/70 bg-muted/40 hover:bg-muted px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground transition-colors disabled:opacity-50"
+                  className="rounded-md border border-border/70 bg-muted/40 hover:bg-muted px-2 py-0.5 text-xs text-muted-foreground hover:text-foreground transition-colors disabled:opacity-50"
                 >
                   {sample}
                 </button>
@@ -207,7 +214,7 @@ export function AskTestPanel({
           </div>
 
           <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between pt-2 border-t border-border/50">
-            <p className="text-[11px] text-muted-foreground">
+            <p className="text-xs text-muted-foreground">
               Sử dụng đúng mô hình ngôn ngữ, chính sách truy xuất và trích dẫn
               dẫn chứng thực tế từ kho.
             </p>

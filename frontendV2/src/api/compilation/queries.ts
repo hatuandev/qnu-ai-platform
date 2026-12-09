@@ -46,6 +46,7 @@ export function useCompilationDraftQuery(
   workspaceId?: string | null,
   collectionId?: string | null,
   runId?: string | null,
+  enabled = true,
 ) {
   return useQuery({
     queryKey:
@@ -57,7 +58,7 @@ export function useCompilationDraftQuery(
         throw new Error("workspaceId, collectionId and runId are required");
       return getCompilationDraft(workspaceId, collectionId, runId, { signal });
     },
-    enabled: Boolean(workspaceId && collectionId && runId),
+    enabled: Boolean(enabled && workspaceId && collectionId && runId),
   });
 }
 
@@ -88,6 +89,7 @@ export function useEditContextQuery(
   workspaceId?: string | null,
   collectionId?: string | null,
   runId?: string | null,
+  enabled = true,
 ) {
   return useQuery({
     queryKey:
@@ -99,7 +101,7 @@ export function useEditContextQuery(
         throw new Error("workspaceId, collectionId and runId are required");
       return getEditContext(workspaceId, collectionId, runId, { signal });
     },
-    enabled: Boolean(workspaceId && collectionId && runId),
+    enabled: Boolean(enabled && workspaceId && collectionId && runId),
   });
 }
 

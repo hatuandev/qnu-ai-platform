@@ -6,6 +6,8 @@ native-first extraction intent for PDF/DOCX; processing remains a separate run.
 
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import APIRouter, Depends, File, Form, Query, Request, Response, UploadFile, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,10 +15,12 @@ from qnu.api.dependencies import get_actor, get_blob_store, get_db, get_job_queu
 from qnu.contracts.idempotency import idempotency_key as idempotency_key_dep
 from qnu.contracts.pagination import Page, PageMeta
 from qnu.domains.identity.actor import AuthActor
-from qnu.domains.knowledge.artifacts.files import content_disposition, read_limited
+from qnu.domains.knowledge.artifacts.files import content_disposition, stream_to_temp_file
 from qnu.domains.knowledge.models import KBSource, KBSourceRevision
 from qnu.domains.knowledge.policies.access import READ_ROLES, WRITE_ROLES
+from qnu.domains.knowledge.policies.capabilities import summary_capabilities
 from qnu.domains.knowledge.sources import summary
+from qnu.domains.knowledge.sources.review_overview import list_review_overviews
 from qnu.domains.knowledge.sources.schemas import (
     RevisionResponse,
     SourceMoveRequest,
@@ -27,7 +31,7 @@ from qnu.domains.knowledge.sources.schemas import (
 )
 from qnu.domains.knowledge.sources.service import source_service
 from qnu.domains.ocr.schemas import ProcessingRunResponse
-from qnu.domains.workspaces.access import resolve_workspace_access
+from qnu.domains.workspaces.access import caller_workspace_role, resolve_workspace_access
 from qnu.platform.config import get_settings
 from qnu.platform.errors import AppException
 from qnu.ports.blob_store import BlobStore
@@ -53,13 +57,25 @@ def _revision_out(revision: KBSourceRevision) -> RevisionResponse:
     )
 
 
-def _source_out(source: KBSource, revision: KBSourceRevision, processing=None) -> SourceResponse:
+def _source_out(
+    source: KBSource,
+    revision: KBSourceRevision,
+    processing=None,
+    review=None,
+    *,
+    auto_document_number: str | None = None,
+) -> SourceResponse:
+    manual_num = getattr(source, "document_number", None)
+    doc_num = manual_num or auto_document_number
+    doc_num_source = "manual" if manual_num else ("auto" if auto_document_number else None)
     return SourceResponse(
         id=source.id,
         workspace_id=source.workspace_id,
         collection_id=source.collection_id,
         folder_id=source.folder_id,
         title=source.title,
+        document_number=doc_num,
+        document_number_source=doc_num_source,
         status=source.status,
         revision_count=source.latest_revision_no,
         current_revision_no=revision.revision_no,
@@ -72,6 +88,7 @@ def _source_out(source: KBSource, revision: KBSourceRevision, processing=None) -
         created_at=source.created_at,
         updated_at=source.updated_at,
         processing=ProcessingRunResponse.from_run(processing) if processing else None,
+        review=review,
     )
 
 
@@ -89,38 +106,69 @@ async def upload_source(
     title: str | None = Form(None, max_length=255),
     folder_id: str | None = Form(None, description="Thư mục lưu trữ"),
     auto_extract: bool = Form(True, description="Tự bóc tách PDF/DOCX sau khi lưu"),
+    auto_prepare: bool = Form(
+        False, description="Tự tạo ý định chuẩn bị (OCR + biên soạn) ngay trong cùng yêu cầu"
+    ),
     idempotency_key: str | None = Depends(idempotency_key_dep),
     db: AsyncSession = Depends(get_db),
     blob_store: BlobStore = Depends(get_blob_store),
     actor: AuthActor = Depends(get_actor),
     job_queue: JobQueue | None = Depends(get_job_queue),
 ) -> SourceUploadResponse:
-    workspace = await resolve_workspace_access(
-        db, actor, workspace_id, required_roles=WRITE_ROLES, for_update=True
-    )
+    workspace = await resolve_workspace_access(db, actor, workspace_id, required_roles=WRITE_ROLES)
     settings = get_settings()
-    payload = await read_limited(file, settings.MAX_UPLOAD_BYTES)
-    outcome = await source_service.upload(
-        db,
-        blob_store,
-        workspace,
-        collection_id,
-        file_name=file.filename or "",
-        title=title,
-        payload=payload,
-        max_bytes=settings.MAX_UPLOAD_BYTES,
-        actor=actor,
-        idempotency_key=idempotency_key,
-        folder_id=folder_id,
-        auto_extract=auto_extract,
-        job_queue=job_queue,
-    )
+    temp_path, size_bytes, sha256 = await stream_to_temp_file(file, settings.MAX_UPLOAD_BYTES)
+    try:
+        outcome = await source_service.upload(
+            db,
+            blob_store,
+            workspace,
+            collection_id,
+            file_name=file.filename or "",
+            title=title,
+            file_path=temp_path,
+            file_size=size_bytes,
+            file_sha256=sha256,
+            max_bytes=settings.MAX_UPLOAD_BYTES,
+            actor=actor,
+            idempotency_key=idempotency_key,
+            folder_id=folder_id,
+            auto_extract=auto_extract,
+            job_queue=job_queue,
+            lock_workspace=True,
+        )
+    finally:
+        await file.close()
+        await asyncio.to_thread(temp_path.unlink, missing_ok=True)
     if outcome.replayed:
         response.status_code = status.HTTP_200_OK
+    preparation_out = None
+    if auto_prepare:
+        from qnu.domains.knowledge.preparation import service as preparation_service
+        from qnu.domains.knowledge.preparation.schemas import (
+            PreparationRequest,
+            preparation_response,
+        )
+
+        try:
+            prep_outcome = await preparation_service.create_intent(
+                db,
+                actor,
+                workspace_id,
+                collection_id,
+                outcome.source.id,
+                PreparationRequest(mode="auto", revision_id=outcome.revision.id),
+                f"prep_{outcome.source.id}_{outcome.revision.id}",
+                job_queue,
+            )
+            preparation_out = preparation_response(prep_outcome.intent)
+        except Exception:
+            await db.rollback()
     processing = await source_service.processing_for_revisions(db, [outcome.revision.id])
     return SourceUploadResponse(
         source=_source_out(outcome.source, outcome.revision, processing.get(outcome.revision.id)),
         revision=_revision_out(outcome.revision),
+        preparation=preparation_out,
     )
 
 
@@ -145,10 +193,24 @@ async def list_sources(
     rows, total = await source_service.list_page(
         db, workspace, collection_id, page, page_size, folder_id=folder_id, all_folders=all_folders
     )
-    processing = await source_service.processing_for_revisions(db, [r.id for _, r in rows])
+    revision_ids = [r.id for _, r in rows]
+    processing = await source_service.processing_for_revisions(db, revision_ids)
+    role = await caller_workspace_role(db, actor, workspace.id)
+    reviews = await list_review_overviews(db, revision_ids, processing, summary_capabilities(role))
+    missing_doc_num_ids = [s.id for s, _ in rows if not getattr(s, "document_number", None)]
+    auto_doc_nums = await source_service.document_numbers_for_sources(
+        db, workspace.id, collection_id, missing_doc_num_ids
+    )
     return Page[SourceResponse](
         items=[
-            _source_out(source, revision, processing.get(revision.id)) for source, revision in rows
+            _source_out(
+                source,
+                revision,
+                processing.get(revision.id),
+                reviews.get(revision.id),
+                auto_document_number=auto_doc_nums.get(source.id),
+            )
+            for source, revision in rows
         ],
         meta=PageMeta(page=page, page_size=page_size, total=total),
     )
@@ -193,9 +255,23 @@ async def rename_source(
         db, actor, workspace_id, required_roles=WRITE_ROLES, for_update=True
     )
     source, revision = await source_service.rename(
-        db, workspace, collection_id, source_id, req.title, actor
+        db,
+        workspace,
+        collection_id,
+        source_id,
+        req.title,
+        actor,
+        document_number=req.document_number,
+        update_document_number="document_number" in req.model_fields_set,
     )
-    return _source_out(source, revision)
+    auto_doc_nums = (
+        {}
+        if getattr(source, "document_number", None)
+        else await source_service.document_numbers_for_sources(
+            db, workspace.id, collection_id, [source.id]
+        )
+    )
+    return _source_out(source, revision, auto_document_number=auto_doc_nums.get(source.id))
 
 
 @router.get(
@@ -207,13 +283,34 @@ async def get_source(
     workspace_id: str,
     collection_id: str,
     source_id: str,
+    include_review: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     actor: AuthActor = Depends(get_actor),
 ) -> SourceResponse:
     workspace = await resolve_workspace_access(db, actor, workspace_id, required_roles=READ_ROLES)
     source, revision = await source_service.get(db, workspace, collection_id, source_id)
     processing = await source_service.processing_for_revisions(db, [revision.id])
-    return _source_out(source, revision, processing.get(revision.id))
+    review = None
+    if include_review:
+        role = await caller_workspace_role(db, actor, workspace.id)
+        reviews = await list_review_overviews(
+            db, [revision.id], processing, summary_capabilities(role)
+        )
+        review = reviews.get(revision.id)
+    auto_doc_nums = (
+        {}
+        if getattr(source, "document_number", None)
+        else await source_service.document_numbers_for_sources(
+            db, workspace.id, collection_id, [source.id]
+        )
+    )
+    return _source_out(
+        source,
+        revision,
+        processing.get(revision.id),
+        review,
+        auto_document_number=auto_doc_nums.get(source.id),
+    )
 
 
 @router.get(
@@ -285,9 +382,7 @@ async def add_revision(
     actor: AuthActor = Depends(get_actor),
     job_queue: JobQueue | None = Depends(get_job_queue),
 ) -> SourceUploadResponse:
-    workspace = await resolve_workspace_access(
-        db, actor, workspace_id, required_roles=WRITE_ROLES, for_update=True
-    )
+    workspace = await resolve_workspace_access(db, actor, workspace_id, required_roles=WRITE_ROLES)
     if "title" in await request.form():
         raise AppException(
             "API thêm phiên bản không hỗ trợ thay tiêu đề nguồn.",
@@ -295,23 +390,30 @@ async def add_revision(
             status_code=422,
         )
     settings = get_settings()
-    payload = await read_limited(file, settings.MAX_UPLOAD_BYTES)
-    outcome = await source_service.upload(
-        db,
-        blob_store,
-        workspace,
-        collection_id,
-        file_name=file.filename or "",
-        title=None,
-        payload=payload,
-        max_bytes=settings.MAX_UPLOAD_BYTES,
-        actor=actor,
-        idempotency_key=idempotency_key,
-        source_id=source_id,
-        staged=staged,
-        auto_extract=auto_extract,
-        job_queue=job_queue,
-    )
+    temp_path, size_bytes, sha256 = await stream_to_temp_file(file, settings.MAX_UPLOAD_BYTES)
+    try:
+        outcome = await source_service.upload(
+            db,
+            blob_store,
+            workspace,
+            collection_id,
+            file_name=file.filename or "",
+            title=None,
+            file_path=temp_path,
+            file_size=size_bytes,
+            file_sha256=sha256,
+            max_bytes=settings.MAX_UPLOAD_BYTES,
+            actor=actor,
+            idempotency_key=idempotency_key,
+            source_id=source_id,
+            staged=staged,
+            auto_extract=auto_extract,
+            job_queue=job_queue,
+            lock_workspace=True,
+        )
+    finally:
+        await file.close()
+        await asyncio.to_thread(temp_path.unlink, missing_ok=True)
     if outcome.replayed:
         response.status_code = status.HTTP_200_OK
     processing = await source_service.processing_for_revisions(db, [outcome.revision.id])

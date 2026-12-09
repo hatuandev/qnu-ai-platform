@@ -113,7 +113,8 @@ export function usePublicChatbotInfoQuery(slug?: string | null) {
       return getPublicChatbotInfo(slug, { signal });
     },
     enabled: Boolean(slug),
-    staleTime: 30 * 1000,
+    staleTime: 10 * 1000,
+    refetchOnWindowFocus: true,
     retry: false,
   });
 }

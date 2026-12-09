@@ -109,7 +109,7 @@ export function ConnectionTestDialog({
                 {hasActiveKey ? (
                   <Badge
                     variant="outline"
-                    className="h-4 text-[10px] bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/20"
+                    className="h-5 text-xs bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/20"
                   >
                     {activeKeys.length} khóa hoạt động (
                     {activeKeys[0].masked_hint})
@@ -117,7 +117,7 @@ export function ConnectionTestDialog({
                 ) : (
                   <Badge
                     variant="outline"
-                    className="h-4 text-[10px] text-amber-600 border-amber-500/20 bg-amber-500/10"
+                    className="h-5 text-xs text-amber-600 border-amber-500/20 bg-amber-500/10"
                   >
                     Chưa có khóa lưu
                   </Badge>
@@ -217,7 +217,7 @@ export function ConnectionTestDialog({
                     testResult.latency_ms !== undefined && (
                       <Badge
                         variant="outline"
-                        className="text-[11px] gap-1 font-mono"
+                        className="text-xs gap-1 font-mono"
                       >
                         <Clock className="size-3" />
                         {testResult.latency_ms} ms
@@ -237,7 +237,7 @@ export function ConnectionTestDialog({
                       <Cpu className="size-3.5 text-primary" />
                       Mô hình máy chủ công bố ({testResult.models.length})
                     </span>
-                    <span className="text-[10px] text-muted-foreground">
+                    <span className="text-xs text-muted-foreground">
                       Nhấp để đăng ký nhanh vào hệ thống
                     </span>
                   </div>

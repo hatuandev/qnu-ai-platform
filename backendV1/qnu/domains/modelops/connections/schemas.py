@@ -19,6 +19,7 @@ class ConnectionCreate(BaseModel):
     timeout_seconds: int = Field(30, ge=1, le=300)
     prefix: str | None = Field(None, max_length=64)
     api_type: str | None = Field(None, max_length=64)
+    capabilities: list[Literal["chat", "embedding", "rerank", "ocr"]] | None = None
 
 
 class ConnectionUpdate(BaseModel):
@@ -29,23 +30,29 @@ class ConnectionUpdate(BaseModel):
     timeout_seconds: int | None = Field(None, ge=1, le=300)
     prefix: str | None = Field(None, max_length=64)
     api_type: str | None = Field(None, max_length=64)
+    capabilities: list[Literal["chat", "embedding", "rerank", "ocr"]] | None = None
     is_active: bool | None = None
+    shared_key_owner_id: str | None = Field(None, max_length=64)
 
 
 class ConnectionResponse(BaseModel):
     id: str
     name: str
     family: Family
+    provider_type: str = "openai_compatible"
     base_url: str
     timeout_seconds: int
     is_active: bool
     is_connection: bool = True
     prefix: str | None = None
     api_type: str | None = None
+    capabilities: list[str] = Field(default_factory=list)
     model_count: int
     active_model_count: int
     active_keys_count: int
     total_keys_count: int
+    shared_key_owner_id: str | None = None
+    shared_key_owner_name: str | None = None
     last_probe_status: Literal["success", "failed", "unsupported", "untested", "stale"]
     last_probe_at: datetime | None = None
     created_at: datetime
@@ -55,6 +62,7 @@ class ConnectionResponse(BaseModel):
 class ConnectionModelCreate(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     model_name: str = Field(min_length=1, max_length=128)
+    display_name: str | None = Field(None, max_length=120)
     capabilities: list[Literal["chat", "embedding", "rerank", "ocr"]] = Field(
         min_length=1, max_length=4
     )
@@ -102,3 +110,63 @@ class CapacitySyncRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     check_id: str = Field(min_length=1, max_length=64)
     model_names: list[str] = Field(min_length=1, max_length=500)
+
+
+class KeyUsageStats(BaseModel):
+    key_id: str
+    request_count: int = 0
+    success_count: int = 0
+    error_count: int = 0
+    rate_limited_count: int = 0
+    total_tokens: int = 0
+    avg_latency_ms: int | None = None
+    last_used_at: datetime | None = None
+    cycle_requests: int = 0
+    cycle_tokens: int = 0
+    quota_percent: int | None = None
+    quota_state: Literal["ok", "warning", "exhausted"] = "ok"
+    exhausted_reason: str | None = None
+
+
+class QuotaCycleSummary(BaseModel):
+    reset_schedule: str = "none"
+    cycle_start: datetime | None = None
+    next_reset_at: datetime | None = None
+    daily_token_limit: int | None = None
+    daily_request_limit: int | None = None
+    warning_threshold_percent: int = 80
+    daily_exhausted_after_429s: int = 3
+
+
+class ModelUsageStats(BaseModel):
+    provider_id: str
+    model_name: str
+    request_count: int = 0
+    success_count: int = 0
+    error_count: int = 0
+    rate_limited_count: int = 0
+    total_tokens: int = 0
+    avg_latency_ms: int | None = None
+    last_used_at: datetime | None = None
+
+
+class ConnectionUsageResponse(BaseModel):
+    connection_id: str
+    days: int | None = None
+    scope: Literal["connection", "pool"] = "connection"
+    shared_connection_count: int = 1
+    total_requests: int = 0
+    success_requests: int = 0
+    error_requests: int = 0
+    rate_limited_requests: int = 0
+    total_tokens: int = 0
+    avg_latency_ms: int | None = None
+    last_used_at: datetime | None = None
+    quota_cycle: QuotaCycleSummary | None = None
+    by_key: list[KeyUsageStats] = Field(default_factory=list)
+    by_model: list[ModelUsageStats] = Field(default_factory=list)
+
+
+class ResetCooldownResponse(BaseModel):
+    connection_id: str
+    reset_count: int

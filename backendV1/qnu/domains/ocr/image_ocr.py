@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 from dataclasses import dataclass
+from time import monotonic
 
 from qnu.domains.knowledge.public_api import WRITE_ROLES, resolve_revision_scope
 from qnu.domains.modelops.public_api import resolve_ocr_runtime
@@ -15,6 +16,7 @@ from qnu.domains.ocr.lease import assert_claim, commit_owned
 from qnu.domains.ocr.mineru_layout import VERSION, archive_pages
 from qnu.domains.ocr.models import OcrProcessingRun
 from qnu.domains.ocr.warnings import LOCAL_IMAGE_FAILURE_CODES, failure_record
+from qnu.domains.operations.jobs.live_logs import emit_job_log
 from qnu.domains.workspaces.access import resolve_workspace_access
 from qnu.platform.config import get_settings
 from qnu.platform.database import AsyncSessionFactory
@@ -84,17 +86,17 @@ class _ImagePrep:
 
 
 async def supplement_images(
-    db, blob, run, actor, runtime, native, raw, engine, guard, *, direct=False
+    db, blob, run, actor, runtime, native, raw, engine, guard, *, direct=False, retry_scan=False
 ):
     from qnu.domains.ocr.execution import _artifact, _store_artifact, read_artifact_bytes
 
-    if not native.native_text and not direct:
+    if not (native.native_text or direct or retry_scan):
         return raw  # Scans already use the complete OCR page, not a native/region merge.
     image_blocks = [block for block in native.layout.blocks if block.image]
     if not image_blocks:
         return raw
-    # A local image failure is only a warning while the same page keeps native text.
-    has_supplemental_text = any(
+    # Keep local failures for review when native evidence or the scan itself is retained.
+    allow_local_failure = retry_scan or any(
         block.text.strip() for block in native.layout.blocks if block.image is None
     )
     await assert_claim(db, run)
@@ -138,6 +140,7 @@ async def supplement_images(
                 pending[image_sha] = (asset, pdf)
         preps.append(prep)
 
+    await commit_owned(db, run)
     results: dict[str, object] = {}
     if pending:
         semaphore = asyncio.Semaphore(max(1, get_settings().OCR_IMAGE_CONCURRENCY))
@@ -167,7 +170,7 @@ async def supplement_images(
                 results[image_sha] = archive
             except AppException as exc:
                 results[image_sha] = exc
-                if exc.code not in LOCAL_IMAGE_FAILURE_CODES or not has_supplemental_text:
+                if exc.code not in LOCAL_IMAGE_FAILURE_CODES or not allow_local_failure:
                     stop.set()
             except Exception as exc:
                 results[image_sha] = exc
@@ -193,7 +196,7 @@ async def supplement_images(
         if archive is None:
             outcome = results.get(prep.sha256)
             if isinstance(outcome, AppException):
-                if outcome.code not in LOCAL_IMAGE_FAILURE_CODES or not has_supplemental_text:
+                if outcome.code not in LOCAL_IMAGE_FAILURE_CODES or not allow_local_failure:
                     fatal = fatal or outcome
                     continue
                 failures.append(
@@ -243,14 +246,16 @@ async def supplement_images(
     return result
 
 
-async def ocr_embedded_images(db, blob, run, actor, runtime, native, row, engine, *, word=False):
-    from qnu.domains.ocr.execution import _save_raw
+async def ocr_embedded_images(
+    db, blob, run, actor, runtime, native, row, engine, *, word=False, rows=None
+):
+    from qnu.domains.ocr.execution import _refresh_page_counters, _save_raw
 
     if row.status == "completed":
         return
-    if runtime.provider_type != "mineru":
+    if runtime.provider_type not in ("mineru", "mistral"):
         raise AppException(
-            "OCR ảnh nhúng trong tài liệu cần provider MinerU.",
+            "OCR ảnh nhúng trong tài liệu cần provider MinerU hoặc Mistral.",
             code="docx_image_ocr_unsupported",
             status_code=422,
         )
@@ -266,6 +271,19 @@ async def ocr_embedded_images(db, blob, run, actor, runtime, native, row, engine
     row.status = "in_flight"
     row.attempts += 1
     await commit_owned(db, run)
+    img_count = sum(1 for block in native.layout.blocks if block.image)
+    img_started = monotonic()
+    await emit_job_log(
+        "ocr",
+        run.id,
+        f"Đang OCR {img_count} ảnh nhúng trong tài liệu bằng {runtime.model_name}...",
+        step="embedded_ocr_start",
+        meta={
+            "embedded_images": img_count,
+            "provider_id": runtime.provider_id,
+            "model_name": runtime.model_name,
+        },
+    )
     try:
         raw = await supplement_images(
             db,
@@ -284,13 +302,40 @@ async def ocr_embedded_images(db, blob, run, actor, runtime, native, row, engine
             db, blob, run, row, json.dumps(raw, ensure_ascii=False, sort_keys=True).encode()
         )
     except AppException as exc:
+        await emit_job_log(
+            "ocr",
+            run.id,
+            f"OCR ảnh nhúng gặp lỗi {exc.code} trên {runtime.model_name}.",
+            level="error",
+            step="embedded_ocr_error",
+            meta={
+                "provider_id": runtime.provider_id,
+                "model_name": runtime.model_name,
+                "error_code": exc.code,
+            },
+        )
         await assert_claim(db, run)
         row.status = "uncertain" if is_uncertain(exc.code) else "failed"
         row.error_code = exc.code
+        if rows is not None:
+            _refresh_page_counters(run, rows)
         await commit_owned(db, run)
         raise
     row.status = "completed"
+    if rows is not None:
+        _refresh_page_counters(run, rows)
     await commit_owned(db, run)
+    await emit_job_log(
+        "ocr",
+        run.id,
+        f"Hoàn tất OCR {img_count} ảnh nhúng ({round(monotonic() - img_started, 1)}s).",
+        step="embedded_ocr_done",
+        meta={
+            "embedded_images": img_count,
+            "elapsed_s": round(monotonic() - img_started, 1),
+            "model_name": runtime.model_name,
+        },
+    )
 
 
 async def _extract_image(db, run, actor, runtime, asset, pdf, engine, guard):
@@ -319,6 +364,7 @@ async def _extract_image(db, run, actor, runtime, asset, pdf, engine, guard):
         runtime.provider_id,
         document_ocr=True,
     )
+    await commit_owned(db, run)
     try:
         call = await engine.extract_document(
             pdf,
@@ -330,6 +376,7 @@ async def _extract_image(db, run, actor, runtime, asset, pdf, engine, guard):
                 auth_optional=runtime.auth_optional,
                 wait_for_completion=runtime.wait_for_completion,
                 ocr_mode="ocr",
+                provider_type=runtime.provider_type,
                 execution=ProviderExecution(
                     run.workspace_id,
                     runtime.provider_id,

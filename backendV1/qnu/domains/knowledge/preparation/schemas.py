@@ -24,6 +24,7 @@ class PreparationRequest(BaseModel):
     topic: str | None = Field(None, max_length=2000)
     provider_id: str | None = Field(None, min_length=1, max_length=64)
     max_output_tokens: int | None = Field(None, strict=True, gt=0)
+    force: bool = Field(False, strict=True)
 
     @field_validator("topic", mode="before")
     @classmethod
@@ -38,6 +39,8 @@ class PreparationRequest(BaseModel):
             raise ValueError("Chế độ tự động tự chọn model, không nhận tùy chọn thủ công.")
         if self.text_version > 0 and not self.ocr_run_id:
             raise ValueError("Bản văn bản đã sửa phải chỉ rõ lượt đọc nội dung đã lưu.")
+        if self.force and (self.ocr_run_id or self.text_version > 0):
+            raise ValueError("Làm mới từ đầu không dùng lại lượt đọc nội dung cũ.")
         return self
 
 
@@ -107,3 +110,33 @@ class PreparationCreated(BaseModel):
     intent: PreparationResponse
     created: bool
     dispatched: bool
+
+
+class PreparationBatchStatusRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    intent_ids: list[Annotated[str, Field(min_length=1, max_length=64)]] = Field(
+        min_length=1, max_length=100
+    )
+
+
+class PreparationOcrProgress(BaseModel):
+    pages_done: int
+    pages_total: int | None
+    pagination: Literal["page", "document"] = "page"
+
+
+class PreparationCompilationProgress(BaseModel):
+    completed: int
+    total: int
+    segmented: bool = False
+    elapsed_seconds: float | None = None
+
+
+class PreparationBatchStatusItem(BaseModel):
+    intent: PreparationResponse
+    ocr_progress: PreparationOcrProgress | None = None
+    compilation_progress: PreparationCompilationProgress | None = None
+
+
+class PreparationBatchStatusResponse(BaseModel):
+    items: list[PreparationBatchStatusItem]

@@ -6,13 +6,16 @@ not *parsed*, and the API must keep saying so.
 
 from __future__ import annotations
 
+import asyncio
 import codecs
 import hashlib
 import io
 import re
+import tempfile
+import unicodedata
 import zipfile
 from dataclasses import dataclass
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Protocol
 from urllib.parse import quote
 
@@ -57,8 +60,8 @@ class StoredFile:
 
 
 def sanitize_file_name(raw: str) -> str:
-    """Keep a display name only: no directories, control characters or dot names."""
-    candidate = (raw or "").replace("\\", "/")
+    """Keep a display name only: UTF-8 NFC, no directories, control characters or dot names."""
+    candidate = unicodedata.normalize("NFC", (raw or "").replace("\\", "/"))
     candidate = PurePosixPath(candidate).name
     candidate = _ILLEGAL_NAME_CHARS.sub("", candidate)
     candidate = " ".join(candidate.split()).strip().strip(".")
@@ -83,11 +86,9 @@ MAX_ZIP_EXPANDED_BYTES = 256 * 1024 * 1024
 MAX_ZIP_ENTRIES = 10_000
 
 
-def _prove_zip(payload: bytes, extension: str) -> bool:
-    if not payload.startswith(b"PK\x03\x04"):
-        return False
+def _prove_zip_stream(source: io.BytesIO | Path, extension: str) -> bool:
     try:
-        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+        with zipfile.ZipFile(source) as archive:
             infos = archive.infolist()
             if len(infos) > MAX_ZIP_ENTRIES:
                 return False
@@ -102,8 +103,14 @@ def _prove_zip(payload: bytes, extension: str) -> bool:
     return any(name.startswith(prefix) for name in names)
 
 
-def _prove_text(payload: bytes) -> bool:
-    head = payload[:TEXT_PROBE_BYTES]
+def _prove_zip(payload: bytes, extension: str) -> bool:
+    if not payload.startswith(b"PK\x03\x04"):
+        return False
+    return _prove_zip_stream(io.BytesIO(payload), extension)
+
+
+def _prove_text(head: bytes) -> bool:
+    head = head[:TEXT_PROBE_BYTES]
     if b"\x00" in head[:8192]:
         return False
     decoder = codecs.getincrementaldecoder("utf-8")()
@@ -114,15 +121,13 @@ def _prove_text(payload: bytes) -> bool:
     return True
 
 
-def detect_stored_file(file_name: str, payload: bytes, max_bytes: int) -> StoredFile:
-    """Validate size, extension and real signature; never trust the client content type."""
-    if not payload:
+def _validate_header(file_name: str, size_bytes: int, max_bytes: int) -> tuple[str, str]:
+    if size_bytes <= 0:
         raise UnsupportedMedia("Tệp rỗng.", code="file_empty")
-    if len(payload) > max_bytes:
+    if size_bytes > max_bytes:
         raise PayloadTooLarge(
             f"Tệp vượt giới hạn {max_bytes} byte.", code="payload_too_large"
         )
-
     safe_name = sanitize_file_name(file_name)
     extension = file_extension(safe_name)
     if extension not in SUPPORTED_FORMATS:
@@ -131,7 +136,12 @@ def detect_stored_file(file_name: str, payload: bytes, max_bytes: int) -> Stored
             f"Định dạng '{extension or 'không rõ'}' không được hỗ trợ ({allowed}).",
             code="unsupported_file_type",
         )
+    return safe_name, extension
 
+
+def detect_stored_file(file_name: str, payload: bytes, max_bytes: int) -> StoredFile:
+    """Validate size, extension and real signature; never trust the client content type."""
+    safe_name, extension = _validate_header(file_name, len(payload), max_bytes)
     if extension == ".pdf":
         matched = _prove_pdf(payload)
     elif extension in ZIP_FORMATS:
@@ -150,6 +160,63 @@ def detect_stored_file(file_name: str, payload: bytes, max_bytes: int) -> Stored
         size_bytes=len(payload),
         sha256=hashlib.sha256(payload).hexdigest(),
     )
+
+
+def detect_stored_file_path(
+    file_name: str, path: Path, size_bytes: int, sha256: str, max_bytes: int
+) -> StoredFile:
+    """Validate file metadata and signature directly from disk without buffering whole bytes."""
+    safe_name, extension = _validate_header(file_name, size_bytes, max_bytes)
+    with path.open("rb") as handle:
+        head = handle.read(TEXT_PROBE_BYTES)
+    if extension == ".pdf":
+        matched = _prove_pdf(head)
+    elif extension in ZIP_FORMATS:
+        matched = head.startswith(b"PK\x03\x04") and _prove_zip_stream(path, extension)
+    else:
+        matched = _prove_text(head)
+    if not matched:
+        raise UnsupportedMedia(
+            "Nội dung tệp không khớp phần mở rộng đã khai báo.", code="file_signature_mismatch"
+        )
+    return StoredFile(
+        file_name=safe_name,
+        extension=extension,
+        content_type=SUPPORTED_FORMATS[extension],
+        size_bytes=size_bytes,
+        sha256=sha256,
+    )
+
+
+def _open_temp_writer() -> tuple[Path, object]:
+    with tempfile.NamedTemporaryFile(prefix="qnu-upload-", suffix=".tmp", delete=False) as tmp:
+        temp_path = Path(tmp.name)
+    return temp_path, temp_path.open("wb")
+
+
+async def stream_to_temp_file(reader: AsyncByteReader, max_bytes: int) -> tuple[Path, int, str]:
+    """Stream an uploaded file in chunks to disk while computing size and SHA-256."""
+    temp_path, handle = await asyncio.to_thread(_open_temp_writer)
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        while True:
+            chunk = await reader.read(READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise PayloadTooLarge(
+                    f"Tệp vượt giới hạn {max_bytes} byte.", code="payload_too_large"
+                )
+            digest.update(chunk)
+            await asyncio.to_thread(handle.write, chunk)
+    except BaseException:
+        await asyncio.to_thread(handle.close)
+        await asyncio.to_thread(temp_path.unlink, missing_ok=True)
+        raise
+    await asyncio.to_thread(handle.close)
+    return temp_path, total, digest.hexdigest()
 
 
 async def read_limited(reader: AsyncByteReader, max_bytes: int) -> bytes:

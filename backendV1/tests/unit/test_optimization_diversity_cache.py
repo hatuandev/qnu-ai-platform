@@ -20,6 +20,7 @@ from qnu.domains.knowledge.index.hybrid import (
     SINGLE_DOC_CANDIDATE_K,
     apply_source_diversity,
     is_single_document_scope,
+    rerank_candidate_pool,
     select_reranked,
 )
 
@@ -237,7 +238,17 @@ def test_select_reranked_integration():
 
 def test_rerank_candidate_pool_constant():
     assert SINGLE_DOC_CANDIDATE_K == 15
-    # Verify pool reduction logic: 30 candidates sliced to 15 when single doc
-    dummy_pool = [DummyHit(f"c_{i}", "doc_1") for i in range(30)]
-    sliced = dummy_pool[:SINGLE_DOC_CANDIDATE_K]
-    assert len(sliced) == 15
+    # Single-document pool slices down to SINGLE_DOC_CANDIDATE_K
+    single_doc_pool = [DummyHit(f"c_{i}", "doc_1") for i in range(30)]
+    assert len(rerank_candidate_pool(single_doc_pool, is_single_doc_target=True)) == 15
+    assert (
+        len(
+            rerank_candidate_pool(
+                single_doc_pool, is_single_doc_target=False, explicit_single_doc=True
+            )
+        )
+        == 15
+    )
+    # Multi-document competing pool must NOT be prematurely sliced to 15 even when domain heuristic matched
+    competing_pool = [DummyHit(f"c_{i}", f"doc_{i % 5}") for i in range(50)]
+    assert len(rerank_candidate_pool(competing_pool, is_single_doc_target=True)) == 50

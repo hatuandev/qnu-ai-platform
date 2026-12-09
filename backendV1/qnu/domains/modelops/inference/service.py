@@ -12,6 +12,7 @@ from qnu.domains.identity.actor import AuthActor
 from qnu.domains.modelops.capacity.automatic import capacity_identity
 from qnu.domains.modelops.capacity.schemas import RequestTokenBudget
 from qnu.domains.modelops.public_api import ChatRuntime, plan_model_request, resolve_chat_runtime
+from qnu.domains.modelops.reasoning import ReasoningLevel
 from qnu.domains.modelops.resilience.routing import choose_target
 from qnu.domains.modelops.resilience.schemas import Task
 from qnu.domains.workspaces.access import resolve_workspace_access
@@ -104,6 +105,7 @@ async def prepare_chat_request(
     output_schema: dict | None = None,
     task: Task = "chat",
     reasoning=None,
+    preferred_reasoning_level: ReasoningLevel | None = None,
     admission_limit: int | None = None,
     temperature: float | None = None,
     json_mode: bool | None = None,
@@ -122,7 +124,11 @@ async def prepare_chat_request(
     runtime = await resolve_chat_runtime(db, workspace_id, provider_id)
     runtime = replace(runtime, routing_trace=routing)
     if reasoning is None:
-        reasoning = runtime.reasoning_directive()
+        reasoning = (
+            runtime.reasoning_directive_for(preferred_reasoning_level)
+            if preferred_reasoning_level is not None
+            else runtime.reasoning_directive()
+        )
     current = capacity_identity(
         runtime.provider_id,
         runtime.base_url,
@@ -154,6 +160,7 @@ async def prepare_chat_request(
             reasoning=reasoning,
             admission_limit=admission_limit,
             temperature=temperature,
+            protocol=str((runtime.extra or {}).get("api_type") or runtime.provider_type),
         ),
         budget,
     )

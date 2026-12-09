@@ -48,3 +48,41 @@ class ProviderDiagnostics(BaseModel):
     configured_active: bool
     checks: list[DiagnosticCheck] = Field(default_factory=list)
     observed_output_limits: list[ObservedOutputLimit] = Field(default_factory=list)
+
+
+class PlaygroundRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    capability: Literal["chat", "embedding", "rerank", "ocr"]
+    prompt: str | None = Field(None, min_length=1, max_length=4000)
+    test_json_schema: bool = False
+    texts: list[str] | None = Field(None, min_length=1, max_length=8)
+    query: str | None = Field(None, min_length=1, max_length=1000)
+    documents: list[str] | None = Field(None, min_length=1, max_length=10)
+    max_output_tokens: int = Field(256, ge=16, le=2048)
+
+
+class RerankPreviewItem(BaseModel):
+    index: int
+    score: float
+    document: str
+
+
+class PlaygroundResponse(BaseModel):
+    ok: bool
+    capability: Literal["chat", "embedding", "rerank", "ocr"]
+    protocol: str
+    requested_model: str
+    observed_model: str | None = None
+    latency_ms: int
+    detail: str
+    content: str | None = None
+    json_schema_tested: bool = False
+    json_schema_valid: bool | None = None
+    json_schema_error: str | None = None
+    parsed_json: dict | None = None
+    observed_dimension: int | None = None
+    vector_preview: list[float] = Field(default_factory=list)
+    rerank_results: list[RerankPreviewItem] = Field(default_factory=list)
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None

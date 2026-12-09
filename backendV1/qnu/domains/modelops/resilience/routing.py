@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from qnu.domains.modelops.catalog.service import catalog_service
 from qnu.domains.modelops.document_processing import document_provider
-from qnu.domains.modelops.keys.scope import key_scope
+from qnu.domains.modelops.keys.scope import credential_owner, key_scope
 from qnu.domains.modelops.models import Provider, ProviderKey
 from qnu.domains.modelops.registry import transport_for
 from qnu.domains.modelops.resilience.key_pool import eligible
@@ -42,6 +42,7 @@ async def choose_target(
         if row is None or not row.is_active:
             trace.append({"provider_id": pid, "code": "provider_inactive"})
             continue
+        parent = None
         if row.parent_id:
             parent = await db.get(Provider, row.parent_id)
             if parent is None or not parent.is_active:
@@ -54,8 +55,11 @@ async def choose_target(
             raise Conflict(
                 "Cấu hình model dự phòng không còn phù hợp.", code="fallback_capability_mismatch"
             )
-        stmt = select(ProviderKey.id).where(key_scope(row), ProviderKey.status == "active")
-        if effective_policy(row).key_pool_enabled:
+        owner = await credential_owner(db, row.id)
+        stmt = select(ProviderKey.id).where(
+            key_scope(row, owner_id=owner.id), ProviderKey.status == "active"
+        )
+        if effective_policy(row, owner).key_pool_enabled:
             stmt = stmt.where(*eligible(datetime.now(UTC)))
         has_key = await db.scalar(stmt.limit(1)) is not None
         if not has_key and not (

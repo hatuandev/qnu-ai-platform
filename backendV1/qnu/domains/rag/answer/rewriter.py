@@ -17,8 +17,13 @@ import unicodedata
 from typing import Any
 
 # Anaphoric references / elliptical indicators in Vietnamese
+_DOC_ANAPHORA_NOUNS = frozenset(
+    {"thông tư", "văn bản", "quyết định", "nghị định", "kế hoạch", "thông báo", "quy chế"}
+)
 _ANAPHORA_PRONOUN_RE = re.compile(
-    r"\b(?:(?:hồ sơ nghiệm thu|hồ sơ|nhiệm vụ|tiêu chí|ý|mục|phần|bảng|điều|mốc|thời gian|trường hợp|ngành|mã)\s+(?:này|đó|trên)|nó|cái đó)\b",
+    r"\b(?:(?:hồ sơ nghiệm thu|hồ sơ|nhiệm vụ|tiêu chí|tiêu chuẩn|thông tư|văn bản|"
+    r"quyết định|nghị định|kế hoạch|thông báo|quy chế|ý|mục|phần|bảng|điều|khoản|"
+    r"mốc|thời gian|trường hợp|ngành|mã)\s+(?:này|đó|trên)|nó|cái đó)\b",
     re.IGNORECASE,
 )
 
@@ -149,7 +154,10 @@ def _extract_entities_from_text(text: str) -> dict[str, list[str]]:
 
 
 _DOC_REF_RE = re.compile(
-    r"\b(?:theo\s+)?(Quyết định\s+\d+[\w/.-]*|QĐ\s+\d+[\w/.-]*|Kế hoạch\s+\d+[\w/.-]*|KH\s+\d+[\w/.-]*|\d+/(?:QĐ-BGDĐT|KH-ĐHQN|KH-AM))\b",
+    r"\b(?:theo\s+)?((?:Thông\s+tư\s+liên\s+tịch|TTLT|Thông\s+tư|TT|Quyết\s+định|QĐ|QD|"
+    r"Kế\s+hoạch|KH|Nghị\s+định|NĐ|ND|Nghị\s+quyết|NQ|Thông\s+báo|TB|Hướng\s+dẫn|HD|"
+    r"Quy\s+chế|QC)\s+(?:số\s+)?\d{1,5}(?:/(?:19|20)\d{2})?(?:/[A-Za-zĐđ][A-Za-zĐđ0-9-]*)?|"
+    r"\d{1,5}(?:/(?:19|20)\d{2})?/[A-ZĐ][A-ZĐ0-9]*(?:-[A-ZĐ0-9]+)+)\b",
     re.IGNORECASE,
 )
 _CRITERIA_MATCH_RE = re.compile(r"\b(tiêu\s+chí\s+\d+\.\d+(?:\.\d+)?)\b", re.IGNORECASE)
@@ -529,7 +537,15 @@ def rewrite_contextual_query(
             r"\s+(?:này|đó|trên)$", "", matched_text, flags=re.IGNORECASE
         ).strip()
 
-        if noun_prefix.lower() in ("mốc", "thời gian", "mốc thời gian"):
+        if noun_prefix.lower() in _DOC_ANAPHORA_NOUNS and ctx.get("document"):
+            resolved = (
+                clean_current[: pronoun_match.start()]
+                + ctx["document"]
+                + clean_current[pronoun_match.end() :]
+            )
+            rewritten = True
+            rewrite_mode = "anaphora_substitution"
+        elif noun_prefix.lower() in ("mốc", "thời gian", "mốc thời gian"):
             resolved = clean_current
             rewritten = True
             rewrite_mode = "anaphora_substitution"
@@ -553,6 +569,10 @@ def rewrite_contextual_query(
             ).strip()
             rewritten = True
             rewrite_mode = "anaphora_substitution"
+        elif ctx.get("document"):
+            resolved = clean_current
+            rewritten = True
+            rewrite_mode = "anaphora_substitution"
 
         if (
             rewritten
@@ -564,7 +584,7 @@ def rewrite_contextual_query(
             else:
                 resolved = f"{resolved} theo {ctx['document']}"
 
-    # Case 3.5: Cross-turn comparison (e.g. "Tóm lại so với mục trước thì thế nào?", "So với tiêu chí trước thì sao?")
+    # Case 3.5: Cross-turn comparison (e.g. "Tóm lại so với mục trước thì thế nào?", "Tiêu chí 2.5 khác gì so với tiêu chí trước?")
     if not rewritten and _COMPARE_PREVIOUS_RE.search(clean_current):
         last_ent = ctx.get("last_entity")
         prior_ent = ctx.get("prior_entity")
@@ -574,7 +594,7 @@ def rewrite_contextual_query(
             if doc_str and doc_str.lower() not in clean_current.lower()
             else ""
         )
-        if last_ent and prior_ent:
+        if last_ent and prior_ent and not has_own_entity:
             cleaned_comp = _COMPARE_PREVIOUS_RE.sub("", clean_current).strip()
             cleaned_comp = re.sub(
                 r"^(?:thì\s+sao|thế\s+nào|như\s+thế\s+nào|\?)+",
@@ -584,6 +604,16 @@ def rewrite_contextual_query(
             ).strip()
             predicate = f" {cleaned_comp}" if cleaned_comp else " như thế nào"
             resolved = f"So sánh {last_ent} với {prior_ent}{doc_clause}{predicate}?"
+            rewritten = True
+            rewrite_mode = "cross_turn_comparison"
+        elif last_ent and has_own_entity:
+            resolved = _COMPARE_PREVIOUS_RE.sub(f"so với {last_ent}", clean_current, count=1).strip()
+            if doc_clause:
+                resolved = (
+                    f"{resolved[:-1].strip()}{doc_clause}?"
+                    if resolved.endswith("?")
+                    else f"{resolved}{doc_clause}"
+                )
             rewritten = True
             rewrite_mode = "cross_turn_comparison"
 
@@ -623,179 +653,205 @@ def rewrite_contextual_query(
             r"^(?:thế còn|còn|vậy còn)\s+", "", clean_current, flags=re.IGNORECASE
         ).strip()
 
-        curr_ids = _extract_identifiers(clean_follow_up)
-        prev_ids = _extract_identifiers(prev_user_q)
-        has_new_identifier = bool(curr_ids and any(cid not in prev_ids for cid in curr_ids))
-
-        # If user asks about a new year (e.g., "Thế còn năm 2025?")
-        new_year_match = _YEAR_RE.search(clean_follow_up)
-        if new_year_match and not any(
-            w in clean_follow_up.lower() for w in ("ngành", "điểm", "học phí", "chỉ tiêu")
-        ):
-            base = re.sub(r"\b202[0-9]\b", "", prev_user_q).strip()
-            base = re.sub(
-                r"\s*(?:như thế nào|thế nào|bao nhiêu|là gì|có không|\?)+\s*$",
-                "",
-                base,
-                flags=re.IGNORECASE,
-            ).strip()
-            resolved = f"{base} {clean_follow_up}".strip()
-            rewritten = True
-            rewrite_mode = "anaphora_substitution"
-        elif has_new_identifier:
-            # Ca biên 2: When follow-up introduces a new code/criterion/section distinct from previous turn,
-            # do not blindly prepend the previous turn's base which contains the old entity.
-            clean_core = re.sub(
-                r"\s*(?:thì\s+sao|thế\s+nào|như\s+thế\s+nào|bao\s+nhiêu|là\s+gì|có\s+không|\?)+\s*$",
-                "",
+        # Self-contained follow-up guard: when a turn starting with "Thế còn..." already states
+        # its own official document reference OR a full standalone question (>=8 words with its own
+        # interrogative predicate and no unresolved anaphora), NEVER prepend the previous turn's
+        # question or append the previous turn's document number.
+        has_own_doc_ref = bool(_DOC_REF_RE.search(clean_follow_up))
+        has_full_question_form = len(clean_follow_up.split()) >= 8 and bool(
+            re.search(
+                r"\b(?:có\s+[^?]{2,50}\s+không|là\s+bao\s+nhiêu|là\s+gì|như\s+thế\s+nào|"
+                r"gồm\s+những|ở\s+đâu|khi\s+nào|bao\s+lâu|mấy\s+điểm|giống\s+[^?]{2,30}\s+không)\b",
                 clean_follow_up,
-                flags=re.IGNORECASE,
-            ).strip()
+                re.IGNORECASE,
+            )
+        )
+        if has_own_doc_ref and has_full_question_form:
+            resolved = clean_follow_up
+            rewritten = False
+            rewrite_mode = "standalone_with_connector"
+        else:
+            curr_ids = _extract_identifiers(clean_follow_up)
+            prev_ids = _extract_identifiers(prev_user_q)
+            has_new_identifier = bool(curr_ids and any(cid not in prev_ids for cid in curr_ids))
 
-            entity_prefix = ""
-            ent_match = _ENTITY_TYPE_RE.search(prev_user_q)
-            if ent_match:
-                kw = ent_match.group(0)
-                if not re.search(r"\b" + re.escape(kw) + r"\b", clean_core, re.IGNORECASE):
-                    entity_prefix = kw.capitalize() + " "
+            # If user asks about a new year (e.g., "Thế còn năm 2025?")
+            new_year_match = _YEAR_RE.search(clean_follow_up)
+            if new_year_match and not any(
+                w in clean_follow_up.lower() for w in ("ngành", "điểm", "học phí", "chỉ tiêu")
+            ):
+                base = re.sub(r"(?<![/\-])\b202[0-9]\b(?![/\-])", "", prev_user_q).strip()
+                base = re.sub(
+                    r"\s*(?:như thế nào|thế nào|bao nhiêu|là gì|có không|\?)+\s*$",
+                    "",
+                    base,
+                    flags=re.IGNORECASE,
+                ).strip()
+                resolved = f"{base} {clean_follow_up}".strip()
+                rewritten = True
+                rewrite_mode = "anaphora_substitution"
+            elif has_new_identifier:
+                # Ca biên 2: When follow-up introduces a new code/criterion/section distinct from previous turn,
+                # do not blindly prepend the previous turn's base which contains the old entity.
+                clean_core = re.sub(
+                    r"\s*(?:thì\s+sao|thế\s+nào|như\s+thế\s+nào|bao\s+nhiêu|là\s+gì|có\s+không|\?)+\s*$",
+                    "",
+                    clean_follow_up,
+                    flags=re.IGNORECASE,
+                ).strip()
 
-            subject_part = f"{entity_prefix}{clean_core}".strip()
+                entity_prefix = ""
+                ent_match = _ENTITY_TYPE_RE.search(prev_user_q)
+                if ent_match:
+                    kw = ent_match.group(0)
+                    if not re.search(r"\b" + re.escape(kw) + r"\b", clean_core, re.IGNORECASE):
+                        entity_prefix = kw.capitalize() + " "
 
-            has_own_predicate = any(
-                w in clean_core.lower()
+                subject_part = f"{entity_prefix}{clean_core}".strip()
+
+                has_own_predicate = any(
+                    w in clean_core.lower()
+                    for w in (
+                        "ai",
+                        "ở đâu",
+                        "khi nào",
+                        "bao nhiêu",
+                        "yêu cầu",
+                        "điều kiện",
+                        "chủ trì",
+                        "thời gian",
+                        "sản phẩm",
+                        "tính điểm",
+                    )
+                )
+
+                predicate_part = ""
+                if not has_own_predicate:
+                    for pred in _COMMON_PREDICATES:
+                        if re.search(r"\b" + re.escape(pred) + r"\b", prev_user_q, re.IGNORECASE):
+                            predicate_part = f" {pred}"
+                            break
+                    if not predicate_part:
+                        prev_base = prev_user_q
+                        if prev_ids:
+                            pattern = (
+                                r"(?:(?:tiêu chí|nhiệm vụ|chương trình|mã|mục|điều)\s+)?(?:[\w\s]{0,30})?"
+                                + re.escape(prev_ids[0])
+                                + r"\)?"
+                            )
+                            prev_base = re.sub(pattern, "", prev_base, flags=re.IGNORECASE)
+                        prev_base = re.sub(
+                            r"\s*(?:như thế nào|thế nào|bao nhiêu|là gì|có không|\?)+\s*$",
+                            "",
+                            prev_base,
+                            flags=re.IGNORECASE,
+                        ).strip()
+                        if prev_base:
+                            predicate_part = f" {prev_base}"
+
+                doc_match = _DOC_REF_RE.search(prev_user_q)
+                doc_part = ""
+                doc_str_cand = doc_match.group(0) if doc_match else (ctx.get("document") or "")
+                if doc_str_cand:
+                    doc_str = doc_str_cand
+                    if not doc_str.lower().startswith("theo"):
+                        doc_str = f"theo {doc_str}"
+                    if (
+                        doc_str.lower() not in subject_part.lower()
+                        and doc_str.lower() not in predicate_part.lower()
+                    ):
+                        doc_part = f" {doc_str}"
+
+                resolved = f"{subject_part}{predicate_part}{doc_part}".strip()
+                if not resolved.endswith("?"):
+                    if any(
+                        w in resolved.lower()
+                        for w in (
+                            "ai",
+                            "nào",
+                            "gì",
+                            "đâu",
+                            "bao nhiêu",
+                            "sao",
+                            "thế nào",
+                            "như thế nào",
+                        )
+                    ):
+                        resolved += "?"
+                    else:
+                        resolved += " như thế nào?"
+                rewritten = True
+                rewrite_mode = "anaphora_substitution"
+            elif ctx.get("major") and "ngành" not in clean_follow_up.lower():
+                resolved = f"{clean_follow_up} {ctx['major']}".strip()
+                if ctx.get("year") and ctx["year"] not in resolved:
+                    resolved = f"{resolved} năm {ctx['year']}"
+                rewritten = True
+                rewrite_mode = "anaphora_substitution"
+            elif any(
+                w in clean_follow_up.lower()
                 for w in (
+                    "chủ trì",
+                    "phối hợp",
+                    "sản phẩm",
+                    "kết quả",
+                    "thời gian",
+                    "tiến độ",
+                    "kinh phí",
+                    "chi phí",
+                    "trách nhiệm",
                     "ai",
                     "ở đâu",
                     "khi nào",
                     "bao nhiêu",
-                    "yêu cầu",
                     "điều kiện",
-                    "chủ trì",
-                    "thời gian",
-                    "sản phẩm",
-                    "tính điểm",
+                    "yêu cầu",
                 )
-            )
-
-            predicate_part = ""
-            if not has_own_predicate:
-                for pred in _COMMON_PREDICATES:
-                    if re.search(r"\b" + re.escape(pred) + r"\b", prev_user_q, re.IGNORECASE):
-                        predicate_part = f" {pred}"
-                        break
-                if not predicate_part:
-                    prev_base = prev_user_q
-                    if prev_ids:
-                        pattern = (
-                            r"(?:(?:tiêu chí|nhiệm vụ|chương trình|mã|mục|điều)\s+)?(?:[\w\s]{0,30})?"
-                            + re.escape(prev_ids[0])
-                            + r"\)?"
-                        )
-                        prev_base = re.sub(pattern, "", prev_base, flags=re.IGNORECASE)
-                    prev_base = re.sub(
-                        r"\s*(?:như thế nào|thế nào|bao nhiêu|là gì|có không|\?)+\s*$",
-                        "",
-                        prev_base,
-                        flags=re.IGNORECASE,
-                    ).strip()
-                    if prev_base:
-                        predicate_part = f" {prev_base}"
-
-            doc_match = re.search(
-                r"\b(?:theo\s+)?(Quyết định\s+\d+[\w/.-]*|QĐ\s+\d+[\w/.-]*|Kế hoạch\s+\d+[\w/.-]*|KH\s+\d+[\w/.-]*)\b",
-                prev_user_q,
-                re.IGNORECASE,
-            )
-            doc_part = ""
-            if doc_match:
-                doc_str = doc_match.group(0)
-                if not doc_str.lower().startswith("theo"):
-                    doc_str = f"theo {doc_str}"
-                if (
-                    doc_str.lower() not in subject_part.lower()
-                    and doc_str.lower() not in predicate_part.lower()
-                ):
-                    doc_part = f" {doc_str}"
-
-            resolved = f"{subject_part}{predicate_part}{doc_part}".strip()
-            if not resolved.endswith("?"):
+            ) and ctx.get("last_entity"):
+                last_ent = ctx["last_entity"]
+                doc_str = ctx.get("document")
+                doc_clause = (
+                    f" theo {doc_str}"
+                    if doc_str and doc_str.lower() not in clean_follow_up.lower()
+                    else ""
+                )
+                clean_core_prop = re.sub(
+                    r"\s*(?:thì\s+sao|thế\s+nào|như\s+thế\s+nào|\?)+\s*$",
+                    "",
+                    clean_follow_up,
+                    flags=re.IGNORECASE,
+                ).strip()
                 if any(
-                    w in resolved.lower()
-                    for w in (
-                        "ai",
-                        "nào",
-                        "gì",
-                        "đâu",
-                        "bao nhiêu",
-                        "sao",
-                        "thế nào",
-                        "như thế nào",
-                    )
+                    w in clean_follow_up.lower()
+                    for w in ("ai", "nào", "gì", "đâu", "bao nhiêu", "khi nào")
                 ):
-                    resolved += "?"
+                    resolved = f"{clean_core_prop} của {last_ent}{doc_clause}?"
                 else:
-                    resolved += " như thế nào?"
-            rewritten = True
-            rewrite_mode = "anaphora_substitution"
-        elif ctx.get("major") and "ngành" not in clean_follow_up.lower():
-            resolved = f"{clean_follow_up} {ctx['major']}".strip()
-            if ctx.get("year") and ctx["year"] not in resolved:
-                resolved = f"{resolved} năm {ctx['year']}"
-            rewritten = True
-            rewrite_mode = "anaphora_substitution"
-        elif any(
-            w in clean_follow_up.lower()
-            for w in (
-                "chủ trì",
-                "phối hợp",
-                "sản phẩm",
-                "kết quả",
-                "thời gian",
-                "tiến độ",
-                "kinh phí",
-                "chi phí",
-                "trách nhiệm",
-                "ai",
-                "ở đâu",
-                "khi nào",
-                "bao nhiêu",
-                "điều kiện",
-                "yêu cầu",
-            )
-        ) and ctx.get("last_entity"):
-            last_ent = ctx["last_entity"]
-            doc_str = ctx.get("document")
-            doc_clause = (
-                f" theo {doc_str}"
-                if doc_str and doc_str.lower() not in clean_follow_up.lower()
-                else ""
-            )
-            clean_core_prop = re.sub(
-                r"\s*(?:thì\s+sao|thế\s+nào|như\s+thế\s+nào|\?)+\s*$",
-                "",
-                clean_follow_up,
-                flags=re.IGNORECASE,
-            ).strip()
-            if any(
-                w in clean_follow_up.lower()
-                for w in ("ai", "nào", "gì", "đâu", "bao nhiêu", "khi nào")
-            ):
-                resolved = f"{clean_core_prop} của {last_ent}{doc_clause}?"
+                    resolved = f"{clean_core_prop} của {last_ent}{doc_clause} như thế nào?"
+                rewritten = True
+                rewrite_mode = "property_followup"
+            elif has_full_question_form:
+                resolved = clean_follow_up
+                rewritten = False
+                rewrite_mode = "standalone_with_connector"
             else:
-                resolved = f"{clean_core_prop} của {last_ent}{doc_clause} như thế nào?"
-            rewritten = True
-            rewrite_mode = "property_followup"
-        else:
-            base = re.sub(r"\b202[0-9]\b", "", prev_user_q).strip()
-            base = re.sub(
-                r"\s*(?:như thế nào|thế nào|bao nhiêu|là gì|có không|\?)+\s*$",
-                "",
-                base,
-                flags=re.IGNORECASE,
-            ).strip()
-            resolved = f"{base} {clean_follow_up}".strip()
-            rewritten = True
-            rewrite_mode = "anaphora_substitution"
+                # Strip standalone year only, NEVER rip years embedded in doc numbers (e.g. "40/2026/TT-BGDĐT").
+                base = re.sub(r"(?<![/\-])\b202[0-9]\b(?![/\-])", "", prev_user_q).strip()
+                base = re.sub(
+                    r"\s*(?:như thế nào|thế nào|bao nhiêu|là gì|có không|\?)+\s*$",
+                    "",
+                    base,
+                    flags=re.IGNORECASE,
+                ).strip()
+                resolved = f"{base} {clean_follow_up}".strip()
+                if ctx.get("document") and ctx["document"].lower() not in resolved.lower():
+                    resolved = (
+                        f"{resolved[:-1].strip()} theo {ctx['document']}?"
+                        if resolved.endswith("?")
+                        else f"{resolved} theo {ctx['document']}"
+                    )
+                rewritten = True
+                rewrite_mode = "anaphora_substitution"
 
     # Safety check: ensure essential codes and zero-prefixed IDs from user inputs are preserved
     prev_user_codes = _CODE_RE.findall(prev_user_q)

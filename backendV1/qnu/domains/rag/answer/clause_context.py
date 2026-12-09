@@ -36,7 +36,20 @@ def _paragraph(row: IndexChunk) -> tuple[str, tuple, int] | None:
 
 
 def clause_groups(rows: list[IndexChunk], anchors: set[str]) -> Iterator[list[IndexChunk]]:
-    for start, lead in enumerate(rows):
+    if not anchors:
+        return
+    # A matching clause group has length <= len(_POINTS) + 1 and must contain an anchor,
+    # so only start indices within len(_POINTS) rows before an anchor can ever match.
+    max_span = len(_POINTS)
+    anchor_positions = [idx for idx, row in enumerate(rows) if row.id in anchors]
+    if not anchor_positions:
+        return
+    candidate_starts: set[int] = set()
+    for pos in anchor_positions:
+        lo = max(0, pos - max_span)
+        candidate_starts.update(range(lo, pos + 1))
+    for start in sorted(candidate_starts):
+        lead = rows[start]
         opening = _paragraph(lead)
         if opening is None or not _LEAD.fullmatch(opening[0]):
             continue

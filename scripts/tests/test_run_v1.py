@@ -309,6 +309,62 @@ class RunnerTests(unittest.TestCase):
             )
             stop.assert_called_once_with(children)
 
+    def test_frontend_exit_restarts_only_frontend_without_stopping_api_or_worker(self):
+        api = Mock()
+        api.poll.side_effect = [None, None, KeyboardInterrupt]
+        worker = Mock()
+        worker.poll.return_value = None
+        fe_crashed = Mock()
+        fe_crashed.poll.return_value = 3221226505
+        fe_restarted = Mock()
+        fe_restarted.poll.return_value = None
+        plan = [
+            (runner.ROOT, ["uvicorn", "qnu.main:app"]),
+            (runner.ROOT, ["arq", "qnu.workers.settings.WorkerSettings"]),
+            (runner.ROOT / "frontendV2", ["node", "vite.js", "--port", "3002", "--strictPort"]),
+        ]
+        stderr = io.StringIO()
+        with (
+            patch.object(
+                runner.subprocess,
+                "Popen",
+                side_effect=[api, worker, fe_crashed, fe_restarted],
+            ) as popen,
+            patch.object(runner.time, "sleep"),
+            patch.object(runner, "stop_services") as stop,
+            contextlib.redirect_stderr(stderr),
+        ):
+            self.assertEqual(runner.run_services(plan), 130)
+            self.assertEqual(popen.call_count, 4)
+            self.assertIn("restarting only frontend", stderr.getvalue())
+            stop.assert_called_once_with([api, worker, fe_restarted])
+
+    def test_worker_exit_restarts_only_worker_and_respects_budget(self):
+        api = Mock()
+        api.poll.return_value = None
+        worker_first = Mock()
+        worker_first.poll.return_value = 1
+        worker_second = Mock()
+        worker_second.poll.return_value = 1
+        plan = [
+            (runner.ROOT, ["uvicorn", "qnu.main:app"]),
+            (runner.ROOT, ["arq", "qnu.workers.settings.WorkerSettings"]),
+        ]
+        with (
+            patch.object(runner, "SUPERVISOR_MAX_RESTARTS", 1),
+            patch.object(
+                runner.subprocess,
+                "Popen",
+                side_effect=[api, worker_first, worker_second],
+            ) as popen,
+            patch.object(runner.time, "sleep"),
+            patch.object(runner, "stop_services") as stop,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(runner.run_services(plan), 1)
+            self.assertEqual(popen.call_count, 3)
+            stop.assert_called_once_with([api, worker_second])
+
     def test_ctrl_c_returns_130_and_stops_owned_children(self):
         child = Mock()
         child.poll.side_effect = KeyboardInterrupt

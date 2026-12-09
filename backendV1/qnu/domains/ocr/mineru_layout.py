@@ -25,6 +25,166 @@ def invalid() -> AppException:
     )
 
 
+def _norm_cloud_bbox(raw_bbox, width: float, height: float) -> list[float] | None:
+    if (
+        not isinstance(raw_bbox, list)
+        or len(raw_bbox) != 4
+        or not all(type(v) in (int, float) and math.isfinite(v) for v in raw_bbox)
+    ):
+        return None
+    x0 = max(0.0, min(1.0, float(raw_bbox[0]) / width))
+    y0 = max(0.0, min(1.0, float(raw_bbox[1]) / height))
+    x1 = max(0.0, min(1.0, float(raw_bbox[2]) / width))
+    y1 = max(0.0, min(1.0, float(raw_bbox[3]) / height))
+    if x1 <= x0:
+        if x0 >= 1.0:
+            return None
+        x1 = min(1.0, x0 + 1e-4)
+    if y1 <= y0:
+        if y0 >= 1.0:
+            return None
+        y1 = min(1.0, y0 + 1e-4)
+    return [x0, y0, x1, y1]
+
+
+def _cloud_lines_text(lines) -> str:
+    if not isinstance(lines, list):
+        return ""
+    out_lines: list[str] = []
+    for line in lines:
+        if not isinstance(line, dict):
+            continue
+        spans = line.get("spans")
+        if not isinstance(spans, list):
+            continue
+        parts = [
+            str(span.get("content", "")).strip()
+            for span in spans
+            if isinstance(span, dict) and str(span.get("content", "")).strip()
+        ]
+        if parts:
+            out_lines.append(" ".join(parts))
+    return "\n".join(out_lines)
+
+
+def _cloud_table_html(sub_block: dict) -> str:
+    lines = sub_block.get("lines")
+    if not isinstance(lines, list):
+        return ""
+    for line in lines:
+        if not isinstance(line, dict):
+            continue
+        for span in line.get("spans") or ():
+            if isinstance(span, dict):
+                html = span.get("html")
+                if isinstance(html, str) and html.strip():
+                    return html
+    return ""
+
+
+def _convert_cloud_block(block: dict, width: float, height: float, depth: int = 0) -> list[dict]:
+    if depth > 6 or not isinstance(block, dict):
+        return []
+    bbox = _norm_cloud_bbox(block.get("bbox"), width, height)
+    if bbox is None:
+        return []
+    btype = str(block.get("type") or "text")
+    if btype == "table":
+        parts: list[dict] = []
+        for sub in block.get("blocks") or ():
+            if not isinstance(sub, dict):
+                continue
+            sub_bbox = _norm_cloud_bbox(sub.get("bbox"), width, height) or bbox
+            sub_type = str(sub.get("type") or "")
+            if sub_type == "table_body":
+                html = _cloud_table_html(sub)
+                if html:
+                    parts.append({"type": "table_body", "bbox": sub_bbox, "content": html})
+            elif sub_type == "table_caption":
+                text = _cloud_lines_text(sub.get("lines"))
+                if text:
+                    parts.append({"type": "table_caption", "bbox": sub_bbox, "content": text})
+            elif sub_type == "table_footnote":
+                text = _cloud_lines_text(sub.get("lines"))
+                if text:
+                    parts.append({"type": "table_footnote", "bbox": sub_bbox, "content": text})
+        return [{"type": "table", "bbox": bbox, "content": parts}]
+    if btype == "image":
+        converted: list[dict] = [{"type": "image", "bbox": bbox, "content": ""}]
+        for sub in block.get("blocks") or ():
+            if not isinstance(sub, dict):
+                continue
+            sub_bbox = _norm_cloud_bbox(sub.get("bbox"), width, height) or bbox
+            sub_type = str(sub.get("type") or "")
+            text = _cloud_lines_text(sub.get("lines"))
+            if not text:
+                continue
+            if sub_type == "image_caption":
+                converted.append({"type": "caption", "bbox": sub_bbox, "content": text})
+            elif sub_type == "image_footnote":
+                converted.append({"type": "table_footnote", "bbox": sub_bbox, "content": text})
+        return converted
+    if btype == "list" and isinstance(block.get("blocks"), list) and block["blocks"]:
+        nested: list[dict] = []
+        for sub in block["blocks"]:
+            nested.extend(_convert_cloud_block(sub, width, height, depth + 1))
+        if nested:
+            return nested
+    mapped_type = {
+        "interline_equation": "equation",
+        "page_footnote": "table_footnote",
+        "footnote": "table_footnote",
+    }.get(btype, btype)
+    text = _cloud_lines_text(block.get("lines"))
+    return [{"type": mapped_type, "bbox": bbox, "content": text}]
+
+
+def _cloud_layout_pages(document: dict, expected_pages: int) -> dict[int, dict]:
+    pdf_info = document.get("pdf_info")
+    if not isinstance(pdf_info, list) or len(pdf_info) != expected_pages:
+        raise invalid()
+    result: dict[int, dict] = {}
+    for page in pdf_info:
+        if not isinstance(page, dict):
+            raise invalid()
+        index = page.get("page_idx")
+        if type(index) is not int or index + 1 in result or not 0 <= index < expected_pages:
+            raise invalid()
+        page_size = page.get("page_size")
+        if (
+            not isinstance(page_size, list)
+            or len(page_size) != 2
+            or not all(type(v) in (int, float) and math.isfinite(v) and v > 0 for v in page_size)
+        ):
+            raise invalid()
+        width, height = float(page_size[0]), float(page_size[1])
+        body_blocks = page.get("para_blocks")
+        if not isinstance(body_blocks, list):
+            body_blocks = page.get("preproc_blocks")
+        if not isinstance(body_blocks, list):
+            body_blocks = []
+        discarded = page.get("discarded_blocks")
+        if not isinstance(discarded, list):
+            discarded = []
+        raw_blocks = [*body_blocks, *discarded]
+        indexed_blocks = list(enumerate(raw_blocks))
+        indexed_blocks.sort(
+            key=lambda pair: (
+                0 if isinstance(pair[1], dict) and type(pair[1].get("index")) is int else 1,
+                pair[1].get("index", 0) if isinstance(pair[1], dict) else 0,
+                pair[0],
+            )
+        )
+        converted_blocks: list[dict] = []
+        for _, raw_block in indexed_blocks:
+            converted_blocks.extend(_convert_cloud_block(raw_block, width, height))
+        result[index + 1] = {
+            "format": VERSION,
+            "page": {"page_idx": index, "blocks": converted_blocks},
+        }
+    return result
+
+
 def archive_pages(payload: bytes, expected_pages: int) -> dict[int, dict]:
     """Never extract files on disk; reject traversal, links, duplicate names and bombs."""
     try:
@@ -48,21 +208,31 @@ def archive_pages(payload: bytes, expected_pages: int) -> dict[int, dict]:
                     raise invalid()
                 names.add(str(path))
             selected = [e for e in entries if PurePosixPath(e.filename).name == "middle_json.json"]
-            if len(selected) != 1 or selected[0].file_size > 20 * 1024 * 1024:
-                raise invalid()
-            document = json.loads(archive.read(selected[0]))
-            if not isinstance(document, dict) or document.get("is_full_document") is not True:
-                raise invalid()
-            pages = document.get("pages")
-            if not isinstance(pages, list) or len(pages) != expected_pages:
-                raise invalid()
-            result = {}
-            for page in pages:
-                index = page.get("page_idx")
-                if type(index) is not int or index + 1 in result or not 0 <= index < expected_pages:
+            if len(selected) == 1:
+                if selected[0].file_size > 20 * 1024 * 1024:
                     raise invalid()
-                result[index + 1] = {"format": VERSION, "page": page}
-            return result
+                document = json.loads(archive.read(selected[0]))
+                if not isinstance(document, dict) or document.get("is_full_document") is not True:
+                    raise invalid()
+                pages = document.get("pages")
+                if not isinstance(pages, list) or len(pages) != expected_pages:
+                    raise invalid()
+                result = {}
+                for page in pages:
+                    index = page.get("page_idx")
+                    if type(index) is not int or index + 1 in result or not 0 <= index < expected_pages:
+                        raise invalid()
+                    result[index + 1] = {"format": VERSION, "page": page}
+                return result
+            if len(selected) > 1:
+                raise invalid()
+            cloud_selected = [e for e in entries if PurePosixPath(e.filename).name == "layout.json"]
+            if len(cloud_selected) != 1 or cloud_selected[0].file_size > 20 * 1024 * 1024:
+                raise invalid()
+            document = json.loads(archive.read(cloud_selected[0]))
+            if not isinstance(document, dict):
+                raise invalid()
+            return _cloud_layout_pages(document, expected_pages)
     except (
         ValueError,
         TypeError,
@@ -100,7 +270,12 @@ class TableReader(HTMLParser):
             if not 1 <= self.spans[0] <= 2048 or not 1 <= self.spans[1] <= 64:
                 raise ValueError("invalid span")
             self.cell, self.header, self.parts = tag, tag == "th", []
-        if tag == "br" and self.cell:
+        if (
+            tag in {"br", "p", "div", "li"}
+            and self.cell
+            and self.parts
+            and not self.parts[-1].endswith("\n")
+        ):
             self.parts.append("\n")
 
     def handle_data(self, data):
@@ -108,6 +283,13 @@ class TableReader(HTMLParser):
             self.parts.append(data)
 
     def handle_endtag(self, tag):
+        if (
+            tag in {"p", "div", "li"}
+            and self.cell
+            and self.parts
+            and not self.parts[-1].endswith("\n")
+        ):
+            self.parts.append("\n")
         if tag in {"td", "th"}:
             if self.cell != tag:
                 raise ValueError("unbalanced cell")

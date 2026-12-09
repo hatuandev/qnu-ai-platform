@@ -6,6 +6,7 @@ import pytest
 
 from qnu.domains.ocr.review.context import contextual_suggestions
 from qnu.domains.ocr.review.schemas import TextUnit
+from qnu.platform.errors import AppException
 
 
 def unit(text, evidence_id="e1"):
@@ -46,6 +47,25 @@ def proposal(
             text[:anchor] + replacement + text[anchor + len(original) :] if after is None else after
         ),
     }
+
+
+@pytest.mark.parametrize("invalid", [{"context_before": ""}, {"reason": "x" * 1001}, None])
+def test_schema_invalid_item_is_isolated_from_a_verified_sibling(invalid):
+    text = "Quy chê"
+    valid = proposal(text, 4, 7, "chế")
+    item = {**valid, **invalid} if invalid is not None else 42
+    accepted, withheld, rejected = inspect(text, [item, valid])
+    assert [s.replacement for s in accepted] == ["chế"]
+    assert withheld == []
+    assert [(r.evidence_id, r.reason) for r in rejected] == [
+        ("e1" if invalid else None, "invalid_suggestion")
+    ]
+
+
+def test_invalid_batch_envelope_is_still_rejected():
+    with pytest.raises(AppException) as error:
+        contextual_suggestions('{"suggestions":{}}', {})
+    assert error.value.code == "ocr_spelling_invalid"
 
 
 def test_unique_literal_anchor_repairs_codepoint_offsets_without_rewriting_source():
@@ -151,3 +171,43 @@ def test_one_bad_proposal_never_discards_a_valid_sibling():
     assert [(item.start, item.end, item.replacement) for item in accepted] == [(0, 3, "tối")]
     assert not withheld
     assert [item.reason for item in rejected] == ["numeric_change"]
+
+
+def test_oversized_end_beyond_string_length_is_reanchored_strictly():
+    text = "QUYÊT ĐỊNH"
+    accepted, withheld, rejected = inspect(
+        text,
+        [proposal(text, 0, 11, "QUYẾT ĐỊNH", original="QUYÊT ĐỊNH", anchor=0)],
+    )
+    assert [(item.start, item.end) for item in accepted] == [(0, 10)]
+    assert not withheld and not rejected
+
+
+def test_empty_replacement_and_zero_span_do_not_poison_unit_as_invalid_suggestion():
+    text = "Quy chế |"
+    delete_attempt = {
+        "evidence_id": "e1",
+        "start": 8,
+        "end": 9,
+        "original": "|",
+        "replacement": "",
+        "reason": "Thừa ký tự rác OCR",
+        "context_before": "Quy chế |",
+        "context_after": "Quy chế ",
+    }
+    zero_span_attempt = {
+        "evidence_id": "e1",
+        "start": 0,
+        "end": 0,
+        "original": "",
+        "replacement": " ",
+        "reason": "Thiếu khoảng trắng",
+        "context_before": "Quy chế |",
+        "context_after": " Quy chế |",
+    }
+    accepted, withheld, rejected = inspect(text, [delete_attempt, zero_span_attempt])
+    assert not accepted and not withheld
+    assert [(item.evidence_id, item.reason) for item in rejected] == [
+        ("e1", "empty_replacement"),
+        ("e1", "invalid_span"),
+    ]

@@ -14,6 +14,8 @@ _AMENDMENT_INQUIRY_PATTERNS = [
     r"\bsửa\s*đổi\b",
     r"\bbổ\s*sung\b",
     r"\bthay\s*thế\b",
+    r"\bbãi\s*bỏ\b",
+    r"\bhủy\s*bỏ\b",
     r"\bhết\s*hiệu\s*lực\b",
     r"\bcòn\s*hiệu\s*lực\b",
     r"\btrước\s*đây\b",
@@ -59,7 +61,7 @@ def filter_by_scope_facets(sources: list[Any], requested_facets: dict[str, Any])
 
     filtered = []
     for s in sources:
-        structure = getattr(s, "structure", None) or (s.get("structure") if isinstance(s, dict) else {})
+        structure = (getattr(s, "structure", None) or (s.get("structure") if isinstance(s, dict) else None)) or {}
         facets = structure.get("scope_facets") or structure.get("attributes") or {}
         if match_scope_facets(facets, requested_facets):
             filtered.append(s)
@@ -91,7 +93,7 @@ def resolve_amendments(
 
     # First pass: map amends_ref and superseded_by_ref
     for s in sources:
-        structure = getattr(s, "structure", None) or (s.get("structure") if isinstance(s, dict) else {})
+        structure = (getattr(s, "structure", None) or (s.get("structure") if isinstance(s, dict) else None)) or {}
         lifecycle = structure.get("lifecycle") or {}
         amends_ref = lifecycle.get("amends_ref")
         status = lifecycle.get("status", "active")
@@ -131,7 +133,7 @@ def resolve_amendments(
     # Second pass: tag passages or annotate
     for s in sources:
         s_id = getattr(s, "evidence_id", None) or (s.get("evidence_id") if isinstance(s, dict) else None)
-        structure = getattr(s, "structure", None) or (s.get("structure") if isinstance(s, dict) else {})
+        structure = (getattr(s, "structure", None) or (s.get("structure") if isinstance(s, dict) else None)) or {}
         lifecycle = structure.get("lifecycle") or {}
         status = lifecycle.get("status", "active")
         effective_from = lifecycle.get("effective_from") or "quy định mới"
@@ -144,9 +146,10 @@ def resolve_amendments(
                 amender_id = getattr(amender, "evidence_id", None) or (
                     amender.get("evidence_id") if isinstance(amender, dict) else None
                 )
-                amender_struct = getattr(amender, "structure", None) or (
-                    amender.get("structure") if isinstance(amender, dict) else {}
-                )
+                amender_struct = (
+                    getattr(amender, "structure", None)
+                    or (amender.get("structure") if isinstance(amender, dict) else None)
+                ) or {}
                 amender_date = (amender_struct.get("lifecycle") or {}).get("effective_from")
 
             amender_id = amender_id or "văn bản sửa đổi"
@@ -171,18 +174,38 @@ def resolve_amendments(
     return sources, trace
 
 
+_AMENDMENT_NOTE_PREFIXES = (
+    "[LƯU Ý HIỆU LỰC:",
+    "[QUY ĐỊNH CŨ",
+    "[QUY ĐỊNH SỬA ĐỔI",
+)
+
+
+def _already_tagged(text: str) -> bool:
+    return text.startswith(_AMENDMENT_NOTE_PREFIXES)
+
+
 def _prefix_source_text(source: Any, note: str) -> None:
-    """Prepend an amendment warning note to all passages or raw text of a source."""
+    """Prepend an amendment warning note to passages (or fallback raw text) of a source."""
     if isinstance(source, dict):
         passages = source.get("source_passages") or []
+        tagged_any = False
         for p in passages:
-            if "text" in p and not p["text"].startswith("["):
+            if isinstance(p, dict) and isinstance(p.get("text"), str) and not _already_tagged(p["text"]):
                 p["text"] = f"{note}\n{p['text']}"
+                tagged_any = True
+        if not tagged_any and isinstance(source.get("text"), str) and not _already_tagged(source["text"]):
+            source["text"] = f"{note}\n{source['text']}"
     else:
-        passages = getattr(source, "source_passages", [])
+        passages = getattr(source, "source_passages", None) or []
+        tagged_any = False
         for p in passages:
-            if isinstance(p, dict) and "text" in p and not p["text"].startswith("["):
+            if isinstance(p, dict) and isinstance(p.get("text"), str) and not _already_tagged(p["text"]):
                 p["text"] = f"{note}\n{p['text']}"
+                tagged_any = True
+        raw_text = getattr(source, "text", None)
+        if not tagged_any and isinstance(raw_text, str) and not _already_tagged(raw_text):
+            source.text = f"{note}\n{raw_text}"
 
 
 # =========================================================================

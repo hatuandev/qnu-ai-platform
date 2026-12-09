@@ -121,7 +121,7 @@ def test_wrapped_list_cell_renders_both_proven_fragments_once():
     draft = parse_answer(selected("E2:r0:k1"), sources)
     draft.lookups.extend(parse_answer(selected("E1:r1:k1"), sources).lookups)
     result = materialize(draft, sources, cells)
-    assert [item.text for item in result.statements] == ["West — Options: (A, B)\n(C, D)"]
+    assert [item.text for item in result.statements] == ["West — Options: (A, B) (C, D)"]
     assert set(result.statements[0].evidence_ids) == {"E1", "E2"}
 
 
@@ -217,10 +217,15 @@ def test_forged_or_duplicate_selection_is_rejected():
     assert exc.value.validation_issues == [
         {"path": ["lookups", 0, "cell_id"], "type": "not_in_catalog"}
     ]
-    value = json.loads(selected("E1:r1:k1"))
-    value["lookups"] *= 2
+    from qnu.domains.rag.answer.schemas import CellSelection, ModelAnswer
+
+    dup_answer = ModelAnswer(
+        status="answered",
+        lookups=[CellSelection(cell_id="E1:r1:k1"), CellSelection(cell_id="E1:r1:k1")],
+        statements=[],
+    )
     report = {}
-    draft = materialize(parse_answer(json.dumps(value), [s]), [s], catalog([s]), report=report)
+    draft = materialize(dup_answer, [s], catalog([s]), report=report)
     assert len(draft.statements) == 1
     assert report["rejected_lookups"] == [{"path": ["lookups", 1, "cell_id"], "type": "duplicate"}]
 

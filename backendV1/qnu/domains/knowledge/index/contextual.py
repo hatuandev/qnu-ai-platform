@@ -9,6 +9,7 @@ import re
 from collections.abc import Callable
 from dataclasses import replace
 
+from qnu.domains.knowledge.document_identity import DocumentIdentity, extract_document_identity
 from qnu.domains.knowledge.index.abbreviations import parenthetical
 from qnu.domains.knowledge.index.chunking import Chunk
 from qnu.platform.errors import AppException
@@ -28,43 +29,164 @@ def glossary(content: dict, documents: list[dict]) -> list[dict]:
     return result
 
 
-def _prefix(chunk: Chunk, content: dict, definitions: list[dict]) -> str:
+def _prefix(
+    chunk: Chunk,
+    content: dict,
+    definitions: list[dict],
+    *,
+    doc_identity: DocumentIdentity | None = None,
+    include_heading_path: bool = True,
+    include_definitions: bool = True,
+    include_units: bool = True,
+) -> str:
     if chunk.kind == "row_card":
         # The card renderer already adds a source breadcrumb to the indexed text.
         return ""
     structure = chunk.structure or {}
     # Structured metadata stays per annotated unit; do not turn all values
     # in a table fragment into a claim about every row.
-    metadata = structure.get("retrieval_metadata", [])
+    metadata = structure.get("retrieval_metadata", []) if include_units else []
+    chunk_context = structure.get("context", {})
+    doc_number = chunk_context.get("document_number") or (
+        doc_identity.document_number if doc_identity else None
+    )
+    doc_kind = chunk_context.get("document_kind") or (
+        doc_identity.document_kind if doc_identity else None
+    )
+    heading_path = (
+        [
+            entry["text"]
+            for entry in chunk_context.get("heading_path") or ()
+            if isinstance(entry, dict) and entry.get("text")
+        ]
+        if include_heading_path
+        else []
+    )
     context = {
         "version": VERSION,
         "title": content.get("title", ""),
-        "heading": structure.get("context", {}).get("heading"),
+        **({"document_number": doc_number} if doc_number else {}),
+        **({"document_kind": doc_kind} if doc_kind else {}),
+        "heading": chunk_context.get("heading"),
+        **(
+            {"display_title": chunk_context["display_title"]}
+            if chunk_context.get("display_title")
+            else {}
+        ),
+        **({"heading_path": heading_path} if len(heading_path) > 1 else {}),
         "units": [{"target": a["target"], "values": a["values"]} for a in metadata],
-        "definitions": [
-            d
-            for d in definitions
-            if re.search(r"(?<!\w)" + re.escape(d["alias"]) + r"(?!\w)", chunk.text)
-        ],
+        "definitions": (
+            [
+                d
+                for d in definitions
+                if re.search(r"(?<!\w)" + re.escape(d["alias"]) + r"(?!\w)", chunk.text)
+            ]
+            if include_definitions
+            else []
+        ),
     }
     return json.dumps(context, ensure_ascii=False, separators=(",", ":")) + "\n"
 
 
-def contextual_size(content: dict, documents: list[dict]) -> Callable[[Chunk], int]:
+def _is_indivisible_table_fragment(chunk: Chunk) -> bool:
+    if chunk.kind != "table":
+        return False
+    structure = chunk.structure or {}
+    rows = structure.get("rows")
+    if not rows:
+        return True
+    row_indices = structure.get("row_indices")
+    if not isinstance(row_indices, list) or len(row_indices) != len(rows):
+        row_indices = list(range(len(rows)))
+    last_idx = row_indices[-1]
+    leaf_data_rows = 0
+    for idx, row in zip(row_indices, rows, strict=True):
+        if all(c.get("header") or not c.get("text") for c in row):
+            continue
+        is_covering_anchor = idx < last_idx and any(
+            (c.get("row_span") or 1) > 1 and idx + c["row_span"] > last_idx for c in row
+        )
+        if not is_covering_anchor:
+            leaf_data_rows += 1
+            if leaf_data_rows > 1:
+                return False
+    return True
+
+
+def _fit_prefix(
+    chunk: Chunk,
+    content: dict,
+    definitions: list[dict],
+    maximum: int | None,
+    *,
+    doc_identity: DocumentIdentity | None = None,
+) -> str:
+    prefix = _prefix(chunk, content, definitions, doc_identity=doc_identity)
+    if maximum is None or not prefix:
+        return prefix
+    chunk_bytes = len(chunk.text.encode("utf-8"))
+    if len(prefix.encode("utf-8")) + chunk_bytes <= maximum:
+        return prefix
+    if not _is_indivisible_table_fragment(chunk) or chunk_bytes > maximum:
+        return prefix
+    for opts in (
+        {"include_heading_path": False},
+        {"include_heading_path": False, "include_definitions": False},
+        {"include_heading_path": False, "include_definitions": False, "include_units": False},
+    ):
+        candidate = _prefix(chunk, content, definitions, doc_identity=doc_identity, **opts)
+        if len(candidate.encode("utf-8")) + chunk_bytes <= maximum:
+            return candidate
+    return ""
+
+
+def contextual_size(
+    content: dict,
+    documents: list[dict],
+    maximum: int | None = None,
+    *,
+    doc_identity: DocumentIdentity | None = None,
+) -> Callable[[Chunk], int]:
     """Measure the exact enrichment sent to embedding while grouping source units."""
     definitions = glossary(content, documents)
+    resolved_identity = (
+        doc_identity
+        if doc_identity is not None
+        else extract_document_identity([], content, documents)
+    )
 
     def measure(chunk: Chunk) -> int:
-        return len((_prefix(chunk, content, definitions) + chunk.text).encode("utf-8"))
+        return len(
+            (
+                _fit_prefix(
+                    chunk, content, definitions, maximum, doc_identity=resolved_identity
+                )
+                + chunk.text
+            ).encode("utf-8")
+        )
 
     return measure
 
 
-def enrich(chunks, content: dict, documents: list[dict], maximum: int):
+def enrich(
+    chunks,
+    content: dict,
+    documents: list[dict],
+    maximum: int,
+    *,
+    doc_identity: DocumentIdentity | None = None,
+):
     definitions = glossary(content, documents)
+    resolved_identity = (
+        doc_identity
+        if doc_identity is not None
+        else extract_document_identity([], content, documents)
+    )
     result = []
     for chunk in chunks:
-        prefix = _prefix(chunk, content, definitions)
+        prefix = _fit_prefix(
+            chunk, content, definitions, maximum, doc_identity=resolved_identity
+        )
         text = prefix + chunk.text
         if len(text.encode("utf-8")) > maximum:
             raise AppException(

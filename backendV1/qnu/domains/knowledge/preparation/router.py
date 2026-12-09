@@ -11,6 +11,8 @@ from qnu.api.dependencies import get_actor, get_db, get_job_queue
 from qnu.domains.identity.actor import AuthActor
 from qnu.domains.knowledge.preparation import service
 from qnu.domains.knowledge.preparation.schemas import (
+    PreparationBatchStatusRequest,
+    PreparationBatchStatusResponse,
     PreparationCreated,
     PreparationRequest,
     PreparationResponse,
@@ -22,6 +24,24 @@ router = APIRouter(
     prefix="/workspaces/{workspace_id}/collections/{collection_id}",
     tags=["Knowledge · Preparation"],
 )
+workspace_router = APIRouter(
+    prefix="/workspaces/{workspace_id}",
+    tags=["Knowledge · Preparation"],
+)
+
+
+@workspace_router.post(
+    "/preparation-intents/batch-status",
+    response_model=PreparationBatchStatusResponse,
+)
+async def preparation_batch_status(
+    workspace_id: str,
+    body: PreparationBatchStatusRequest,
+    db: AsyncSession = Depends(get_db),
+    actor: AuthActor = Depends(get_actor),
+) -> PreparationBatchStatusResponse:
+    items = await service.batch_status(db, actor, workspace_id, body.intent_ids)
+    return PreparationBatchStatusResponse(items=items)
 
 
 @router.post(

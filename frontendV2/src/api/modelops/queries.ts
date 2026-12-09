@@ -13,19 +13,26 @@ import {
   discoverProvider,
   getCatalog,
   getConnection,
+  getConnectionUsage,
   getModelDefaults,
+  getModelUsageSummary,
   getProviderReasoning,
+  getResiliencePolicy,
   listConnectionKeys,
   listConnectionModels,
   listConnections,
   listProviders,
   probeModel,
+  resetConnectionKeyCooldown,
+  runPlayground,
   syncConnectionCapacity,
   testConnection,
   updateConnection,
   updateModelDefaults,
   updateProviderCapacity,
+  updateProviderDisplayName,
   updateProviderReasoning,
+  updateResiliencePolicy,
 } from "./requests";
 import type {
   Capability,
@@ -35,7 +42,9 @@ import type {
   ConnectionUpdateInput,
   DefaultsUpdateRequest,
   KeyCreateRequest,
+  PlaygroundRequest,
   ReasoningPolicy,
+  ResiliencePolicy,
   TokenLimits,
 } from "./types";
 
@@ -47,7 +56,14 @@ export const modelopsKeys = {
     [...modelopsKeys.connection(id), "models"] as const,
   connectionKeys: (id: string) =>
     [...modelopsKeys.connection(id), "keys"] as const,
+  connectionUsage: (
+    id: string,
+    days: number | null,
+    scope: "connection" | "pool" = "connection",
+  ) => [...modelopsKeys.connection(id), "usage", days ?? "all", scope] as const,
   defaults: () => [...modelopsKeys.all, "defaults"] as const,
+  usageSummary: (days: number | null) =>
+    [...modelopsKeys.all, "usage-summary", days ?? "all"] as const,
   providers: () => [...modelopsKeys.all, "providers"] as const,
   reasoning: (providerId: string) =>
     [...modelopsKeys.all, "reasoning", providerId] as const,
@@ -92,6 +108,39 @@ export function useConnectionKeysQuery(connectionId: string, enabled = true) {
   });
 }
 
+export function useConnectionUsageQuery(
+  connectionId: string,
+  days: number | null = 1,
+  scope: "connection" | "pool" = "connection",
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: modelopsKeys.connectionUsage(connectionId, days, scope),
+    queryFn: ({ signal }) =>
+      getConnectionUsage(connectionId, days, scope, { signal }),
+    enabled: Boolean(connectionId) && enabled,
+    staleTime: 15 * 1000,
+  });
+}
+
+export function useResetConnectionKeyCooldownMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      connectionId,
+      keyId,
+    }: {
+      connectionId: string;
+      keyId?: string | null;
+    }) => resetConnectionKeyCooldown(connectionId, keyId),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({
+        queryKey: modelopsKeys.connections(),
+      });
+    },
+  });
+}
+
 export function useCreateConnectionMutation() {
   const queryClient = useQueryClient();
   return useMutation({
@@ -102,6 +151,9 @@ export function useCreateConnectionMutation() {
       });
       void queryClient.invalidateQueries({
         queryKey: [...modelopsKeys.all, "catalog"],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["v1", "publications"],
       });
       void queryClient.invalidateQueries({
         queryKey: modelopsKeys.providers(),
@@ -131,6 +183,9 @@ export function useUpdateConnectionMutation() {
         queryKey: [...modelopsKeys.all, "catalog"],
       });
       void queryClient.invalidateQueries({
+        queryKey: ["v1", "publications"],
+      });
+      void queryClient.invalidateQueries({
         queryKey: modelopsKeys.providers(),
       });
     },
@@ -147,6 +202,9 @@ export function useDeleteConnectionMutation() {
       });
       void queryClient.invalidateQueries({
         queryKey: [...modelopsKeys.all, "catalog"],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["v1", "publications"],
       });
       void queryClient.invalidateQueries({
         queryKey: modelopsKeys.providers(),
@@ -191,6 +249,9 @@ export function useAddModelMutation(connectionId: string) {
         queryKey: [...modelopsKeys.all, "catalog"],
       });
       void queryClient.invalidateQueries({
+        queryKey: ["v1", "publications"],
+      });
+      void queryClient.invalidateQueries({
         queryKey: modelopsKeys.providers(),
       });
     },
@@ -211,6 +272,9 @@ export function useDeleteModelMutation(connectionId: string) {
       });
       void queryClient.invalidateQueries({
         queryKey: [...modelopsKeys.all, "catalog"],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["v1", "publications"],
       });
       void queryClient.invalidateQueries({
         queryKey: modelopsKeys.providers(),
@@ -250,16 +314,49 @@ export function useUpdateModelCapacityMutation(connectionId: string) {
     mutationFn: ({
       providerId,
       tokenLimits,
+      embeddingDimension,
     }: {
       providerId: string;
-      tokenLimits: TokenLimits;
-    }) => updateProviderCapacity(providerId, tokenLimits),
+      tokenLimits?: TokenLimits;
+      embeddingDimension?: number;
+    }) =>
+      updateProviderCapacity(providerId, {
+        tokenLimits,
+        embeddingDimension,
+      }),
     onSuccess: () => {
       void queryClient.invalidateQueries({
         queryKey: modelopsKeys.connectionModels(connectionId),
       });
       void queryClient.invalidateQueries({
         queryKey: modelopsKeys.defaults(),
+      });
+    },
+  });
+}
+
+export function useUpdateModelDisplayNameMutation(connectionId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      providerId,
+      displayName,
+    }: {
+      providerId: string;
+      displayName: string | null;
+    }) => updateProviderDisplayName(providerId, displayName),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({
+        queryKey: modelopsKeys.connectionModels(connectionId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: modelopsKeys.providers(),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: [...modelopsKeys.all, "catalog"],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["v1", "publications"],
       });
     },
   });
@@ -345,6 +442,9 @@ export function useUpdateModelDefaultsMutation() {
       void queryClient.invalidateQueries({
         queryKey: [...modelopsKeys.all, "catalog"],
       });
+      void queryClient.invalidateQueries({
+        queryKey: ["v1", "publications"],
+      });
     },
   });
 }
@@ -388,5 +488,49 @@ export function useSetProviderReasoningMutation(
         queryKey: modelopsKeys.documentProcessing(),
       });
     },
+  });
+}
+
+export function usePlaygroundMutation() {
+  return useMutation({
+    retry: false,
+    mutationFn: ({
+      providerId,
+      body,
+    }: {
+      providerId: string;
+      body: PlaygroundRequest;
+    }) => runPlayground(providerId, body),
+  });
+}
+
+export function useResiliencePolicyQuery(providerId: string, enabled = true) {
+  return useQuery({
+    queryKey: [...modelopsKeys.all, "resilience", providerId] as const,
+    queryFn: ({ signal }) => getResiliencePolicy(providerId, { signal }),
+    enabled: Boolean(providerId) && enabled,
+    staleTime: 30 * 1000,
+  });
+}
+
+export function useUpdateResiliencePolicyMutation(providerId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (policy: ResiliencePolicy) =>
+      updateResiliencePolicy(providerId, policy),
+    onSuccess: (data) => {
+      queryClient.setQueryData(
+        [...modelopsKeys.all, "resilience", providerId],
+        data,
+      );
+    },
+  });
+}
+
+export function useModelUsageSummaryQuery(days: number | null) {
+  return useQuery({
+    queryKey: modelopsKeys.usageSummary(days),
+    queryFn: ({ signal }) => getModelUsageSummary(days, { signal }),
+    staleTime: 15_000,
   });
 }

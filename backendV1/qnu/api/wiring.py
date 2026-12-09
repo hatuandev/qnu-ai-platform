@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from qnu.adapters.providers.embedding import ModelOpsEmbeddingModel
 from qnu.adapters.providers.mineru import MineruOcrEngine
+from qnu.adapters.providers.mistral_ocr import MistralOcrEngine
 from qnu.adapters.providers.nemotron import NemotronOcrEngine
 from qnu.adapters.providers.openai_compatible import OpenAICompatibleChatModel
 from qnu.adapters.providers.reranker import ModelOpsReranker
@@ -48,12 +49,23 @@ def build_container(settings: Settings) -> Container:
         blob_store: BlobStore = S3BlobStore(settings)
     else:
         blob_store = LocalBlobStore(settings.LOCAL_STORAGE_PATH)
-    queue: JobQueue = ArqJobQueue(settings.REDIS_URL, settings.QUEUE_NAME)
+    queue: JobQueue = ArqJobQueue(
+        settings.REDIS_URL,
+        settings.QUEUE_NAME,
+        fast_queue_name=f"{settings.QUEUE_NAME}:fast",
+    )
     return Container(
         settings=settings,
         blob_store=blob_store,
         job_queue=queue,
-        ocr_engine=ManagedOcrEngine(NemotronOcrEngine(), document_adapter=MineruOcrEngine()),
+        ocr_engine=ManagedOcrEngine(
+            NemotronOcrEngine(),
+            document_adapter=MineruOcrEngine(),
+            document_adapters={
+                "mineru": MineruOcrEngine(),
+                "mistral": MistralOcrEngine(),
+            },
+        ),
         chat_model=ManagedChatModel(OpenAICompatibleChatModel()),
         embedding_model=ManagedEmbeddingModel(ModelOpsEmbeddingModel()),
         vector_store=QdrantVectorStore(settings.QDRANT_URL),
@@ -62,6 +74,10 @@ def build_container(settings: Settings) -> Container:
 
 
 async def close_container(container: Container) -> None:
+    adapter = getattr(container.chat_model, "adapter", container.chat_model)
+    chat_close = getattr(adapter, "close", None)
+    if chat_close is not None:
+        await chat_close()
     close = getattr(container.blob_store, "close", None)
     if close is not None:
         await close()

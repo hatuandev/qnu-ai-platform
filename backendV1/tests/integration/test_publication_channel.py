@@ -130,6 +130,19 @@ def seed_session(client, session_id, publication_id, turns):
     client.portal.call(run)
 
 
+def age_session(client, session_id):
+    from qnu.platform.cache import get_json, get_redis, namespaced
+
+    async def run():
+        key = f"pubchat:session:{session_id}"
+        stored = await get_json(key)
+        stored["created_at"] = int(stored["created_at"]) - 2
+        await get_redis().set(namespaced(key), json.dumps(stored), keepttl=True)
+        return stored["created_at"]
+
+    return client.portal.call(run)
+
+
 def seed_budget(client, publication_id, tokens):
     from qnu.domains.publications.public_service import _day_key
     from qnu.platform.cache import get_redis, namespaced
@@ -232,6 +245,7 @@ def test_public_budget_counts_each_modelops_stage_and_refunds_denied_turn(client
         client, workspace["id"], assistant["id"], daily_token_budget=1000
     )
     session = client.post(f"{PUB}/kenh-thu-nghiem/sessions").json()["session_id"]
+    created_at = age_session(client, session)
     calls = []
 
     async def ready(*args):
@@ -282,7 +296,11 @@ def test_public_budget_counts_each_modelops_stage_and_refunds_denied_turn(client
 
         return await get_json(f"pubchat:session:{session}")
 
-    assert client.portal.call(cached_session) == {"publication_id": publication, "turns": 1}
+    assert client.portal.call(cached_session) == {
+        "publication_id": publication,
+        "turns": 1,
+        "created_at": created_at,
+    }
 
 
 def test_daily_budget_reservation_is_atomic_across_sessions(client):
@@ -491,6 +509,7 @@ def test_turn_guards_and_unlimited_budget(client):
     assert limited.json()["code"] == "public_chat_session_limit"
 
     capped_session = client.post(f"{PUB}/kenh-co-han/sessions").json()
+    age_session(client, capped_session["session_id"])
     seed_budget(client, capped_pub, tokens=5000)
     exhausted = client.post(
         f"{PUB}/kenh-co-han/turns",
@@ -500,6 +519,7 @@ def test_turn_guards_and_unlimited_budget(client):
     assert exhausted.json()["code"] == "public_chat_budget_exhausted"
 
     open_session = client.post(f"{PUB}/kenh-mo/sessions").json()
+    age_session(client, open_session["session_id"])
     seed_budget(client, open_pub, tokens=10_000_000)
     past_the_cap = client.post(
         f"{PUB}/kenh-mo/turns",
@@ -594,6 +614,8 @@ def test_ready_assistant_can_enable_and_serve(client, monkeypatch):
 
     session = client.post(f"{PUB}/tuyen-sinh-2026/sessions")
     assert session.status_code == 201, session.text
+    session_id = session.json()["session_id"]
+    age_session(client, session_id)
 
     calls = 0
 
@@ -624,7 +646,7 @@ def test_ready_assistant_can_enable_and_serve(client, monkeypatch):
     paused = client.put(update_url, json={**update, "is_active": False})
     assert paused.status_code == 200, paused.text
 
-    body = {"session_id": session.json()["session_id"], "question": "Chỉ tiêu tuyển sinh?"}
+    body = {"session_id": session_id, "question": "Chỉ tiêu tuyển sinh?"}
     rejected = client.post(f"{PUB}/tuyen-sinh-2026/turns", json=body)
     assert rejected.status_code == 409, rejected.text
     assert rejected.json()["code"] == "public_chatbot_unavailable"

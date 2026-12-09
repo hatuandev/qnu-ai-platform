@@ -7,6 +7,8 @@ export const lifecyclePaths = {
     `/workspaces/${workspaceId}/lifecycle/actions/${id}`,
   resources: (workspaceId: string) =>
     `/workspaces/${workspaceId}/lifecycle/resources`,
+  deletions: (workspaceId: string) =>
+    `/workspaces/${encodeURIComponent(workspaceId)}/lifecycle/deletions`,
   sourceDeletions: (workspaceId: string) =>
     `/workspaces/${encodeURIComponent(workspaceId)}/lifecycle/source-deletions`,
   legacyDeletedSources: (workspaceId: string) =>

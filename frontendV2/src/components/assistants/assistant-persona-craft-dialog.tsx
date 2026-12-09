@@ -61,7 +61,6 @@ export function AssistantPersonaCraftDialog({
   const [applyName, setApplyName] = useState(true);
   const [applyDescription, setApplyDescription] = useState(true);
   const [applyPersona, setApplyPersona] = useState(true);
-  const [applyPrompts, setApplyPrompts] = useState(true);
 
   const craftMutation = useCraftPersonaMutation(workspaceId);
 
@@ -92,13 +91,19 @@ export function AssistantPersonaCraftDialog({
         provider_id: providerId || null,
       });
       setResult(response);
-      setApplyName(!currentName || currentName === "Trợ lý mới" || currentName.trim() === "");
+      setApplyName(
+        !currentName ||
+          currentName === "Trợ lý mới" ||
+          currentName.trim() === "",
+      );
       setApplyDescription(true);
       setApplyPersona(true);
-      setApplyPrompts(true);
     } catch (err) {
       if (err instanceof ApiProblemError) {
-        if (err.status === 405 || err.problem?.detail === "Method Not Allowed") {
+        if (
+          err.status === 405 ||
+          err.problem?.detail === "Method Not Allowed"
+        ) {
           setError(
             "Đường dẫn soạn thảo chưa được máy chủ nạp hoặc phiên bản backend chưa đồng bộ. Vui lòng làm mới trang (F5) hoặc khởi động lại backend.",
           );
@@ -120,9 +125,6 @@ export function AssistantPersonaCraftDialog({
       ...(applyName ? { name: result.name } : {}),
       ...(applyDescription ? { description: result.description } : {}),
       ...(applyPersona ? { persona: result.persona } : {}),
-      ...(applyPrompts && result.suggested_prompts?.length
-        ? { suggestedPrompts: result.suggested_prompts }
-        : {}),
     });
 
     toast.success("Đã áp dụng cấu hình và Persona từ AI!");
@@ -147,7 +149,8 @@ export function AssistantPersonaCraftDialog({
                 Soạn cấu hình Trợ lý bằng AI
               </DialogTitle>
               <DialogDescription className="text-xs text-muted-foreground mt-0.5">
-                Nhập chủ đề hoặc mục đích hoạt động. AI sẽ tự động định hình trọn bộ Tên, Mô tả, Persona chuẩn mực và Câu hỏi gợi ý.
+                Nhập chủ đề hoặc mục đích hoạt động. AI sẽ tự động định hình
+                trọn bộ Tên, Mô tả, Persona chuẩn mực và Câu hỏi gợi ý.
               </DialogDescription>
             </div>
           </div>
@@ -177,13 +180,14 @@ export function AssistantPersonaCraftDialog({
                   autoFocus
                 />
                 <FieldDescription>
-                  Ghi rõ lĩnh vực, phạm vi giải đáp và dịch vụ nhà trường cần hỗ trợ.
+                  Ghi rõ lĩnh vực, phạm vi giải đáp và dịch vụ nhà trường cần hỗ
+                  trợ.
                 </FieldDescription>
               </Field>
 
               {/* Topic Preset Chips */}
               <div className="space-y-1.5">
-                <span className="text-[11px] font-medium text-muted-foreground">
+                <span className="text-xs font-medium text-muted-foreground">
                   Chủ đề gợi ý nhanh:
                 </span>
                 <div className="flex flex-wrap gap-1.5">
@@ -191,7 +195,7 @@ export function AssistantPersonaCraftDialog({
                     <Badge
                       key={preset}
                       variant="outline"
-                      className="cursor-pointer hover:bg-accent hover:text-accent-foreground text-[11px] py-1 px-2.5 font-normal transition-colors"
+                      className="cursor-pointer hover:bg-accent hover:text-accent-foreground text-xs py-1 px-2.5 font-normal transition-colors"
                       onClick={() => setTopic(preset)}
                     >
                       + {preset}
@@ -234,10 +238,13 @@ export function AssistantPersonaCraftDialog({
             <div className="space-y-4">
               <div className="flex items-center justify-between pb-2 border-b border-border/40">
                 <div className="flex items-center gap-2">
-                  <Badge variant="default" className="gap-1 text-[11px] bg-primary/90">
+                  <Badge
+                    variant="default"
+                    className="gap-1 text-xs bg-primary/90"
+                  >
                     <Check className="size-3" /> AI đã soạn thảo hoàn tất
                   </Badge>
-                  <span className="text-[11px] text-muted-foreground">
+                  <span className="text-xs text-muted-foreground">
                     Chọn các thông tin bạn muốn áp dụng vào Trợ lý:
                   </span>
                 </div>
@@ -311,41 +318,11 @@ export function AssistantPersonaCraftDialog({
                     >
                       Chỉ dẫn Persona (Định danh, Xưng hô & Quy tắc an toàn)
                     </label>
-                    <div className="max-h-36 overflow-y-auto rounded border border-border/40 bg-background/80 p-2 text-[11px] leading-relaxed whitespace-pre-line text-foreground/90 font-mono">
+                    <div className="max-h-36 overflow-y-auto rounded border border-border/40 bg-background/80 p-2 text-xs leading-relaxed whitespace-pre-line text-foreground/90 font-mono">
                       {result.persona}
                     </div>
                   </div>
                 </div>
-
-                {/* Suggested Prompts */}
-                {result.suggested_prompts?.length > 0 && (
-                  <div className="flex items-start gap-2.5 rounded-lg border border-border/60 bg-muted/20 p-3">
-                    <Checkbox
-                      id="apply-prompts"
-                      checked={applyPrompts}
-                      onCheckedChange={(c) => setApplyPrompts(Boolean(c))}
-                      className="mt-0.5"
-                    />
-                    <div className="flex-1 space-y-1.5">
-                      <label
-                        htmlFor="apply-prompts"
-                        className="text-xs font-semibold cursor-pointer select-none"
-                      >
-                        Câu hỏi gợi ý mở đầu ({result.suggested_prompts.length} câu)
-                      </label>
-                      <div className="grid gap-1.5 sm:grid-cols-2">
-                        {result.suggested_prompts.map((prompt, idx) => (
-                          <div
-                            key={idx}
-                            className="rounded border border-border/40 bg-background/80 px-2 py-1.5 text-[11px] text-muted-foreground"
-                          >
-                            &ldquo;{prompt}&rdquo;
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-                )}
               </div>
             </div>
           )}
@@ -397,7 +374,7 @@ export function AssistantPersonaCraftDialog({
                 type="button"
                 size="sm"
                 onClick={handleApply}
-                disabled={!applyName && !applyDescription && !applyPersona && !applyPrompts}
+                disabled={!applyName && !applyDescription && !applyPersona}
                 className="gap-1.5"
               >
                 <Check className="size-3.5" />

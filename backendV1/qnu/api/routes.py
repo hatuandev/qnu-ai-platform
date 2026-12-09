@@ -19,7 +19,12 @@ from qnu.domains.knowledge.compilation.workflow.router import router as compilat
 from qnu.domains.knowledge.folders.router import router as knowledge_folders_router
 from qnu.domains.knowledge.inbox.router import router as knowledge_inbox_router
 from qnu.domains.knowledge.index.router import router as indexing_router
-from qnu.domains.knowledge.preparation.router import router as preparation_router
+from qnu.domains.knowledge.preparation.router import (
+    router as preparation_router,
+)
+from qnu.domains.knowledge.preparation.router import (
+    workspace_router as preparation_workspace_router,
+)
 from qnu.domains.knowledge.publication.router import router as publication_router
 from qnu.domains.knowledge.review.router import router as knowledge_review_router
 from qnu.domains.knowledge.sources.router import router as knowledge_sources_router
@@ -34,6 +39,8 @@ from qnu.domains.ocr.review.router import router as ocr_review_router
 from qnu.domains.ocr.router import router as ocr_processing_router
 from qnu.domains.operations.router import (
     router as operations_router,
+)
+from qnu.domains.operations.router import (
     system_router as system_operations_router,
 )
 from qnu.domains.publications.public_router import router as public_chatbots_router
@@ -57,6 +64,7 @@ def register_routes(app: FastAPI, settings: Settings) -> None:
     app.include_router(knowledge_folders_router, prefix=settings.API_PREFIX)
     app.include_router(knowledge_sources_router, prefix=settings.API_PREFIX)
     app.include_router(preparation_router, prefix=settings.API_PREFIX)
+    app.include_router(preparation_workspace_router, prefix=settings.API_PREFIX)
     app.include_router(ocr_processing_router, prefix=settings.API_PREFIX)
     app.include_router(ocr_review_router, prefix=settings.API_PREFIX)
     app.include_router(spelling_defaults_router, prefix=settings.API_PREFIX)

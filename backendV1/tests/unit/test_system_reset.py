@@ -13,6 +13,7 @@ from qnu.domains.operations.reset import (
     delete_qdrant_collections,
     perform_system_reset_and_seed,
     purge_storage_objects,
+    seed_modelops_defaults,
 )
 from qnu.domains.operations.schemas import SystemResetRequest, SystemResetResponse
 from qnu.platform.config import Settings
@@ -222,3 +223,71 @@ async def test_key_service_add_key_handles_provider_without_parent_id():
         assert key.model_ids is None
 
 
+
+
+@pytest.mark.asyncio
+async def test_seed_modelops_defaults_creates_four_separated_connections():
+    actor = AuthActor(
+        actor_id="usr_admin",
+        username="admin",
+        roles=["AI.Admin"],
+        permissions=["ai.access.admin"],
+    )
+    db = AsyncMock()
+    created_conns = []
+    created_keys = []
+
+    async def fake_save_connection(_db, _actor, payload):
+        cid = f"conn_{payload.capabilities[0]}"
+        created_conns.append(payload)
+        return MagicMock(id=cid, name=payload.name, capabilities=payload.capabilities)
+
+    async def fake_get_connection(_db, cid):
+        return MagicMock(id=cid)
+
+    async def fake_add_key(_db, _parent, payload, _actor):
+        created_keys.append(payload)
+        return MagicMock(id="key_1")
+
+    async def fake_add_model(_db, _actor, _cid, payload):
+        return MagicMock(
+            id=f"prv_{payload.capabilities[0]}",
+            model_name=payload.model_name,
+            capabilities=payload.capabilities,
+            extra_config={},
+        )
+
+    with (
+        patch("qnu.domains.operations.reset._load_qnu_api_key", return_value="test-qnu-secret-key"),
+        patch(
+            "qnu.domains.operations.reset.conn_service.save_connection",
+            side_effect=fake_save_connection,
+        ),
+        patch(
+            "qnu.domains.operations.reset.conn_service.get_connection",
+            side_effect=fake_get_connection,
+        ),
+        patch("qnu.domains.operations.reset.key_service.add_key", side_effect=fake_add_key),
+        patch("qnu.domains.operations.reset.conn_service.add_model", side_effect=fake_add_model),
+        patch("qnu.domains.operations.reset.provider_service.set_reasoning", new_callable=AsyncMock),
+        patch("qnu.domains.operations.reset.save_policy", new_callable=AsyncMock),
+        patch("qnu.domains.operations.reset.catalog_service.update_defaults", new_callable=AsyncMock) as mock_defaults,
+    ):
+        defaults = await seed_modelops_defaults(db, actor)
+
+    assert [c.name for c in created_conns] == [
+        "QNU AI Chat (LLM)",
+        "QNU Embedding (BGE-M3)",
+        "QNU Reranker (BGE-Reranker)",
+        "QNU MinerU OCR",
+    ]
+    assert [c.capabilities for c in created_conns] == [["chat"], ["embedding"], ["rerank"], ["ocr"]]
+    assert all(k.priority == 1 for k in created_keys)
+    assert all("9router" not in c.name.lower() for c in created_conns)
+    assert defaults == {
+        "chat_provider_id": "prv_chat",
+        "embedding_provider_id": "prv_embedding",
+        "rerank_provider_id": "prv_rerank",
+        "ocr_provider_id": "prv_ocr",
+    }
+    mock_defaults.assert_awaited_once()

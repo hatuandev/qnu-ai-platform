@@ -23,6 +23,7 @@ from qnu.ports.blob_store import BlobStore
 from qnu.ports.vector_store import VectorStore
 
 UNAVAILABLE_REASONS = {
+    "collection_not_found": "Kho tri thức của hội thoại đã bị xóa.",
     "resource_unavailable": "Nguồn của câu trả lời đã bị lưu trữ hoặc xóa.",
     "answer_evidence_changed": "Bằng chứng nguồn hoặc phiên bản xuất bản đã thay đổi.",
     "index_outdated": "Chỉ mục đã thay đổi so với lúc trả lời.",
@@ -107,6 +108,7 @@ async def readable(
             )
         except AppException as exc:
             if exc.code in {
+                "collection_not_found",
                 "resource_unavailable",
                 "answer_evidence_changed",
                 "index_outdated",

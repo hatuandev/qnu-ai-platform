@@ -7,6 +7,8 @@ import type {
 } from "../api/knowledge/types";
 import {
   buildCitationMap,
+  canFetchCompilationRun,
+  createUniqueKeyTracker,
   findViewedDerivation,
   parseCitationLocation,
   resolveStudioAction,
@@ -288,4 +290,83 @@ test("a newly edited run never inherits the old serving derivation", () => {
   assert.equal(result.primaryAction, "approve");
   assert.equal(result.displayStatus.label, "Bản nháp");
   assert.equal(result.displayStatus.isReadyForAssistant, false);
+});
+
+test("canFetchCompilationRun blocks incomplete, preparing, or un-settled intent runs", () => {
+  assert.equal(
+    canFetchCompilationRun({
+      compilationRunId: null,
+      activeRunIdOverride: null,
+      isPreparing: false,
+      hasActiveIntent: false,
+      intentLoaded: true,
+      intentCompilationRunId: null,
+      currentDerivationStatus: null,
+    }),
+    false,
+  );
+  // While active intent is loading and summary still says compiling, do not hit derivations[0]
+  assert.equal(
+    canFetchCompilationRun({
+      compilationRunId: "cmp_new",
+      activeRunIdOverride: null,
+      isPreparing: true,
+      hasActiveIntent: true,
+      intentLoaded: false,
+      intentCompilationRunId: undefined,
+      currentDerivationStatus: "running",
+    }),
+    false,
+  );
+  // Incomplete derivation status blocks draft/edit-context 409 even if isPreparing lagged
+  assert.equal(
+    canFetchCompilationRun({
+      compilationRunId: "cmp_new",
+      activeRunIdOverride: null,
+      isPreparing: false,
+      hasActiveIntent: false,
+      intentLoaded: true,
+      intentCompilationRunId: null,
+      currentDerivationStatus: "queued",
+    }),
+    false,
+  );
+  // Explicit completed history selection remains viewable during background prep
+  assert.equal(
+    canFetchCompilationRun({
+      compilationRunId: "cmp_old",
+      activeRunIdOverride: "cmp_old",
+      isPreparing: true,
+      hasActiveIntent: true,
+      intentLoaded: true,
+      intentCompilationRunId: "cmp_new",
+      currentDerivationStatus: "completed",
+    }),
+    true,
+  );
+  // Completed ready run fetches normally
+  assert.equal(
+    canFetchCompilationRun({
+      compilationRunId: "cmp_done",
+      activeRunIdOverride: null,
+      isPreparing: false,
+      hasActiveIntent: true,
+      intentLoaded: true,
+      intentCompilationRunId: "cmp_done",
+      currentDerivationStatus: "completed",
+    }),
+    true,
+  );
+});
+
+test("createUniqueKeyTracker guarantees distinct keys for duplicate headings and fallback strings", () => {
+  const nextKey = createUniqueKeyTracker();
+  const keys = [
+    nextKey("Giới hạn dữ liệu trích xuất"),
+    nextKey("Giới hạn dữ liệu trích xuất"),
+    nextKey("CÁC NGÀNH TUYỂN SINH 2026"),
+    nextKey("Giới hạn dữ liệu trích xuất"),
+    nextKey("Giới hạn dữ liệu trích xuất::2"),
+  ];
+  assert.equal(new Set(keys).size, keys.length);
 });

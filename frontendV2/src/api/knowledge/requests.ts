@@ -195,12 +195,33 @@ export async function listSources(
   );
 }
 
+export async function listAllSources(
+  workspaceId: string,
+  collectionId: string,
+  scope: Pick<SourceListParams, "folderId" | "allFolders">,
+  options?: { signal?: AbortSignal },
+) {
+  const items = new Map<string, SourceResponse>();
+  const pageSize = 100;
+  for (let page = 1; ; page++) {
+    const result = await listSources(
+      workspaceId,
+      collectionId,
+      { ...scope, page, pageSize },
+      options,
+    );
+    for (const item of result.items) items.set(item.id, item);
+    if (!result.items.length || page * pageSize >= result.meta.total) break;
+  }
+  return [...items.values()];
+}
+
 export async function uploadSource(
   workspaceId: string,
   collectionId: string,
   formData: FormData,
   idempotencyKey?: string,
-  options?: { signal?: AbortSignal },
+  options?: { signal?: AbortSignal; timeoutMs?: number },
 ): Promise<SourceUploadResponse> {
   return v1Client.upload<SourceUploadResponse>(
     knowledgePaths.sources(workspaceId, collectionId),
@@ -208,6 +229,7 @@ export async function uploadSource(
     {
       idempotencyKey,
       signal: options?.signal,
+      timeoutMs: options?.timeoutMs ?? 180_000,
     },
   );
 }
@@ -216,11 +238,16 @@ export async function getSource(
   workspaceId: string,
   collectionId: string,
   sourceId: string,
-  options?: { signal?: AbortSignal },
+  options?: { signal?: AbortSignal; includeReview?: boolean },
 ): Promise<SourceResponse> {
   return v1Client.get<SourceResponse>(
     knowledgePaths.source(workspaceId, collectionId, sourceId),
-    options,
+    {
+      signal: options?.signal,
+      searchParams: options?.includeReview
+        ? { include_review: true }
+        : undefined,
+    },
   );
 }
 

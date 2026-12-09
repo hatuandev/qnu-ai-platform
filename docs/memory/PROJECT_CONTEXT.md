@@ -7,6 +7,22 @@
 
 ## 1. Thông Tin Phiên Gần Nhất
 
+- **2026-11-29 — Context1030 — Đối chiếu vùng ảnh gốc khi soát chính tả.** Lượt soát nền cuối có thể đọc lại tối đa 6 vùng OCR nghi ngờ bằng OCR thứ hai đã được cấu hình qua ModelOps. Một lượt chat chỉ chọn từ các phương án bám ảnh và giữ bước duyệt của người dùng. Qwen v8 đã đo trên 30 vùng có đối chiếu thủ công. MinerU đọc lại 12 vùng mà không tạo phương án đủ căn cứ, nên tính năng mặc định chưa kích hoạt khi thiếu OCR thứ hai. [Nhật ký](../nhat_ky/2026-11-29_phien_1030_doc_lai_vung_anh_ocr.md) · [Snapshot](./snapshots/2026-11-29_session_1030.md)
+- **2026-11-29 — Context1029 — Giảm mục cần đối chiếu sau OCR.** Backend sửa cặp câu trích bị lặp hoặc đảo khi có thể chứng minh từ đúng vị trí nguồn. Prompt v8 yêu cầu giữ danh hiệu và xếp loại. Đọc lại kết quả đã lưu của Quyết định 2402 chuyển được 19 đề xuất ở lượt hai sang Chờ duyệt. [Nhật ký](../nhat_ky/2026-11-29_phien_1029_giam_can_do_sau_ocr.md) · [Snapshot](./snapshots/2026-11-29_session_1029.md)
+
+- **2026-11-29 — Context1028 — Soát chính tả văn bản đại học.** Danh mục gửi theo nhóm đoạn có giới hạn. Backend bảo vệ mã, số hiệu, định dạng số và thuật ngữ đã lưu, đồng thời yêu cầu đối chiếu bản gốc với nghi vấn về tên riêng. [Nhật ký](../nhat_ky/2026-11-29_phien_1028_soat_chinh_ta_van_ban_dai_hoc.md) · [Snapshot](./snapshots/2026-11-29_session_1028.md)
+
+- **2026-11-29 — Context1027 — Trạng thái soát chính tả và duyệt hàng loạt.** Danh sách kho hiển thị trạng thái soát của bản nguồn hiện hành, hỗ trợ chọn nhiều nguồn và dùng luồng duyệt hiện có cho từng bản. [Nhật ký](../nhat_ky/2026-11-29_phien_1027_trang_thai_soat_va_duyet_hang_loat.md) · [Snapshot](./snapshots/2026-11-29_session_1027.md)
+
+- **2026-11-28 — Context1026 — Ổn định OCR và soát chính tả khi tải nhiều tệp.** OCR thử lại ảnh nhúng của trang scan còn thiếu chữ và ghi cảnh báo theo trang nếu vẫn chưa đọc được. Soát chính tả loại riêng gợi ý sai cấu trúc và giữ đúng số đoạn đã kiểm tra. [Nhật ký](../nhat_ky/2026-11-28_phien_1026_ocr_upload_va_soat_chinh_ta.md) · [Snapshot](./snapshots/2026-11-28_session_1026.md)
+- **2026-11-27 — Context1025 — Đồng bộ lưới nhà cung cấp tích hợp sẵn.** Lưới dùng bốn cột trên desktop theo trang Nhà cung cấp, hai cột trên tablet và một cột trên điện thoại. [Nhật ký](../nhat_ky/2026-11-27_phien_1025_luoi_modelops.md) · [Snapshot](./snapshots/2026-11-27_session_1025.md)
+
+- **2026-11-27 — Context1024 — Đồng bộ thẻ Embedding, Reranker và OCR.** Ba trang dùng chung bố cục thẻ gọn của Nhà cung cấp. Tên dài có thể xuống hai dòng. Đã kiểm tra trên desktop và mobile. [Nhật ký](../nhat_ky/2026-11-27_phien_1024_the_modelops.md) · [Snapshot](./snapshots/2026-11-27_session_1024.md)
+
+- **2026-11-27 — Context1023 — Thu gọn thẻ nhà cung cấp hội thoại.** Thẻ kết nối tự thêm dùng bố cục hai dòng như nhóm tích hợp sẵn và giữ công tắc, menu cùng đường dẫn chi tiết. Kiểm tra bố cục tại 390, 1280 và 1536 px. [Nhật ký](../nhat_ky/2026-11-27_phien_1023_the_nha_cung_cap_hoi_thoai.md) · [Snapshot](./snapshots/2026-11-27_session_1023.md)
+
+- **2026-11-24 — Context1022 — Chặn bản sao hỏng, chọn đúng model chat công khai và giữ văn bản khi xuất Excel.** API kiểm tra `.dump` bằng PostgreSQL 16. Kênh công khai đọc mặc định ModelOps và chỉ gửi model cụ thể khi khách chọn. Tệp XLSX lưu nội dung bản nháp dưới dạng văn bản. 67 unit trọng tâm và 12 ca tích hợp chatbot công khai đạt. [Nhật ký](../nhat_ky/2026-11-24_phien_1022_sao_luu_chat_cong_khai_xlsx.md) · [Snapshot](./snapshots/2026-11-24_session_1022.md)
+
 - **2026-11-22 — Context1021 — Kiểm chứng nội dung row card trong chỉ mục có ngữ cảnh.** Sau khi tạo row card, áp dụng lưu bản văn và hash cho cả tập chunk khi bật `contextual_search`. Nội dung tìm kiếm, dẫn chứng theo ô và dung lượng thẻ giữ nguyên. 81 unit và 4 tích hợp đạt. [Nhật ký](../nhat_ky/2026-11-22_phien_1021_search_context_row_card.md) · [Snapshot](./snapshots/2026-11-22_session_1021.md)
 
 - **2026-11-22 — Context1020 — Giữ cây đề mục và bóc tách PowerPoint.** Chunk giữ `heading_path` có cấp và mã dẫn chứng, `source_scope` cho sheet/slide. Native Word v2 giữ cấp Docling. API nhận PPTX và worker đọc chữ, bảng, notes trực tiếp, giữ vị trí nguồn. 363 unit đạt. [Nhật ký](../nhat_ky/2026-11-22_phien_1020_cay_de_muc_va_pptx.md) · [Snapshot](./snapshots/2026-11-22_session_1020.md)

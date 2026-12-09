@@ -7,7 +7,6 @@ import { compilationPaths } from "./endpoints";
 import type {
   CompilationCreatedResponse,
   CompilationDraftResponse,
-  CompilationProgressSummaryResponse,
   EditCommitRequest,
   EditContextResponse,
   EditPreviewRequest,
@@ -85,17 +84,5 @@ export async function commitEdits(
       idempotencyKey,
       signal: options?.signal,
     },
-  );
-}
-
-export function getCompilationProgressSummary(
-  workspaceId: string,
-  collectionId: string,
-  runId: string,
-  options?: { signal?: AbortSignal },
-) {
-  return v1Client.get<CompilationProgressSummaryResponse>(
-    compilationPaths.progressSummary(workspaceId, collectionId, runId),
-    options,
   );
 }

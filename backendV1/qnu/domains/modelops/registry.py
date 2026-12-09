@@ -19,11 +19,55 @@ class ProviderTransport(BaseModel):
 
 TRANSPORTS = (
     ProviderTransport(
-        provider_type="mineru",
-        label="MinerU PDF OCR",
-        protocols={"ocr": "mineru_tasks"},
-        discovery=False,
-        multi_item_input=["ocr_pdf_pages"],
+        provider_type="vllm",
+        label="vLLM",
+        protocols={
+            "chat": "chat_completions",
+            "embedding": "openai_dense",
+            "rerank": "rerank",
+            "ocr": "nemotron_chat_completions",
+        },
+        discovery=True,
+        streaming=True,
+        image_input=["ocr_png"],
+        multi_item_input=["embedding", "rerank"],
+        structured_output="json_schema_guided",
+    ),
+    ProviderTransport(
+        provider_type="sglang",
+        label="SGLang",
+        protocols={
+            "chat": "chat_completions",
+            "embedding": "openai_dense",
+            "rerank": "rerank",
+            "ocr": "nemotron_chat_completions",
+        },
+        discovery=True,
+        streaming=True,
+        image_input=["ocr_png"],
+        multi_item_input=["embedding", "rerank"],
+        structured_output="json_schema_guided",
+    ),
+    ProviderTransport(
+        provider_type="llama_cpp",
+        label="llama.cpp (llama-server)",
+        protocols={
+            "chat": "chat_completions",
+            "embedding": "openai_dense",
+            "rerank": "rerank",
+        },
+        discovery=True,
+        streaming=True,
+        multi_item_input=["embedding", "rerank"],
+        structured_output="json_schema_gbnf",
+    ),
+    ProviderTransport(
+        provider_type="ollama",
+        label="Ollama",
+        protocols={"chat": "chat_completions"},
+        discovery=True,
+        streaming=True,
+        structured_output="json_schema_native",
     ),
     ProviderTransport(
         provider_type="openai_compatible",
@@ -35,9 +79,25 @@ TRANSPORTS = (
             "ocr": "nemotron_chat_completions",
         },
         discovery=True,
+        streaming=True,
         image_input=["ocr_png"],
         multi_item_input=["embedding", "rerank"],
         structured_output="request_supported_provider_unverified",
+    ),
+    ProviderTransport(
+        provider_type="mineru",
+        label="MinerU PDF OCR",
+        protocols={"ocr": "mineru_tasks"},
+        discovery=False,
+        multi_item_input=["ocr_pdf_pages"],
+    ),
+    ProviderTransport(
+        provider_type="mistral",
+        label="Mistral OCR",
+        protocols={"ocr": "mistral_ocr"},
+        discovery=True,
+        image_input=["ocr_png"],
+        multi_item_input=["ocr_pdf_pages"],
     ),
     ProviderTransport(
         provider_type="local",
@@ -49,21 +109,18 @@ TRANSPORTS = (
             "ocr": "nemotron_chat_completions",
         },
         discovery=True,
+        streaming=True,
         image_input=["ocr_png"],
         multi_item_input=["embedding", "rerank"],
-        structured_output="request_supported_provider_unverified",
-    ),
-    ProviderTransport(
-        provider_type="ollama",
-        label="Ollama",
-        protocols={"chat": "chat_completions"},
-        discovery=True,
+        structured_output="json_schema_guided",
     ),
     ProviderTransport(
         provider_type="llamacpp",
         label="llama.cpp",
         protocols={"chat": "chat_completions"},
         discovery=True,
+        streaming=True,
+        structured_output="json_schema_gbnf",
     ),
     ProviderTransport(
         provider_type="gemini", label="Gemini (chưa có adapter)", protocols={}, discovery=False
@@ -72,4 +129,8 @@ TRANSPORTS = (
 
 
 def transport_for(provider_type: str) -> ProviderTransport:
-    return next(item for item in TRANSPORTS if item.provider_type == provider_type)
+    normalized = "llama_cpp" if provider_type == "llama-cpp" else provider_type
+    for item in TRANSPORTS:
+        if item.provider_type == normalized:
+            return item
+    return next(item for item in TRANSPORTS if item.provider_type == "openai_compatible")

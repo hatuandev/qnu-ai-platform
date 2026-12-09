@@ -58,11 +58,19 @@ COLLECTION_TABLES = SOURCE_TABLES | {
     "kb_answer_review_items",
 }
 TABLES = COLLECTION_TABLES
-MAX_ROWS = 10000
+MAX_ROWS = 250_000
+MAX_TOTAL_ROWS = 500_000
+CHUNK_BATCH = 5_000
 SEGMENT_OWNERS = {
     "kb_compilation_segments": "run_id",
     "kb_compilation_review_segments": "review_id",
 }
+
+
+def _chunked(items: list, size: int | None = None):
+    batch = CHUNK_BATCH if size is None else size
+    for offset in range(0, len(items), batch):
+        yield items[offset : offset + batch]
 
 
 def table(name):
@@ -75,6 +83,9 @@ def table(name):
 
 def selected(target, keys):
     columns = list(target.primary_key)
+    if len(columns) == 1:
+        col = columns[0]
+        return col.in_([row[col.name] for row in keys])
     return tuple_(*columns).in_([tuple(row[c.name] for c in columns) for row in keys])
 
 
@@ -89,7 +100,9 @@ async def _add(db, graph, name, statement, workspace_id):
     before = len(found)
     for row in values:
         found[tuple(row[c.name] for c in target.primary_key.columns)] = dict(row)
-    if sum(map(len, graph.values())) > MAX_ROWS:
+    if len(found) > MAX_ROWS:
+        raise Conflict("Phạm vi xóa không hợp lệ hoặc quá lớn.", code="purge_scope_invalid")
+    if sum(map(len, graph.values())) > MAX_TOTAL_ROWS:
         raise Conflict("Quá nhiều dữ liệu phụ thuộc để xóa một lượt.", code="purge_limit")
     return len(found) != before
 
@@ -109,30 +122,32 @@ async def _close_dependencies(db, graph, workspace_id, scope):
                     {c.name: row[c.name] for c in parent.primary_key.columns}
                     for row in parents.values()
                 ]
-                statement = (
-                    select(child)
-                    .join(
-                        parent, and_(*(element.parent == element.column for element in fk.elements))
-                    )
-                    .where(selected(parent, keys))
-                )
-                # A self-reference needs distinct aliases to select child compiler generations.
-                if child is parent:
-                    alias = parent.alias("purge_parent")
+                for chunk_keys in _chunked(keys):
                     statement = (
                         select(child)
                         .join(
-                            alias,
-                            and_(
-                                *(
-                                    element.parent == alias.c[element.column.name]
-                                    for element in fk.elements
-                                )
-                            ),
+                            parent,
+                            and_(*(element.parent == element.column for element in fk.elements)),
                         )
-                        .where(selected(alias, keys))
+                        .where(selected(parent, chunk_keys))
                     )
-                changed |= await _add(db, graph, name, statement, workspace_id)
+                    # A self-reference needs distinct aliases to select child compiler generations.
+                    if child is parent:
+                        alias = parent.alias("purge_parent")
+                        statement = (
+                            select(child)
+                            .join(
+                                alias,
+                                and_(
+                                    *(
+                                        element.parent == alias.c[element.column.name]
+                                        for element in fk.elements
+                                    )
+                                ),
+                            )
+                            .where(selected(alias, chunk_keys))
+                        )
+                    changed |= await _add(db, graph, name, statement, workspace_id)
 
 
 async def _guard_unsupported(db, graph, scope):
@@ -142,21 +157,24 @@ async def _guard_unsupported(db, graph, scope):
         for fk in child.foreign_key_constraints:
             parent = fk.referred_table
             keys = list(graph.get(parent.name, {}).values())
-            if keys and await db.scalar(
-                select(1)
-                .select_from(
-                    child.join(
-                        parent,
-                        and_(*(element.parent == element.column for element in fk.elements)),
+            if not keys:
+                continue
+            for chunk_keys in _chunked(keys):
+                if await db.scalar(
+                    select(1)
+                    .select_from(
+                        child.join(
+                            parent,
+                            and_(*(element.parent == element.column for element in fk.elements)),
+                        )
                     )
-                )
-                .where(selected(parent, keys))
-                .limit(1)
-            ):
-                raise Conflict(
-                    "Còn phụ thuộc chưa hỗ trợ xóa; chưa xóa dữ liệu.",
-                    code="purge_dependency_unsupported",
-                )
+                    .where(selected(parent, chunk_keys))
+                    .limit(1)
+                ):
+                    raise Conflict(
+                        "Còn phụ thuộc chưa hỗ trợ xóa; chưa xóa dữ liệu.",
+                        code="purge_dependency_unsupported",
+                    )
 
 
 async def _add_empty_document_containers(db, graph, workspace_id):
@@ -377,20 +395,8 @@ async def graph_for_collection(
             "Kho đang được trợ lý sử dụng. Hãy gỡ kho khỏi trợ lý trước khi xóa.",
             code="collection_in_use_by_assistants",
         )
-    # Conversations and answer reviews pin their collection even after the assistant
-    # moved away. They are deleted only when the caller explicitly includes history.
-    if not include_history:
-        history = await collection_history_counts(db, workspace_id, collection_id)
-        if history["conversations"]:
-            raise Conflict(
-                "Kho còn hội thoại cũ đang trỏ vào. Hãy chọn xóa kèm lịch sử hội thoại.",
-                code="collection_in_use_by_conversations",
-            )
-        if history["answer_reviews"]:
-            raise Conflict(
-                "Kho còn bài kiểm thử câu trả lời cũ. Hãy chọn xóa kèm lịch sử hội thoại.",
-                code="collection_in_use_by_answer_reviews",
-            )
+    # Conversations and answer reviews pin their collection semantically and are preserved
+    # as read-only history by default unless the caller explicitly sets include_history=True.
     # The upload ledger has no FK to the collection but would replay deleted ids.
     await _add(
         db,
@@ -407,7 +413,8 @@ async def graph_for_collection(
     await _close_dependencies(db, graph, workspace_id, COLLECTION_TABLES)
     _check_approved_plan(graph, allow_published)
     await _add_empty_document_containers(db, graph, workspace_id)
-    await _add_citing_turns(db, graph, workspace_id)
+    if include_history:
+        await _add_citing_turns(db, graph, workspace_id)
     await _guard_unsupported(db, graph, COLLECTION_TABLES)
     return graph
 
@@ -465,6 +472,13 @@ def graph_plan(graph):
     }
 
 
+async def _has_any_rows(db, target, keys: list[dict]) -> bool:
+    for chunk_keys in _chunked(keys):
+        if await db.scalar(select(target.c.id).where(selected(target, chunk_keys)).limit(1)):
+            return True
+    return False
+
+
 async def delete_rows(db, plan, workspace_id):
     for target in reversed(Base.metadata.sorted_tables):
         keys = plan["rows"].get(target.name, [])
@@ -477,24 +491,28 @@ async def delete_rows(db, plan, workspace_id):
         }.get(target.name)
         if parent_field:
             # Delete edit and refinement leaves before their self-referenced parents.
-            while await db.scalar(select(target.c.id).where(selected(target, keys)).limit(1)):
+            while await _has_any_rows(db, target, keys):
+                deleted_any = 0
                 child = target.alias("purge_child")
-                result = await db.execute(
-                    delete(target).where(
-                        selected(target, keys),
-                        ~select(child.c.id)
-                        .where(
-                            child.c[parent_field] == target.c.id,
+                for chunk_keys in _chunked(keys):
+                    result = await db.execute(
+                        delete(target).where(
+                            selected(target, chunk_keys),
+                            ~select(child.c.id)
+                            .where(
+                                child.c[parent_field] == target.c.id,
+                            )
+                            .exists(),
                         )
-                        .exists(),
                     )
-                )
-                if not result.rowcount:
+                    deleted_any += result.rowcount or 0
+                if not deleted_any:
                     raise Conflict(
                         "Chuỗi biên soạn còn phụ thuộc.", code="purge_dependency_changed"
                     )
         else:
-            await db.execute(delete(target).where(selected(target, keys)))
+            for chunk_keys in _chunked(keys):
+                await db.execute(delete(target).where(selected(target, chunk_keys)))
     states = Base.metadata.tables["resource_lifecycle_states"]
     for name, kind in (
         ("kb_collections", "collection"),
@@ -503,11 +521,11 @@ async def delete_rows(db, plan, workspace_id):
         ("kb_compiled_documents", "document"),
     ):
         ids = [key["id"] for key in plan["rows"].get(name, [])]
-        if ids:
+        for chunk_ids in _chunked(ids):
             await db.execute(
                 delete(states).where(
                     states.c.workspace_id == workspace_id,
                     states.c.kind == kind,
-                    states.c.resource_id.in_(ids),
+                    states.c.resource_id.in_(chunk_ids),
                 )
             )

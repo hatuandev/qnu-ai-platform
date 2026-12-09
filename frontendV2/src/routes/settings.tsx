@@ -1,9 +1,11 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, useBlocker } from "@tanstack/react-router";
 import {
   AlertTriangle,
   Check,
   CheckCircle2,
   Cpu,
+  Database,
   FileText,
   Loader2,
   Moon,
@@ -21,11 +23,17 @@ import { toast } from "sonner";
 import { useMeQuery } from "@/api/auth/queries";
 import { ApiProblemError } from "@/api/client";
 import {
+  modelopsKeys,
   useConnectionsQuery,
   useModelDefaultsQuery,
   useProvidersQuery,
+  useResiliencePolicyQuery,
   useUpdateModelDefaultsMutation,
 } from "@/api/modelops/queries";
+import {
+  getResiliencePolicy,
+  updateResiliencePolicy,
+} from "@/api/modelops/requests";
 import type {
   Capability,
   DefaultsUpdateRequest,
@@ -35,6 +43,9 @@ import { ConfirmDialog } from "@/components/admin/confirm-dialog";
 import { SystemResetPanel } from "@/components/admin/system-reset-panel";
 import { SpellingDefaultsPanel } from "@/components/knowledge/spelling-defaults-panel";
 import { DocumentProcessingPanel } from "@/components/modelops/document-processing-panel";
+import { ModelComboList } from "@/components/modelops/fallback-chain-editor";
+import { ModelConfigTransferPanel } from "@/components/modelops/model-config-transfer-panel";
+import { BackupRestorePanel } from "@/components/operations/backup-restore-panel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -67,11 +78,16 @@ export const Route = createFileRoute("/settings")({
   component: SettingsPage,
 });
 
+function chainsEqual(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((val, idx) => val === b[idx]);
+}
+
 type SettingsTab =
   | "appearance"
   | "models"
   | "documents"
   | "spelling"
+  | "backup"
   | "system"
   | "account";
 
@@ -101,6 +117,11 @@ const NAV_ITEMS: {
     icon: SpellCheck,
   },
   {
+    id: "backup",
+    title: "Sao lưu & Khôi phục",
+    icon: Database,
+  },
+  {
     id: "system",
     title: "Đặt lại hệ thống",
     icon: RotateCcw,
@@ -121,6 +142,7 @@ function SettingsPage() {
       if (window.location.search.includes("models")) return "models";
       if (window.location.search.includes("documents")) return "documents";
       if (window.location.search.includes("spelling")) return "spelling";
+      if (window.location.search.includes("backup")) return "backup";
       if (window.location.search.includes("system")) return "system";
       if (window.location.search.includes("account")) return "account";
     }
@@ -164,12 +186,17 @@ function SettingsPage() {
   } = useConnectionsQuery(shouldLoadModels);
   const hasModelLoadError = errorDefaults || errorProviders || errorConnections;
 
+  const queryClient = useQueryClient();
   const updateMutation = useUpdateModelDefaultsMutation();
 
   // Track user edits: capability -> providerId or null (null means clear to None)
   const [userEdits, setUserEdits] = useState<
     Partial<Record<Capability, string | null>>
   >({});
+  const [chainEdits, setChainEdits] = useState<
+    Partial<Record<"ocr" | "rerank", string[]>>
+  >({});
+  const [savingDefaults, setSavingDefaults] = useState(false);
 
   // Map of connection status
   const connectionActiveMap = useMemo(() => {
@@ -216,6 +243,46 @@ function SettingsPage() {
     };
   }, [defaults]);
 
+  const ocrPolicyQuery = useResiliencePolicyQuery(
+    serverValues.ocr ?? "",
+    activeTab === "models" && canManageSystem && Boolean(serverValues.ocr),
+  );
+  const rerankPolicyQuery = useResiliencePolicyQuery(
+    serverValues.rerank ?? "",
+    activeTab === "models" && canManageSystem && Boolean(serverValues.rerank),
+  );
+
+  const serverChains = useMemo<Record<"ocr" | "rerank", string[]>>(
+    () => ({
+      ocr: serverValues.ocr
+        ? [
+            serverValues.ocr,
+            ...(ocrPolicyQuery.data?.policy?.fallbacks?.ocr ?? []),
+          ]
+        : [],
+      rerank: serverValues.rerank
+        ? [
+            serverValues.rerank,
+            ...(rerankPolicyQuery.data?.policy?.fallbacks?.rerank ?? []),
+          ]
+        : [],
+    }),
+    [
+      serverValues.ocr,
+      serverValues.rerank,
+      ocrPolicyQuery.data,
+      rerankPolicyQuery.data,
+    ],
+  );
+
+  const effectiveChains = useMemo<Record<"ocr" | "rerank", string[]>>(
+    () => ({
+      ocr: chainEdits.ocr ?? serverChains.ocr,
+      rerank: chainEdits.rerank ?? serverChains.rerank,
+    }),
+    [chainEdits, serverChains],
+  );
+
   // Effective values = server values overlaid with user edits
   const effectiveValues: Record<Capability, string | null> = useMemo(() => {
     const result: Record<Capability, string | null> = { ...serverValues };
@@ -236,8 +303,16 @@ function SettingsPage() {
         if (edited !== server) return true;
       }
     }
+    for (const cap of ["ocr", "rerank"] as const) {
+      if (
+        cap in chainEdits &&
+        !chainsEqual(chainEdits[cap] ?? [], serverChains[cap])
+      ) {
+        return true;
+      }
+    }
     return false;
-  }, [userEdits, serverValues]);
+  }, [userEdits, serverValues, chainEdits, serverChains]);
 
   // Warn on navigation if dirty
   const blocker = useBlocker({
@@ -262,11 +337,26 @@ function SettingsPage() {
     });
   };
 
+  const handleChainChange = (cap: "ocr" | "rerank", nextChain: string[]) => {
+    const nextPrimary = nextChain[0] ?? null;
+    setChainEdits((prev) => {
+      if (chainsEqual(nextChain, serverChains[cap])) {
+        const copy = { ...prev };
+        delete copy[cap];
+        return copy;
+      }
+      return { ...prev, [cap]: nextChain };
+    });
+    handleModelChange(cap, nextPrimary ?? NONE_VALUE);
+  };
+
   const handleRefresh = async () => {
     const results = await Promise.all([
       refetchDefaults(),
       refetchProviders(),
       refetchConnections(),
+      ...(serverValues.ocr ? [ocrPolicyQuery.refetch()] : []),
+      ...(serverValues.rerank ? [rerankPolicyQuery.refetch()] : []),
     ]);
     if (results.every((result) => result.isSuccess)) {
       toast.success("Đã làm mới dữ liệu từ máy chủ.");
@@ -274,16 +364,48 @@ function SettingsPage() {
   };
 
   const handleSave = async () => {
-    if (!isDirty || !canManageSystem || hasModelLoadError) return;
+    if (!isDirty || !canManageSystem || hasModelLoadError || savingDefaults)
+      return;
 
     const payload = buildSystemDefaultsPayload(
       userEdits,
       serverValues,
     ) as DefaultsUpdateRequest;
 
+    setSavingDefaults(true);
     try {
-      await updateMutation.mutateAsync(payload);
+      if (Object.keys(payload).length > 0) {
+        await updateMutation.mutateAsync(payload);
+      }
+      for (const cap of ["ocr", "rerank"] as const) {
+        if (
+          !(cap in chainEdits) ||
+          chainsEqual(chainEdits[cap] ?? [], serverChains[cap])
+        ) {
+          continue;
+        }
+        const nextChain = effectiveChains[cap];
+        const primary = nextChain[0];
+        if (!primary) continue;
+        const backups = nextChain.slice(1);
+        const currentPolicy = await getResiliencePolicy(primary);
+        const nextFallbacks = { ...currentPolicy.policy.fallbacks };
+        if (backups.length > 0) {
+          nextFallbacks[cap] = backups;
+        } else {
+          delete nextFallbacks[cap];
+        }
+        const updatedPolicy = await updateResiliencePolicy(primary, {
+          ...currentPolicy.policy,
+          fallbacks: nextFallbacks,
+        });
+        queryClient.setQueryData(
+          [...modelopsKeys.all, "resilience", primary],
+          updatedPolicy,
+        );
+      }
       setUserEdits({});
+      setChainEdits({});
       toast.success("Đã lưu mô hình mặc định hệ thống thành công!");
     } catch (err: unknown) {
       const msg =
@@ -291,6 +413,8 @@ function SettingsPage() {
           ? err.message
           : "Có lỗi xảy ra khi lưu cấu hình mặc định";
       toast.error(msg);
+    } finally {
+      setSavingDefaults(false);
     }
   };
 
@@ -301,13 +425,13 @@ function SettingsPage() {
     fetchingDefaults || fetchingProviders || fetchingConnections;
 
   return (
-    <div className="p-6 max-w-6xl mx-auto space-y-6">
+    <div className="w-full max-w-[1600px] mx-auto px-4 py-6 sm:px-6 sm:py-7 lg:px-8 space-y-6">
       {/* Top Header */}
-      <div className="space-y-0.5">
-        <h2 className="text-xl font-bold tracking-tight text-foreground">
+      <div className="space-y-1">
+        <h2 className="text-xl sm:text-2xl font-bold tracking-tight text-foreground">
           Cài đặt
         </h2>
-        <p className="text-xs text-muted-foreground">
+        <p className="text-sm text-muted-foreground">
           Quản lý giao diện hiển thị, cấu hình mô hình AI mặc định và thông tin
           tài khoản.
         </p>
@@ -324,6 +448,7 @@ function SettingsPage() {
               (item) =>
                 (item.id !== "spelling" &&
                   item.id !== "documents" &&
+                  item.id !== "backup" &&
                   item.id !== "system") ||
                 canManageSystem,
             ).map((item) => {
@@ -336,7 +461,7 @@ function SettingsPage() {
                   type="button"
                   onClick={() => setActiveTab(item.id)}
                   className={cn(
-                    "flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-colors md:w-full text-left",
+                    "flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm font-medium transition-colors md:w-full text-left",
                     isActive
                       ? "bg-muted font-semibold text-foreground shadow-2xs"
                       : "text-muted-foreground hover:bg-muted/50 hover:text-foreground",
@@ -359,7 +484,7 @@ function SettingsPage() {
                 <h3 className="text-base font-semibold text-foreground">
                   Giao diện
                 </h3>
-                <p className="text-xs text-muted-foreground">
+                <p className="type-supporting text-muted-foreground">
                   Tùy chỉnh chủ đề sáng hoặc tối cho giao diện người dùng.
                 </p>
               </div>
@@ -436,7 +561,7 @@ function SettingsPage() {
                       </div>
                     </button>
                   </div>
-                  <p className="text-[11px] text-muted-foreground mt-2.5">
+                  <p className="type-supporting text-muted-foreground mt-2.5">
                     Chọn chủ đề hiển thị phù hợp với điều kiện làm việc của bạn.
                     Cài đặt được lưu tự động trên trình duyệt.
                   </p>
@@ -452,7 +577,7 @@ function SettingsPage() {
                 <h3 className="text-base font-semibold text-foreground">
                   Mô hình mặc định
                 </h3>
-                <p className="text-xs text-muted-foreground">
+                <p className="type-supporting text-muted-foreground">
                   Thiết lập mô hình mặc định cho bốn chức năng cốt lõi. Cấu hình
                   này áp dụng cho tất cả đơn vị.
                 </p>
@@ -463,7 +588,7 @@ function SettingsPage() {
               {authQuery.isPending ? (
                 <Skeleton className="h-12 w-full" />
               ) : !canManageSystem ? (
-                <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 flex items-center gap-3 text-xs text-foreground">
+                <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 flex items-center gap-3 text-sm text-foreground">
                   <ShieldAlert className="size-4 text-amber-600 shrink-0" />
                   <span>
                     {authQuery.isError
@@ -480,9 +605,7 @@ function SettingsPage() {
                       <div className="flex items-center justify-between">
                         <div className="flex items-center gap-2.5">
                           <Cpu className="size-4 text-primary" />
-                          <CardTitle className="text-sm font-semibold">
-                            Mô hình mặc định toàn hệ thống
-                          </CardTitle>
+                          <CardTitle>Mô hình mặc định toàn hệ thống</CardTitle>
                         </div>
                         <Button
                           variant="outline"
@@ -506,7 +629,7 @@ function SettingsPage() {
                           </span>
                         </Button>
                       </div>
-                      <CardDescription className="text-xs mt-1">
+                      <CardDescription className="mt-1">
                         Áp dụng cho tác vụ mới sử dụng mô hình mặc định.
                       </CardDescription>
                     </CardHeader>
@@ -544,9 +667,15 @@ function SettingsPage() {
                               (model) => model.id === currentValue,
                             );
 
-                          const isChanged =
-                            cap in userEdits &&
-                            userEdits[cap] !== serverValues[cap];
+                          const isComboCap = cap === "ocr" || cap === "rerank";
+                          const isChanged = isComboCap
+                            ? cap in chainEdits &&
+                              !chainsEqual(
+                                chainEdits[cap] ?? [],
+                                serverChains[cap],
+                              )
+                            : cap in userEdits &&
+                              userEdits[cap] !== serverValues[cap];
 
                           return (
                             <div
@@ -558,20 +687,20 @@ function SettingsPage() {
                             >
                               <div className="space-y-1 min-w-0 flex-1">
                                 <div className="flex items-center gap-2">
-                                  <span className="text-xs font-semibold text-foreground">
+                                  <span className="text-sm font-semibold text-foreground">
                                     {item.name}
                                   </span>
                                   {currentValue ? (
                                     <Badge
                                       variant="secondary"
-                                      className="text-[10px] h-4.5 px-1.5 font-normal bg-primary/10 text-primary border-primary/20"
+                                      className="text-xs h-5 px-1.5 font-normal bg-primary/10 text-primary border-primary/20"
                                     >
                                       Đã đặt
                                     </Badge>
                                   ) : (
                                     <Badge
                                       variant="outline"
-                                      className="text-[10px] h-4.5 px-1.5 font-normal text-muted-foreground"
+                                      className="text-xs h-5 px-1.5 font-normal text-muted-foreground"
                                     >
                                       Chưa cấu hình
                                     </Badge>
@@ -579,17 +708,17 @@ function SettingsPage() {
                                   {isChanged && (
                                     <Badge
                                       variant="outline"
-                                      className="text-[10px] h-4.5 px-1.5 font-normal text-amber-600 border-amber-300 bg-amber-50 dark:bg-amber-950/40"
+                                      className="text-xs h-5 px-1.5 font-normal text-amber-600 border-amber-300 bg-amber-50 dark:bg-amber-950/40"
                                     >
                                       Chưa lưu
                                     </Badge>
                                   )}
                                 </div>
-                                <p className="text-[11px] text-muted-foreground leading-relaxed">
+                                <p className="text-xs text-muted-foreground leading-relaxed">
                                   {item.description}
                                 </p>
                                 {isAssignedUnavailable && (
-                                  <div className="flex items-center gap-1.5 text-[11px] text-amber-600 mt-1">
+                                  <div className="flex items-center gap-1.5 text-xs text-amber-600 mt-1">
                                     <AlertTriangle className="size-3.5 shrink-0" />
                                     <span>
                                       Mô hình đã gán trước đây hiện không khả
@@ -599,44 +728,58 @@ function SettingsPage() {
                                 )}
                               </div>
 
-                              <div className="w-full sm:w-80 shrink-0">
-                                <Select
-                                  value={currentValue ?? NONE_VALUE}
-                                  onValueChange={(val) =>
-                                    handleModelChange(cap, val)
-                                  }
-                                  disabled={
-                                    !canManageSystem || updateMutation.isPending
-                                  }
-                                >
-                                  <SelectTrigger className="h-9 text-xs w-full bg-background">
-                                    <SelectValue placeholder="Chọn mô hình mặc định..." />
-                                  </SelectTrigger>
-                                  <SelectContent className="text-xs max-h-72">
-                                    <SelectItem
-                                      value={NONE_VALUE}
-                                      className="text-muted-foreground italic"
-                                    >
-                                      Chưa đặt mặc định hệ thống
-                                    </SelectItem>
-                                    {isAssignedUnavailable && (
+                              <div className="w-full sm:w-96 shrink-0">
+                                {isComboCap ? (
+                                  <ModelComboList
+                                    chain={effectiveChains[cap]}
+                                    availableModels={availableModels}
+                                    providersMap={providersMap}
+                                    disabled={
+                                      !canManageSystem || savingDefaults
+                                    }
+                                    onChange={(nextChain) =>
+                                      handleChainChange(cap, nextChain)
+                                    }
+                                  />
+                                ) : (
+                                  <Select
+                                    value={currentValue ?? NONE_VALUE}
+                                    onValueChange={(val) =>
+                                      handleModelChange(cap, val)
+                                    }
+                                    disabled={
+                                      !canManageSystem || savingDefaults
+                                    }
+                                  >
+                                    <SelectTrigger className="h-9 text-sm w-full bg-background">
+                                      <SelectValue placeholder="Chọn mô hình mặc định..." />
+                                    </SelectTrigger>
+                                    <SelectContent className="text-xs max-h-72">
                                       <SelectItem
-                                        value={currentValue}
-                                        disabled
-                                        className="text-destructive font-mono text-xs"
+                                        value={NONE_VALUE}
+                                        className="text-muted-foreground italic"
                                       >
-                                        {selectedProvider
-                                          ? `${formatModelLabel(selectedProvider)} (Không khả dụng)`
-                                          : "Mô hình không khả dụng"}
+                                        Chưa đặt mặc định hệ thống
                                       </SelectItem>
-                                    )}
-                                    {availableModels.map((m) => (
-                                      <SelectItem key={m.id} value={m.id}>
-                                        {formatModelLabel(m)}
-                                      </SelectItem>
-                                    ))}
-                                  </SelectContent>
-                                </Select>
+                                      {isAssignedUnavailable && (
+                                        <SelectItem
+                                          value={currentValue}
+                                          disabled
+                                          className="text-destructive font-mono text-xs"
+                                        >
+                                          {selectedProvider
+                                            ? `${formatModelLabel(selectedProvider)} (Không khả dụng)`
+                                            : "Mô hình không khả dụng"}
+                                        </SelectItem>
+                                      )}
+                                      {availableModels.map((m) => (
+                                        <SelectItem key={m.id} value={m.id}>
+                                          {formatModelLabel(m)}
+                                        </SelectItem>
+                                      ))}
+                                    </SelectContent>
+                                  </Select>
+                                )}
                               </div>
                             </div>
                           );
@@ -666,20 +809,16 @@ function SettingsPage() {
                           type="button"
                           size="sm"
                           onClick={handleSave}
-                          disabled={
-                            !isDirty || updateMutation.isPending || isLoading
-                          }
+                          disabled={!isDirty || savingDefaults || isLoading}
                           className="h-8 text-xs gap-1.5"
                         >
-                          {updateMutation.isPending ? (
+                          {savingDefaults ? (
                             <Loader2 className="size-3.5 animate-spin" />
                           ) : (
                             <Save className="size-3.5" />
                           )}
                           <span>
-                            {updateMutation.isPending
-                              ? "Đang lưu..."
-                              : "Lưu thay đổi"}
+                            {savingDefaults ? "Đang lưu..." : "Lưu thay đổi"}
                           </span>
                         </Button>
                       )}
@@ -687,6 +826,8 @@ function SettingsPage() {
                   )}
                 </>
               )}
+
+              {canManageSystem && <ModelConfigTransferPanel />}
             </div>
           )}
 
@@ -724,7 +865,7 @@ function SettingsPage() {
                 <h3 className="text-base font-semibold text-foreground">
                   Tài khoản
                 </h3>
-                <p className="text-xs text-muted-foreground">
+                <p className="type-supporting text-muted-foreground">
                   Thông tin phiên làm việc và quyền hạn tài khoản hiện tại.
                 </p>
               </div>
@@ -757,7 +898,7 @@ function SettingsPage() {
                   <div className="p-5 rounded-xl border border-border/70 bg-card space-y-4 shadow-2xs">
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
                       <div>
-                        <span className="text-muted-foreground block text-[11px] mb-1">
+                        <span className="text-muted-foreground block text-xs mb-1">
                           Tên hiển thị
                         </span>
                         <span className="font-semibold text-foreground text-sm">
@@ -767,7 +908,7 @@ function SettingsPage() {
                         </span>
                       </div>
                       <div>
-                        <span className="text-muted-foreground block text-[11px] mb-1">
+                        <span className="text-muted-foreground block text-xs mb-1">
                           Tên đăng nhập
                         </span>
                         <span className="font-mono text-foreground">
@@ -775,7 +916,7 @@ function SettingsPage() {
                         </span>
                       </div>
                       <div>
-                        <span className="text-muted-foreground block text-[11px] mb-1">
+                        <span className="text-muted-foreground block text-xs mb-1">
                           Loại người dùng
                         </span>
                         <span className="font-medium text-foreground capitalize">
@@ -783,12 +924,12 @@ function SettingsPage() {
                         </span>
                       </div>
                       <div>
-                        <span className="text-muted-foreground block text-[11px] mb-1">
+                        <span className="text-muted-foreground block text-xs mb-1">
                           Trạng thái phiên
                         </span>
                         <Badge
                           variant="secondary"
-                          className="bg-primary/10 text-primary border-primary/20 text-[10px] h-5 px-1.5"
+                          className="bg-primary/10 text-primary border-primary/20 text-xs h-5 px-1.5"
                         >
                           Đã đăng nhập
                         </Badge>
@@ -798,7 +939,7 @@ function SettingsPage() {
                     <Separator />
 
                     <div>
-                      <span className="text-muted-foreground block text-[11px] mb-2 font-medium">
+                      <span className="text-muted-foreground block text-xs mb-2 font-medium">
                         Quyền hạn hệ thống
                       </span>
                       <div className="flex flex-wrap gap-1.5">
@@ -807,7 +948,7 @@ function SettingsPage() {
                             <Badge
                               key={perm}
                               variant="outline"
-                              className="font-mono text-[10px] h-5 px-1.5 bg-muted/40 text-foreground"
+                              className="font-mono text-xs h-5 px-1.5 bg-muted/40 text-foreground"
                             >
                               {perm}
                             </Badge>
@@ -826,6 +967,8 @@ function SettingsPage() {
           )}
 
           {/* TAB 6: ĐẶT LẠI HỆ THỐNG (SYSTEM RESET & SEED) */}
+          {activeTab === "backup" && canManageSystem && <BackupRestorePanel />}
+
           {activeTab === "system" && canManageSystem && <SystemResetPanel />}
         </div>
       </div>
@@ -844,6 +987,7 @@ function SettingsPage() {
         confirmVariant="destructive"
         onConfirm={() => {
           setUserEdits({});
+          setChainEdits({});
           if (blocker.status === "blocked") {
             blocker.proceed();
           }

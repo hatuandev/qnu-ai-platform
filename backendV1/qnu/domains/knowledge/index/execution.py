@@ -11,8 +11,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from qnu.domains.identity.actor import AuthActor
 from qnu.domains.identity.background import background_actor
-from qnu.domains.knowledge.compilation.artifacts import json_bytes
-from qnu.domains.knowledge.compilation.models import utcnow
+from qnu.domains.knowledge.compilation.artifacts import (
+    json_bytes,
+    normalize_negative_zero_vector,
+    normalize_raw_embedding_body,
+)
+from qnu.domains.knowledge.compilation.models import CompilationInput, utcnow
+from qnu.domains.knowledge.document_identity import (
+    extract_document_identity,
+    format_document_label,
+)
 from qnu.domains.knowledge.index.chunking import READABLE_CHUNKER_VERSIONS
 from qnu.domains.knowledge.index.contextual import VERSION as CONTEXT_VERSION
 from qnu.domains.knowledge.index.facts import project_table
@@ -29,13 +37,24 @@ from qnu.domains.knowledge.index.row_cards import (
     column_years_for_table,
     render_projection_to_cards,
 )
-from qnu.domains.knowledge.index.snapshots import assert_snapshot, publication_identity
-from qnu.domains.knowledge.index.table_layout import can_inherit_headers
+from qnu.domains.knowledge.index.snapshots import (
+    assert_snapshot,
+    assert_snapshot_metadata,
+    publication_identity,
+)
+from qnu.domains.knowledge.index.table_dependencies import resolve_table_headers
+from qnu.domains.knowledge.index.table_layout import (
+    TableHeaderInheritanceTracker,
+    classify_table_role,
+)
+from qnu.domains.knowledge.models import KBSource, KBSourceRevision
 from qnu.domains.knowledge.publication.access import authorize
 from qnu.domains.knowledge.publication.evidence import digest
 from qnu.domains.modelops.embedding.runtime import resolve_embedding_runtime
 from qnu.domains.modelops.usage.service import usage_service
 from qnu.domains.ocr.ids import new_id
+from qnu.domains.ocr.models import OcrProcessingRun
+from qnu.domains.operations.jobs.live_logs import emit_job_log
 from qnu.domains.workspaces.public_api import record_workspace_event
 from qnu.platform.config import get_settings
 from qnu.platform.errors import AppException, Conflict, DependencyUnavailable
@@ -77,8 +96,10 @@ async def _embed_pending(db, blob, run, actor, model: EmbeddingModel, vectors: V
         if not batch:
             continue
         runtime = await validate_target(db, run, actor, vectors)
-        await assert_snapshot(db, blob, actor, run)
-        texts = [row.text for row in batch]
+        await assert_snapshot_metadata(db, blob, actor, run)
+        from qnu.domains.knowledge.index.presentation import embedding_text
+
+        texts = [embedding_text(row.kind, row.text, row.structure) for row in batch]
         budget = runtime.budget(texts)
         await assert_claim(db, run)
         request_hash = digest(
@@ -117,10 +138,11 @@ async def _embed_pending(db, blob, run, actor, model: EmbeddingModel, vectors: V
             # Account for a measured upstream response even when its job was cancelled.
             await usage_service.settle(db, usage.id, total_tokens=result.total_tokens, failed=True)
             raise
-        raw_sha = hashlib.sha256(result.raw_body).hexdigest()
+        raw_body = normalize_raw_embedding_body(result.raw_body)
+        raw_sha = hashlib.sha256(raw_body).hexdigest()
         raw_key = f"v1/workspaces/{run.workspace_id}/index/{run.id}/batches/{start}-{raw_sha}.json"
         try:
-            await blob.put_bytes(raw_key, result.raw_body, "application/json")
+            await blob.put_bytes(raw_key, raw_body, "application/json")
         except Exception as exc:
             raise DependencyUnavailable(
                 "Không lưu được phản hồi embedding.", code="storage_unavailable"
@@ -130,7 +152,7 @@ async def _embed_pending(db, blob, run, actor, model: EmbeddingModel, vectors: V
                 "Embedding không khớp số chunk/dimension.", code="embedding_dimension_mismatch"
             )
         for chunk, vector in zip(batch, result.vectors, strict=True):
-            chunk.vector = vector
+            chunk.vector = normalize_negative_zero_vector(vector)
         run.batch_receipts = [
             *run.batch_receipts,
             {
@@ -157,7 +179,7 @@ async def _embed_pending(db, blob, run, actor, model: EmbeddingModel, vectors: V
 
 async def _write_vectors(db, blob, run, actor, vectors: VectorStore) -> None:
     await validate_target(db, run, actor, vectors)
-    await assert_snapshot(db, blob, actor, run)
+    await assert_snapshot_metadata(db, blob, actor, run)
     await assert_claim(db, run)
     await vectors.ensure_collection(run.vector_collection, run.dimension)
     rows = (
@@ -217,6 +239,20 @@ async def _write_table_facts(db: AsyncSession, blob: BlobStore, run: IndexRun, a
             for a in publication.version.retrieval_metadata
         ]
         doc_title = publication.document.title
+        explicit_doc_num = await db.scalar(
+            select(KBSource.document_number)
+            .join(KBSourceRevision, KBSourceRevision.source_id == KBSource.id)
+            .join(OcrProcessingRun, OcrProcessingRun.revision_id == KBSourceRevision.id)
+            .join(CompilationInput, CompilationInput.ocr_run_id == OcrProcessingRun.id)
+            .where(CompilationInput.run_id == publication.version.compilation_run_id)
+            .limit(1)
+        )
+        doc_identity = extract_document_identity(
+            annotations,
+            publication.content,
+            [],
+            explicit_document_number=explicit_doc_num,
+        )
         doc_num_match = re.search(r"\b(\d+/[A-ZĐ]+(?:-[A-ZĐ]+)*)\b", doc_title)
         verified_issued_year = next(
             (
@@ -227,9 +263,16 @@ async def _write_table_facts(db: AsyncSession, blob: BlobStore, run: IndexRun, a
             ),
             None,
         )
+        resolved_doc_num = (
+            format_document_label(
+                doc_title, doc_identity.document_number, doc_identity.document_kind
+            )
+            if doc_identity.document_number
+            else (doc_num_match.group(1) if doc_num_match else "")
+        )
         doc_meta = DocumentCardMeta(
             title=doc_title,
-            doc_number=doc_num_match.group(1) if doc_num_match else "",
+            doc_number=resolved_doc_num,
             doc_year=verified_issued_year,
         )
         tables = (
@@ -237,21 +280,21 @@ async def _write_table_facts(db: AsyncSession, blob: BlobStore, run: IndexRun, a
             or publication.content.get("tables")
             or []
         )
-        last_opening_headers: dict[int, list[list[dict]]] = {}
+        header_tracker = TableHeaderInheritanceTracker()
         for entry in tables:
             table = entry.get("table") or {}
             citation = entry.get("citation") or ""
             if table.get("status") != "parsed" or not table.get("rows") or not citation:
                 continue
-            cols = table.get("column_count", 0)
-            inherit_headers = can_inherit_headers(table)
-            inherited = last_opening_headers.get(cols) if inherit_headers else None
+            if classify_table_role(table) == "layout_grid":
+                continue
             p_num = entry.get("page_number") or entry.get("page")
             page_list = (
                 [p_num]
                 if isinstance(p_num, int)
                 else (p_num if isinstance(p_num, list) else [])
             )
+            page_no = page_list[0] if page_list and isinstance(page_list[0], int) else None
             heading_prefix = entry.get("heading") or entry.get("section_heading") or ""
             base_title = entry.get("title") or ""
             if heading_prefix and base_title and base_title != publication.document.title:
@@ -263,6 +306,16 @@ async def _write_table_facts(db: AsyncSession, blob: BlobStore, run: IndexRun, a
             else:
                 table_title = publication.document.title
 
+            proven = resolve_table_headers(table)
+            inherited_payload = header_tracker.resolve(
+                table,
+                citation=citation,
+                page_number=page_no,
+                heading_key=heading_prefix,
+                proven_headers=proven,
+            )
+            inherited = inherited_payload["rows"] if inherited_payload else None
+
             projected = project_table(
                 table,
                 table_id=citation,
@@ -273,35 +326,6 @@ async def _write_table_facts(db: AsyncSession, blob: BlobStore, run: IndexRun, a
             )
             if not projected.facts:
                 continue
-            if (
-                inherit_headers
-                and projected.has_header
-                and projected.storage_mode == "facts"
-                and not inherited
-            ):
-                from qnu.domains.knowledge.index.table_layout import header_rows, table_structure
-
-                st = table_structure(table)
-                hr = header_rows(st)
-                if not hr:
-                    from qnu.domains.knowledge.index.table_dependencies import (
-                        administrative_header,
-                        header_row,
-                        multitier_header,
-                        typed_header,
-                    )
-
-                    multi = multitier_header(table)
-                    if multi is not None:
-                        hr = multi
-                    elif (
-                        typed_header(table)
-                        or header_row(table)
-                        or administrative_header(table)
-                    ):
-                        hr = [0]
-                if hr:
-                    last_opening_headers[cols] = [table["rows"][r] for r in hr]
             cards = render_projection_to_cards(
                 projected,
                 document_meta=doc_meta,
@@ -469,9 +493,41 @@ async def execute_run(
                 await usage_service.settle(
                     db, receipt["usage_id"], total_tokens=receipt["total_tokens"]
                 )
+            chunks_done = sum(
+                int(item.get("count", 0))
+                for item in (run.batch_receipts or [])
+                if isinstance(item, dict)
+            )
+            chunks_total = getattr(run, "chunks_total", 0)
+            await emit_job_log(
+                "index",
+                run.id,
+                f"Đang tạo vector embedding ({chunks_done}/{chunks_total} đoạn)...",
+                step="embed",
+                meta={"chunks_done": chunks_done, "chunks_total": chunks_total},
+            )
             await _embed_pending(db, blob, run, actor, model, vectors)
+            await emit_job_log(
+                "index",
+                run.id,
+                f"Đã tạo xong embedding ({chunks_total} đoạn). Đang nạp vector lên Qdrant...",
+                step="vectors",
+                meta={"chunks_total": chunks_total},
+            )
             await _write_vectors(db, blob, run, actor, vectors)
+            await emit_job_log(
+                "index",
+                run.id,
+                "Đang cập nhật dữ liệu bảng tra cứu (table facts)...",
+                step="table_facts",
+            )
             await _write_table_facts(db, blob, run, actor)
+            await emit_job_log(
+                "index",
+                run.id,
+                "Đang kích hoạt phiên bản chỉ mục mới...",
+                step="activate",
+            )
             status = await _activate(db, blob, run, actor, vectors)
             logger.info(
                 "index_completed", run_id=run.id, generation=run.generation, chunks=run.chunks_total
@@ -513,7 +569,16 @@ async def execute_run(
                     and not uncertain
                     and run.attempt_count < get_settings().INDEX_MAX_ATTEMPTS
                 )
-                run.status = "uncertain" if uncertain else "queued" if retry else "failed"
+                superseded = code == "index_publication_changed" and not uncertain
+                run.status = (
+                    "uncertain"
+                    if uncertain
+                    else "queued"
+                    if retry
+                    else "cancelled"
+                    if superseded
+                    else "failed"
+                )
                 run.error_code = code
                 if not retry:
                     from qnu.domains.lifecycle.replacement import fail_replacement
@@ -524,7 +589,21 @@ async def execute_run(
                 if retry:
                     run.dispatched_at = None
                 await commit_owned(db, run)
-                logger.warning("index_stopped", run_id=run.id, status=run.status, error_code=code)
+                await emit_job_log(
+                    "index",
+                    run.id,
+                    f"Lập chỉ mục dừng ({run.status}): mã lỗi={code} ({type(exc).__name__}).",
+                    level="error" if run.status in {"failed", "uncertain"} else "warn",
+                    step="error",
+                    meta={"status": run.status, "error_code": code, "exception": type(exc).__name__},
+                )
+                logger.warning(
+                    "index_stopped",
+                    run_id=run.id,
+                    status=run.status,
+                    error_code=code,
+                    exception=type(exc).__name__,
+                )
                 return run.status
             except ClaimLost:
                 await db.rollback()

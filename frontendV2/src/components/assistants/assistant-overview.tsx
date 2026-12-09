@@ -61,9 +61,7 @@ const REVIEW_STATUS_MAP = {
 function Metric({ label, value }: { label: string; value: string }) {
   return (
     <div className="rounded-lg bg-muted/30 p-3 flex flex-col justify-between">
-      <span className="text-[11px] font-medium text-muted-foreground">
-        {label}
-      </span>
+      <span className="text-xs font-medium text-muted-foreground">{label}</span>
       <span className="text-base font-semibold tracking-tight text-foreground mt-1 truncate">
         {value}
       </span>
@@ -74,7 +72,7 @@ function Metric({ label, value }: { label: string; value: string }) {
 function SummaryRow({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex items-baseline justify-between gap-3 border-t border-border/40 py-2 first:border-t-0 first:pt-0 last:pb-0">
-      <span className="text-[11px] text-muted-foreground">{label}</span>
+      <span className="text-xs text-muted-foreground">{label}</span>
       <span className="truncate text-right text-xs font-medium text-foreground">
         {value}
       </span>
@@ -152,14 +150,14 @@ export function AssistantOverview({
               {isUnbound ? (
                 <Badge
                   variant="secondary"
-                  className="h-5 px-1.5 text-[11px] font-normal text-primary bg-primary/10"
+                  className="h-5 px-1.5 text-xs font-normal text-primary bg-primary/10"
                 >
                   {UNBOUND_LABEL}
                 </Badge>
               ) : readinessBadge ? (
                 <Badge
                   variant={readinessBadge.variant}
-                  className="h-5 px-1.5 text-[11px] font-normal"
+                  className="h-5 px-1.5 text-xs font-normal"
                 >
                   {readinessHeroLabel(readiness?.status ?? "uncertain")}
                 </Badge>
@@ -222,16 +220,16 @@ export function AssistantOverview({
                   key={collection.collection_id}
                   className="flex items-center justify-between gap-2 rounded-md bg-muted/30 px-2.5 py-1.5"
                 >
-                  <span className="truncate text-[11px] text-foreground">
+                  <span className="truncate text-xs text-foreground">
                     {sanitizeDisplayText(collection.collection_name)}
                   </span>
-                  <span className="shrink-0 text-[11px] text-muted-foreground">
+                  <span className="shrink-0 text-xs text-muted-foreground">
                     {collection.served_document_count}/
                     {collection.published_document_count} tài liệu
                   </span>
                   <Badge
                     variant={READINESS_MAP[collection.status].variant}
-                    className="h-5 shrink-0 px-1.5 text-[10px] font-normal"
+                    className="h-5 shrink-0 px-1.5 text-xs font-normal"
                   >
                     {READINESS_MAP[collection.status].label}
                   </Badge>
@@ -240,7 +238,7 @@ export function AssistantOverview({
             </div>
           ) : null}
           {readiness?.sync_error_code ? (
-            <p className="rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-2 text-[11px] text-destructive">
+            <p className="rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-2 text-xs text-destructive">
               Đồng bộ chỉ mục báo lỗi: {readiness.sync_error_code}
             </p>
           ) : null}
@@ -376,7 +374,7 @@ export function AssistantOverview({
                       {conversation.title || "Hội thoại chưa đặt tên"}
                     </span>
                   </div>
-                  <span className="shrink-0 text-[11px] text-muted-foreground">
+                  <span className="shrink-0 text-xs text-muted-foreground">
                     {conversation.last_turn_no} lượt ·{" "}
                     {formatDateTime(conversation.updated_at)}
                   </span>
@@ -402,7 +400,7 @@ export function AssistantOverview({
               </div>
               <Badge
                 variant="outline"
-                className="h-5 gap-1 border-primary/30 bg-primary/10 px-1.5 text-[10px] font-medium text-primary"
+                className="h-5 gap-1 border-primary/30 bg-primary/10 px-1.5 text-xs font-medium text-primary"
               >
                 <span className="size-1.5 rounded-full bg-emerald-500" />
                 <span>Hoạt động</span>
@@ -415,7 +413,7 @@ export function AssistantOverview({
                   asChild
                   variant="ghost"
                   size="sm"
-                  className="h-6 gap-1 px-1.5 text-[11px] text-primary hover:text-primary"
+                  className="h-6 gap-1 px-1.5 text-xs text-primary hover:text-primary"
                 >
                   <a
                     href={`/chatbot/${publication.slug}`}
@@ -468,7 +466,7 @@ export function AssistantOverview({
                 <p className="text-xs font-medium text-foreground">
                   Chưa có đợt kiểm thử nào
                 </p>
-                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                <p className="text-xs leading-relaxed text-muted-foreground">
                   Thực hiện hỏi thử để kiểm tra câu trả lời, sau đó chấm nhãn độ
                   chính xác để theo dõi chất lượng.
                 </p>
@@ -492,11 +490,11 @@ export function AssistantOverview({
                 <div className="flex items-center gap-2">
                   <Badge
                     variant={REVIEW_STATUS_MAP[latestReview.status].variant}
-                    className="h-5 px-1.5 text-[11px] font-normal"
+                    className="h-5 px-1.5 text-xs font-normal"
                   >
                     {REVIEW_STATUS_MAP[latestReview.status].label}
                   </Badge>
-                  <span className="text-[11px] text-muted-foreground">
+                  <span className="text-xs text-muted-foreground">
                     {formatDateTime(latestReview.created_at)}
                   </span>
                 </div>
@@ -504,7 +502,7 @@ export function AssistantOverview({
                   {latestReview.question_count} câu hỏi · {answeredCount} câu
                   trả lời được
                 </p>
-                <p className="text-[11px] text-muted-foreground">
+                <p className="text-xs text-muted-foreground">
                   Chạy trên phiên bản {latestReview.assistant_revision} của trợ
                   lý.
                 </p>

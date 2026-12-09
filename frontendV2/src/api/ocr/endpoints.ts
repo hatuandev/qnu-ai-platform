@@ -1,59 +1,36 @@
+const runsBase = (
+  workspaceId: string,
+  collectionId: string,
+  sourceId: string,
+  revisionId: string,
+) =>
+  `/workspaces/${workspaceId}/collections/${collectionId}/sources/${sourceId}/revisions/${revisionId}/processing-runs`;
+
+const runBase = (
+  workspaceId: string,
+  collectionId: string,
+  sourceId: string,
+  revisionId: string,
+  runId: string,
+) => `${runsBase(workspaceId, collectionId, sourceId, revisionId)}/${runId}`;
+
 export const ocrPaths = {
-  processingRuns: (
-    workspaceId: string,
-    collectionId: string,
-    sourceId: string,
-    revisionId: string,
-  ) =>
-    `/workspaces/${workspaceId}/collections/${collectionId}/sources/${sourceId}/revisions/${revisionId}/processing-runs`,
-  processingRun: (
+  bundle: (
     workspaceId: string,
     collectionId: string,
     sourceId: string,
     revisionId: string,
     runId: string,
+    includeImages = false,
   ) =>
-    `/workspaces/${workspaceId}/collections/${collectionId}/sources/${sourceId}/revisions/${revisionId}/processing-runs/${runId}`,
-  dispatchRun: (
+    `${runBase(workspaceId, collectionId, sourceId, revisionId, runId)}/bundle?include_images=${includeImages ? "true" : "false"}`,
+  importBundle: (
     workspaceId: string,
     collectionId: string,
     sourceId: string,
     revisionId: string,
-    runId: string,
   ) =>
-    `/workspaces/${workspaceId}/collections/${collectionId}/sources/${sourceId}/revisions/${revisionId}/processing-runs/${runId}/dispatch`,
-  document: (
-    workspaceId: string,
-    collectionId: string,
-    sourceId: string,
-    revisionId: string,
-    runId: string,
-  ) =>
-    `/workspaces/${workspaceId}/collections/${collectionId}/sources/${sourceId}/revisions/${revisionId}/processing-runs/${runId}/document`,
-  markdown: (
-    workspaceId: string,
-    collectionId: string,
-    sourceId: string,
-    revisionId: string,
-    runId: string,
-  ) =>
-    `/workspaces/${workspaceId}/collections/${collectionId}/sources/${sourceId}/revisions/${revisionId}/processing-runs/${runId}/markdown`,
-  manifest: (
-    workspaceId: string,
-    collectionId: string,
-    sourceId: string,
-    revisionId: string,
-    runId: string,
-  ) =>
-    `/workspaces/${workspaceId}/collections/${collectionId}/sources/${sourceId}/revisions/${revisionId}/processing-runs/${runId}/manifest`,
-  evidence: (
-    workspaceId: string,
-    collectionId: string,
-    sourceId: string,
-    revisionId: string,
-    runId: string,
-  ) =>
-    `/workspaces/${workspaceId}/collections/${collectionId}/sources/${sourceId}/revisions/${revisionId}/processing-runs/${runId}/evidence`,
+    `${runsBase(workspaceId, collectionId, sourceId, revisionId)}/import-bundle`,
   acknowledgeWarnings: (
     workspaceId: string,
     collectionId: string,
@@ -61,33 +38,7 @@ export const ocrPaths = {
     revisionId: string,
     runId: string,
   ) =>
-    `/workspaces/${workspaceId}/collections/${collectionId}/sources/${sourceId}/revisions/${revisionId}/processing-runs/${runId}/warnings/acknowledge`,
-  pageRaw: (
-    workspaceId: string,
-    collectionId: string,
-    sourceId: string,
-    revisionId: string,
-    runId: string,
-    pageNumber: number,
-  ) =>
-    `/workspaces/${workspaceId}/collections/${collectionId}/sources/${sourceId}/revisions/${revisionId}/processing-runs/${runId}/pages/${pageNumber}/raw`,
-  pageImage: (
-    workspaceId: string,
-    collectionId: string,
-    sourceId: string,
-    revisionId: string,
-    runId: string,
-    pageNumber: number,
-  ) =>
-    `/workspaces/${workspaceId}/collections/${collectionId}/sources/${sourceId}/revisions/${revisionId}/processing-runs/${runId}/pages/${pageNumber}/image`,
-  renderedPdf: (
-    workspaceId: string,
-    collectionId: string,
-    sourceId: string,
-    revisionId: string,
-    runId: string,
-  ) =>
-    `/workspaces/${workspaceId}/collections/${collectionId}/sources/${sourceId}/revisions/${revisionId}/processing-runs/${runId}/pdf`,
+    `${runBase(workspaceId, collectionId, sourceId, revisionId, runId)}/warnings/acknowledge`,
   textReview: (
     workspaceId: string,
     collectionId: string,
@@ -95,31 +46,7 @@ export const ocrPaths = {
     revisionId: string,
     runId: string,
   ) =>
-    `/workspaces/${workspaceId}/collections/${collectionId}/sources/${sourceId}/revisions/${revisionId}/processing-runs/${runId}/text-review`,
-  textReviewDocument: (
-    workspaceId: string,
-    collectionId: string,
-    sourceId: string,
-    revisionId: string,
-    runId: string,
-  ) =>
-    `/workspaces/${workspaceId}/collections/${collectionId}/sources/${sourceId}/revisions/${revisionId}/processing-runs/${runId}/text-review/document`,
-  textReviewMarkdown: (
-    workspaceId: string,
-    collectionId: string,
-    sourceId: string,
-    revisionId: string,
-    runId: string,
-  ) =>
-    `/workspaces/${workspaceId}/collections/${collectionId}/sources/${sourceId}/revisions/${revisionId}/processing-runs/${runId}/text-review/markdown`,
-  textReviewVersions: (
-    workspaceId: string,
-    collectionId: string,
-    sourceId: string,
-    revisionId: string,
-    runId: string,
-  ) =>
-    `/workspaces/${workspaceId}/collections/${collectionId}/sources/${sourceId}/revisions/${revisionId}/processing-runs/${runId}/text-review/versions`,
+    `${runBase(workspaceId, collectionId, sourceId, revisionId, runId)}/text-review`,
   textReviewChecks: (
     workspaceId: string,
     collectionId: string,
@@ -127,7 +54,15 @@ export const ocrPaths = {
     revisionId: string,
     runId: string,
   ) =>
-    `/workspaces/${workspaceId}/collections/${collectionId}/sources/${sourceId}/revisions/${revisionId}/processing-runs/${runId}/text-review/checks`,
+    `${runBase(workspaceId, collectionId, sourceId, revisionId, runId)}/text-review/checks`,
+  textReviewChecksCancel: (
+    workspaceId: string,
+    collectionId: string,
+    sourceId: string,
+    revisionId: string,
+    runId: string,
+  ) =>
+    `${runBase(workspaceId, collectionId, sourceId, revisionId, runId)}/text-review/checks/cancel`,
   textReviewChecksRerun: (
     workspaceId: string,
     collectionId: string,
@@ -135,16 +70,7 @@ export const ocrPaths = {
     revisionId: string,
     runId: string,
   ) =>
-    `/workspaces/${workspaceId}/collections/${collectionId}/sources/${sourceId}/revisions/${revisionId}/processing-runs/${runId}/text-review/checks/rerun`,
-  textReviewCheck: (
-    workspaceId: string,
-    collectionId: string,
-    sourceId: string,
-    revisionId: string,
-    runId: string,
-    checkId: string,
-  ) =>
-    `/workspaces/${workspaceId}/collections/${collectionId}/sources/${sourceId}/revisions/${revisionId}/processing-runs/${runId}/text-review/checks/${checkId}`,
+    `${runBase(workspaceId, collectionId, sourceId, revisionId, runId)}/text-review/checks/rerun`,
   textReviewCheckDispositions: (
     workspaceId: string,
     collectionId: string,
@@ -153,7 +79,7 @@ export const ocrPaths = {
     runId: string,
     checkId: string,
   ) =>
-    `/workspaces/${workspaceId}/collections/${collectionId}/sources/${sourceId}/revisions/${revisionId}/processing-runs/${runId}/text-review/checks/${checkId}/dispositions`,
+    `${runBase(workspaceId, collectionId, sourceId, revisionId, runId)}/text-review/checks/${checkId}/dispositions`,
   textReviewCheckDispositionsBulk: (
     workspaceId: string,
     collectionId: string,
@@ -162,22 +88,5 @@ export const ocrPaths = {
     runId: string,
     checkId: string,
   ) =>
-    `/workspaces/${workspaceId}/collections/${collectionId}/sources/${sourceId}/revisions/${revisionId}/processing-runs/${runId}/text-review/checks/${checkId}/dispositions/bulk`,
-  bundle: (
-    workspaceId: string,
-    collectionId: string,
-    sourceId: string,
-    revisionId: string,
-    runId: string,
-  ) =>
-    `/workspaces/${workspaceId}/collections/${collectionId}/sources/${sourceId}/revisions/${revisionId}/processing-runs/${runId}/bundle`,
-  image: (
-    workspaceId: string,
-    collectionId: string,
-    sourceId: string,
-    revisionId: string,
-    runId: string,
-    assetNo: number,
-  ) =>
-    `/workspaces/${workspaceId}/collections/${collectionId}/sources/${sourceId}/revisions/${revisionId}/processing-runs/${runId}/images/${assetNo}`,
+    `${runBase(workspaceId, collectionId, sourceId, revisionId, runId)}/text-review/checks/${checkId}/dispositions/bulk`,
 } as const;

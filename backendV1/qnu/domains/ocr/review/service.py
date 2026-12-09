@@ -5,16 +5,24 @@ import json
 from collections import defaultdict
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from qnu.domains.identity.actor import AuthActor
+from qnu.domains.knowledge.index.artifact_cache import (
+    get_canonical_json,
+    set_canonical_json,
+)
 from qnu.domains.knowledge.policies.access import READ_ROLES, WRITE_ROLES
 from qnu.domains.knowledge.public_api import resolve_revision_scope
 from qnu.domains.ocr.artifacts.canonical import render_markdown
 from qnu.domains.ocr.config import LEGACY_MARKDOWN_VERSION
 from qnu.domains.ocr.ids import new_id
 from qnu.domains.ocr.models import OcrProcessingRun, utcnow
+from qnu.domains.ocr.review.anchors import (
+    filter_non_overlapping_suggestions,
+    normalize_suggestion_span,
+)
 from qnu.domains.ocr.review.models import (
     SpellingDisposition,
     SpellingReview,
@@ -53,13 +61,15 @@ async def authorize(
     *,
     write: bool = False,
     lock: bool = False,
+    lock_workspace: bool = True,
+    shared_run_lock: bool = False,
 ) -> None:
     await resolve_workspace_access(
         db,
         actor,
         run.workspace_id,
         required_roles=WRITE_ROLES if write else READ_ROLES,
-        for_update=lock,
+        for_update=lock and lock_workspace,
     )
     await resolve_revision_scope(
         db, run.workspace_id, run.collection_id, run.source_id, run.revision_id
@@ -68,13 +78,34 @@ async def authorize(
         await db.scalar(
             select(OcrProcessingRun)
             .where(OcrProcessingRun.id == run.id)
-            .with_for_update()
+            .with_for_update(read=shared_run_lock)
             .execution_options(populate_existing=True)
         )
         if lock
         else run
     )
     processing_service._require_completed(current)
+
+
+async def document_metadata(
+    db: AsyncSession, actor: AuthActor, run: OcrProcessingRun
+) -> dict[str, str]:
+    """Load read-only source, collection, and workspace names for spelling context."""
+    workspace = await resolve_workspace_access(
+        db, actor, run.workspace_id, required_roles=READ_ROLES
+    )
+    scope = await resolve_revision_scope(
+        db, run.workspace_id, run.collection_id, run.source_id, run.revision_id
+    )
+    return {
+        "source_title": scope.source_title,
+        "collection_name": scope.collection_name,
+        "workspace_name": workspace.name,
+    }
+
+
+def spelling_context_sha(metadata: dict[str, str], glossary: list[str]) -> str:
+    return sha(json_bytes({"document_metadata": metadata, "domain_glossary": glossary}))
 
 
 async def version_row(
@@ -140,14 +171,18 @@ async def document(
     original_sha, raw = await processing_service.read_document(db, blob, run)
     row = await version_row(db, run.id, version) if version != 0 else None
     if row is None:
-        return json.loads(raw), original_sha, None
+        cached = get_canonical_json(run.id, original_sha)
+        if cached is None:
+            cached = json.loads(raw)
+            set_canonical_json(run.id, original_sha, cached)
+        return cached, original_sha, None
     if row.original_sha256 != original_sha:
         raise Conflict("Bản sửa không khớp OCR gốc.", code="ocr_text_source_changed")
-    return (
-        json.loads(await checked_bytes(blob, row.document_key, row.canonical_sha256)),
-        original_sha,
-        row,
-    )
+    cached_ver = get_canonical_json(run.id, row.canonical_sha256)
+    if cached_ver is None:
+        cached_ver = json.loads(await checked_bytes(blob, row.document_key, row.canonical_sha256))
+        set_canonical_json(run.id, row.canonical_sha256, cached_ver)
+    return cached_ver, original_sha, row
 
 
 async def load_review(
@@ -158,8 +193,11 @@ async def load_review(
     if row is None:
         original = doc
     else:
-        _, raw = await processing_service.read_document(db, blob, run)
-        original = json.loads(raw)
+        original = get_canonical_json(run.id, original_sha)
+        if original is None:
+            _, raw = await processing_service.read_document(db, blob, run)
+            original = json.loads(raw)
+            set_canonical_json(run.id, original_sha, original)
     originals = {u.evidence_id: u.text for u, _ in leaf_units(original)}
     units = [
         u.model_copy(update={"original_text": originals[u.evidence_id]}) for u, _ in leaf_units(doc)
@@ -244,34 +282,63 @@ async def review_target(
 
 async def require_all_handled(
     db: AsyncSession, check: SpellingRun, changes: list[TextChange]
-) -> None:
-    ignored = {
-        (row.evidence_id, row.span_start, row.span_end)
-        for row in (
-            await db.scalars(
-                select(SpellingDisposition).where(SpellingDisposition.check_id == check.id)
-            )
-        ).all()
-    }
+) -> set[tuple[str, int, int]]:
+    ignored_rows = (
+        await db.scalars(
+            select(SpellingDisposition).where(SpellingDisposition.check_id == check.id)
+        )
+    ).all()
+    raw_ignored = {(row.evidence_id, row.span_start, row.span_end) for row in ignored_rows}
+    candidates = [*check.suggestions, *check.trace.get("withheld_suggestions", [])]
+    raw_by_norm: dict[tuple[str, int, int], list[tuple[str, int, int]]] = defaultdict(list)
+    for raw in candidates:
+        norm = normalize_suggestion_span(raw)
+        raw_key = (raw["evidence_id"], raw["start"], raw["end"])
+        norm_key = (norm["evidence_id"], norm["start"], norm["end"])
+        if raw_key in raw_ignored or norm_key in raw_ignored:
+            raw_by_norm[norm_key].append(raw_key)
+    ignored = raw_ignored | set(raw_by_norm)
+    kept_suggestions, kept_withheld, _ = filter_non_overlapping_suggestions(
+        check.suggestions,
+        check.trace.get("withheld_suggestions", []),
+        ignored_keys=ignored,
+    )
     pending: dict[str, dict[tuple[int, int], Suggestion]] = defaultdict(dict)
-    for item in check.suggestions + check.trace.get("withheld_suggestions", []):
+    known: dict[str, dict[tuple[int, int], Suggestion]] = defaultdict(dict)
+    for item in kept_suggestions + kept_withheld:
         evidence_id, start, end = item["evidence_id"], item["start"], item["end"]
+        validated = Suggestion.model_validate(item)
+        known[evidence_id][start, end] = validated
         if (evidence_id, start, end) not in ignored:
-            pending[evidence_id][start, end] = Suggestion.model_validate(item)
+            pending[evidence_id][start, end] = validated
+    superseded: set[tuple[str, int, int]] = set()
     for change in changes:
         spans = pending.get(change.evidence_id, {})
-        for position in _handled_spelling_spans(change, spans):
-            spans.pop(position)
+        allowed = (
+            known.get(change.evidence_id, {})
+            if change.spelling_edits is not None
+            else spans
+        )
+        for position in _handled_spelling_spans(change, spans, allowed=allowed):
+            if position in spans:
+                spans.pop(position)
+            else:
+                norm_key = (change.evidence_id, position[0], position[1])
+                superseded.update(raw_by_norm.get(norm_key, [norm_key]))
     remaining = sum(map(len, pending.values()))
     if remaining:
         raise Conflict(
             f"Còn {remaining} gợi ý chưa được áp dụng hoặc bỏ qua.",
             code="ocr_spelling_suggestions_pending",
         )
+    return superseded
 
 
 def _handled_spelling_spans(
-    change: TextChange, pending: dict[tuple[int, int], Suggestion]
+    change: TextChange,
+    pending: dict[tuple[int, int], Suggestion],
+    *,
+    allowed: dict[tuple[int, int], Suggestion] | None = None,
 ) -> set[tuple[int, int]]:
     edits = change.spelling_edits
     if edits is None:
@@ -282,7 +349,7 @@ def _handled_spelling_spans(
         ]
     if not edits:
         return set()
-    resolved = _replay_spelling_edits(change, edits, pending)
+    resolved = _replay_spelling_edits(change, edits, allowed if allowed is not None else pending)
     if resolved is None and change.spelling_edits is not None:
         raise Conflict(
             "Các vị trí sửa không khớp với gợi ý hoặc văn bản đã gửi.",
@@ -303,8 +370,9 @@ def _replay_spelling_edits(
         if (
             suggestion is None
             or edit.start < cursor
+            or edit.end > len(change.before)
             or change.before[edit.start : edit.end] != suggestion.original
-            or not edit.replacement.strip()
+            or (edit.replacement != "" and not edit.replacement.strip())
             or edit.replacement == suggestion.original
         ):
             return None
@@ -403,8 +471,9 @@ async def save(
     current = await read_review(db, blob, run)
     require_version(current, req.expected_version, req.expected_sha256)
     check = await review_target(db, run, current, req)
+    superseded_ignored: set[tuple[str, int, int]] = set()
     if check is not None:
-        await require_all_handled(db, check, req.changes)
+        superseded_ignored = await require_all_handled(db, check, req.changes)
     if not req.changes:
         if check is None:
             raise Conflict("Chưa có thay đổi để lưu.", code="ocr_text_unchanged")
@@ -500,5 +569,19 @@ async def save(
         )
         db.add(review)
         await record_review(db, actor, run, review)
+        if superseded_ignored:
+            await db.execute(
+                delete(SpellingDisposition).where(
+                    SpellingDisposition.check_id == check.id,
+                    or_(
+                        *(
+                            (SpellingDisposition.evidence_id == ev)
+                            & (SpellingDisposition.span_start == st)
+                            & (SpellingDisposition.span_end == en)
+                            for ev, st, en in superseded_ignored
+                        )
+                    ),
+                )
+            )
     await db.commit()
     return await read_review(db, blob, run, row.version)

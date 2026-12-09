@@ -12,14 +12,15 @@ import { ApiProblemError } from "@/api/client";
 import { useCollectionsQuery } from "@/api/knowledge";
 import { useCatalogQuery } from "@/api/modelops";
 import { ConfirmDialog } from "@/components/admin/confirm-dialog";
+import { DataPagination } from "@/components/admin/data-pagination";
 import { EmptyState } from "@/components/admin/empty-state";
 import { PageHeader } from "@/components/admin/page-header";
 import { AssistantCard } from "@/components/assistants/assistant-card";
 import { AssistantFormDialog } from "@/components/assistants/assistant-form-dialog";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { sanitizeDisplayText } from "@/lib/utils";
 import { useUiStore } from "@/lib/ui-store";
+import { sanitizeDisplayText } from "@/lib/utils";
 
 export const Route = createFileRoute("/assistants/")({
   component: AssistantsPage,
@@ -86,6 +87,17 @@ function AssistantsPage() {
   const [editing, setEditing] = useState<AssistantResponse | null>(null);
   const [deleting, setDeleting] = useState<AssistantResponse | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(12);
+
+  const safePage = Math.min(
+    page,
+    Math.max(1, Math.ceil(assistants.length / pageSize)),
+  );
+  const paginatedAssistants = useMemo(
+    () => assistants.slice((safePage - 1) * pageSize, safePage * pageSize),
+    [assistants, safePage, pageSize],
+  );
 
   const collectionNames = useMemo(
     () =>
@@ -156,19 +168,18 @@ function AssistantsPage() {
   };
 
   return (
-    <div className="mx-auto max-w-7xl space-y-6 p-6">
+    <div className="mx-auto w-full max-w-[1600px] space-y-6 px-4 py-6 sm:px-6 sm:py-7 lg:px-8">
       <PageHeader
         eyebrow="Tương tác & Triển khai"
         title="Trợ lý AI"
         description="Cấu hình trợ lý theo kho tri thức, mô hình và chỉ dẫn trả lời."
         actions={
           <Button
-            size="sm"
-            className="h-8 gap-1.5 text-xs"
+            className="gap-1.5"
             onClick={openCreate}
             disabled={!workspaceId}
           >
-            <Plus className="size-3.5" />
+            <Plus className="size-4" />
             <span>Tạo trợ lý</span>
           </Button>
         }
@@ -204,24 +215,41 @@ function AssistantsPage() {
           action={{ label: "Tạo trợ lý", onClick: openCreate }}
         />
       ) : (
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-          {assistants.map((assistant) => (
-            <AssistantCard
-              key={assistant.id}
-              workspaceId={workspaceId}
-              assistant={assistant}
-              collectionName={boundCollectionLabel(assistant, collectionNames)}
-              model={
-                assistant.chat_provider_id
-                  ? models.get(assistant.chat_provider_id)
-                  : null
-              }
-              onEdit={openEdit}
-              onToggleActive={(item) => void handleToggleActive(item)}
-              onDelete={setDeleting}
-              isToggling={togglingId === assistant.id}
-            />
-          ))}
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+            {paginatedAssistants.map((assistant) => (
+              <AssistantCard
+                key={assistant.id}
+                workspaceId={workspaceId}
+                assistant={assistant}
+                collectionName={boundCollectionLabel(
+                  assistant,
+                  collectionNames,
+                )}
+                model={
+                  assistant.chat_provider_id
+                    ? models.get(assistant.chat_provider_id)
+                    : null
+                }
+                onEdit={openEdit}
+                onToggleActive={(item) => void handleToggleActive(item)}
+                onDelete={setDeleting}
+                isToggling={togglingId === assistant.id}
+              />
+            ))}
+          </div>
+          <DataPagination
+            page={safePage}
+            pageSize={pageSize}
+            total={assistants.length}
+            pageSizeOptions={[12, 24, 48]}
+            itemLabel="trợ lý"
+            onPageChange={setPage}
+            onPageSizeChange={(nextSize) => {
+              setPageSize(nextSize);
+              setPage(1);
+            }}
+          />
         </div>
       )}
 

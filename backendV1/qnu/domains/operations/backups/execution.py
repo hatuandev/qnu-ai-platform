@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import uuid
 from datetime import timedelta
+from time import monotonic
 
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,6 +14,7 @@ from qnu.domains.operations import service as access
 from qnu.domains.operations.backups.archive import MAX_BYTES, MAX_FILES, pack, verify
 from qnu.domains.operations.backups.snapshot import freeze
 from qnu.domains.operations.jobs.actions import require_action, state_hash
+from qnu.domains.operations.jobs.live_logs import emit_job_log
 from qnu.domains.operations.models import EvidenceBackup, OperationAction
 from qnu.domains.workspaces.public_api import record_workspace_event
 from qnu.platform.errors import AppException, Conflict, PayloadTooLarge
@@ -47,6 +49,14 @@ async def execute(db: AsyncSession, blob: BlobStore, backup_id: str, worker_id: 
     workspace_id, creator = row.workspace_id, row.created_by
     await db.commit()
     actor = access.background_actor(creator)
+    started_mono = monotonic()
+    await emit_job_log(
+        "backup",
+        backup_id,
+        f"Worker ({worker_id}) bắt đầu sao lưu bằng chứng đơn vị.",
+        step="start",
+        meta={"worker_id": worker_id},
+    )
     try:
         # One MVCC snapshot across all scoped tables; providers/credentials are excluded.
         await db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
@@ -54,6 +64,13 @@ async def execute(db: AsyncSession, blob: BlobStore, backup_id: str, worker_id: 
         snapshot, references = await freeze(db, workspace_id)
         snapshot["captured_at"] = utcnow().isoformat()
         await db.commit()
+        await emit_job_log(
+            "backup",
+            backup_id,
+            f"Đã chụp snapshot cơ sở dữ liệu ({len(references)} tệp tham chiếu) · Đang tải tệp từ S3...",
+            step="snapshot",
+            meta={"total": len(references)},
+        )
         objects, total = [], 0
         if len(references) > MAX_FILES:
             raise PayloadTooLarge("Quá nhiều tệp sao lưu.", code="backup_limit_exceeded")
@@ -68,6 +85,17 @@ async def execute(db: AsyncSession, blob: BlobStore, backup_id: str, worker_id: 
         payload, manifest = await asyncio.to_thread(pack, snapshot, objects)
         sha = hashlib.sha256(payload).hexdigest()
         await asyncio.to_thread(verify, payload, sha)
+        await emit_job_log(
+            "backup",
+            backup_id,
+            f"Đã đóng gói & xác thực ZIP ({len(objects)} tệp, {len(payload) / 1024:.1f} KB) · Đang lưu lên S3...",
+            step="pack",
+            meta={
+                "checked": len(objects),
+                "byte_size": len(payload),
+                "sha256": sha[:12],
+            },
+        )
         key = f"v1/workspaces/{workspace_id}/backups/{backup_id}/{sha}.zip"
         await blob.put_bytes(key, payload, "application/zip")
         await asyncio.to_thread(verify, await blob.get_bytes(key), sha)
@@ -102,11 +130,32 @@ async def execute(db: AsyncSession, blob: BlobStore, backup_id: str, worker_id: 
             detail={"backup_id": backup_id, "sha256": sha, "objects": len(objects)},
         )
         await db.commit()
+        await emit_job_log(
+            "backup",
+            backup_id,
+            f"Hoàn tất sao lưu bằng chứng ({len(objects)} tệp, {len(payload) / 1024:.1f} KB, {round(monotonic() - started_mono, 1)}s).",
+            level="success",
+            step="finished",
+            meta={
+                "checked": len(objects),
+                "byte_size": len(payload),
+                "sha256": sha[:12],
+                "elapsed_s": round(monotonic() - started_mono, 1),
+            },
+        )
         return "completed"
     except (Exception, asyncio.CancelledError) as exc:
         await db.rollback()
         code = exc.code if isinstance(exc, AppException) else "backup_interrupted"
         status = "failed" if isinstance(exc, AppException) else "uncertain"
+        await emit_job_log(
+            "backup",
+            backup_id,
+            f"Sao lưu bằng chứng dừng với trạng thái {status} (mã lỗi: {code}).",
+            level="error",
+            step="finished",
+            meta={"status": status, "error_code": code, "exception": type(exc).__name__},
+        )
         await db.execute(
             update(EvidenceBackup)
             .where(

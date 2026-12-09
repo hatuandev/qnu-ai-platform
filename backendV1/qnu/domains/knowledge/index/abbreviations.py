@@ -8,6 +8,7 @@ No model call, no hand-written domain dictionary, no scope or answer change.
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections import defaultdict
 
 from qnu.domains.knowledge.index.query_scope import mentions
@@ -22,6 +23,16 @@ _PARENTHETICAL = re.compile(r"([^\n.;:!?()]{3,160})\s*\(([A-ZÀ-ỴĐ][A-ZÀ-Ỵ
 _ALIAS = re.compile(r"[A-ZÀ-ỴĐ][A-ZÀ-ỴĐ0-9-]{1,15}")
 
 
+_VN_TONE_MARKS = frozenset({"\u0300", "\u0301", "\u0303", "\u0309", "\u0323"})
+
+
+def _strip_vn_tones(text: str) -> str:
+    """Drop Vietnamese tone marks while preserving base vowel shapes (ă, â, đ, ê, ô, ơ, ư)."""
+    decomposed = unicodedata.normalize("NFD", text)
+    stripped = "".join(ch for ch in decomposed if ch not in _VN_TONE_MARKS)
+    return unicodedata.normalize("NFC", stripped).casefold()
+
+
 def parenthetical(content: dict, documents: list[dict]) -> list[dict]:
     definitions = {}
     citations = content.get("citations") or content.get("index") or {}
@@ -32,17 +43,18 @@ def parenthetical(content: dict, documents: list[dict]) -> list[dict]:
                 citation = document["ocr_run_id"] + ":" + block["evidence_id"]
                 if citation not in citations:
                     continue
-                for match in _PARENTHETICAL.finditer(block["text"]):
+                block_text = unicodedata.normalize("NFC", block["text"])
+                for match in _PARENTHETICAL.finditer(block_text):
                     expansion, alias = match.groups()
                     expansion = expansion.strip()
                     words = expansion.split()[-len(alias) :]
                     expansion = " ".join(words)
                     # Match initials exactly; never interpret a cohort code/year or
                     # consume a whole preceding sentence as an invented definition.
-                    initials = "".join(w[0] for w in words).casefold()
+                    initials = _strip_vn_tones("".join(w[0] for w in words))
                     if (
                         not alias.isupper()
-                        or initials != alias.casefold()
+                        or initials != _strip_vn_tones(alias)
                         or not 2 <= len(words) <= 12
                     ):
                         continue
@@ -57,10 +69,10 @@ def parenthetical(content: dict, documents: list[dict]) -> list[dict]:
 
 
 def _defines(alias: str, expansion: str) -> str | None:
-    words = expansion.split()
+    words = unicodedata.normalize("NFC", expansion).split()
     if not 2 <= len(words) <= 12:
         return None
-    if "".join(word[0] for word in words).casefold() != alias.casefold():
+    if _strip_vn_tones("".join(word[0] for word in words)) != _strip_vn_tones(alias):
         return None
     text = " ".join(words)
     return text if 3 <= len(text) <= 160 else None
@@ -134,18 +146,22 @@ def expand(query: str, catalog) -> tuple[str, dict]:
     """Return the original query plus alias expansions; never modify the question itself."""
     if not isinstance(catalog, dict) or catalog.get("version") != VERSION:
         return query, {}
-    candidates = defaultdict(set)
+    candidates: dict[str, dict[str, str]] = defaultdict(dict)
     for entry in catalog.get("definitions") or []:
         alias, expansion = entry.get("alias"), entry.get("expansion")
         if isinstance(alias, str) and isinstance(expansion, str) and mentions(query, alias):
-            candidates[alias].add(expansion)
+            exp_nfc = " ".join(unicodedata.normalize("NFC", expansion).split())
+            norm_key = exp_nfc.casefold()
+            # Prefer title/capitalized form when merging case-only duplicates
+            if norm_key not in candidates[alias] or (exp_nfc and exp_nfc[0].isupper() and not candidates[alias][norm_key][0].isupper()):
+                candidates[alias][norm_key] = exp_nfc
     applied, ambiguous, truncated = [], [], False
     for alias in sorted(candidates):
-        values = candidates[alias]
+        values = list(candidates[alias].values())
         if len(values) > 1:
             ambiguous.append(alias)
             continue
-        expansion = next(iter(values))
+        expansion = values[0]
         if mentions(query, expansion):
             continue
         used = len(query) + sum(len(item["expansion"]) + 3 for item in applied)

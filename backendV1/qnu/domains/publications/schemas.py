@@ -69,7 +69,7 @@ class PublicationConfig(BaseModel):
     welcome_message: str = Field("", max_length=2000)
     starter_prompts: list[str] = Field(default_factory=list, max_length=6)
     allowed_embed_origins: list[str] = Field(default_factory=list, max_length=50)
-    max_turns_per_session: int = Field(15, strict=True, ge=1, le=100)
+    max_turns_per_session: int | None = Field(None, strict=True, ge=1, le=100)
     daily_token_budget: int | None = Field(None, strict=True, ge=1000)
     enabled: bool = False
 
@@ -139,7 +139,7 @@ class PublicationResponse(BaseModel):
     welcome_message: str
     starter_prompts: list[str]
     allowed_embed_origins: list[str] = Field(default_factory=list)
-    max_turns_per_session: int
+    max_turns_per_session: int | None
     daily_token_budget: int | None
     revision: int
     updated_by: str | None
@@ -169,7 +169,7 @@ class PublicChatbotInfo(BaseModel):
     welcome_message: str
     starter_prompts: list[str]
     allowed_embed_origins: list[str] = Field(default_factory=list)
-    max_turns_per_session: int
+    max_turns_per_session: int | None
     available: bool
     unavailable_reason: str | None
     models: list[PublicModelOption] = Field(default_factory=list)
@@ -198,14 +198,14 @@ class PublicSessionRequest(BaseModel):
 class PublicSessionResponse(BaseModel):
     session_id: str
     expires_in_seconds: int
-    max_turns: int
-    turns_remaining: int
+    max_turns: int | None
+    turns_remaining: int | None
 
 
 class PublicTurnRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     session_id: str = Field(min_length=16, max_length=64)
-    question: str = Field(min_length=1, max_length=1000)
+    question: str = Field(min_length=1, max_length=4000)
     website: str | None = Field(default=None, max_length=200)
     model_name: str | None = Field(default=None, max_length=160)
 
@@ -237,7 +237,7 @@ class PublicTurnResponse(BaseModel):
     answer: str | None
     message: str | None
     citations: list[PublicCitation]
-    turns_remaining: int
+    turns_remaining: int | None
     model_name: str | None = None
     document_draft: PublicDocumentDraft | None = None
 

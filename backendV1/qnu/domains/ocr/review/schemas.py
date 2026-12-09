@@ -1,7 +1,7 @@
 """Readable text, exact changes and model suggestions are separate contracts."""
 
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -34,7 +34,7 @@ class SpellingEdit(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     start: int = Field(ge=0)
     end: int = Field(gt=0)
-    replacement: str = Field(min_length=1, max_length=100000)
+    replacement: str = Field(min_length=0, max_length=100000)
 
 
 class TextChange(BaseModel):
@@ -43,13 +43,14 @@ class TextChange(BaseModel):
     before: str = Field(max_length=100000)
     after: str = Field(max_length=100000)
     spelling_edits: list[SpellingEdit] | None = Field(None, min_length=1, max_length=500)
+    allow_delete: bool | None = None
 
 
 class SaveReview(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     expected_version: int = Field(ge=0)
     expected_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    changes: list[TextChange] = Field(default_factory=list, max_length=1000)
+    changes: list[TextChange] = Field(default_factory=list, max_length=5000)
     # Completing a spelling review links the approval to the resulting text.
     review_check_id: str | None = Field(None, min_length=1, max_length=64)
 
@@ -62,10 +63,17 @@ class SaveReview(BaseModel):
         return self
 
 
+class CancelReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    version: int = Field(ge=0)
+
+
 class RerunReviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     version: int = Field(ge=0)
     retry: bool = False
+    force: bool = False
+    cancel_running: bool = False
 
 
 class RerunReviewResponse(BaseModel):
@@ -88,7 +96,7 @@ class DetectRequest(BaseModel):
     source_version: int | None = Field(None, ge=0)
     expected_version: int = Field(ge=0)
     expected_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    evidence_ids: list[str] = Field(min_length=1, max_length=100)
+    evidence_ids: list[str] = Field(min_length=1, max_length=500)
     provider_id: str | None = Field(None, min_length=1, max_length=64)
     max_output_tokens: int | None = Field(None, gt=0)
 
@@ -99,36 +107,49 @@ class DetectRequest(BaseModel):
         return self
 
 
+MAX_SPELLING_QUOTE_CHARS = 6000
+
+
 class Suggestion(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     evidence_id: str = Field(min_length=1, max_length=128)
     start: int = Field(ge=0)
     end: int = Field(gt=0)
-    original: str = Field(min_length=1, max_length=2000)
-    replacement: str = Field(min_length=1, max_length=2000)
+    original: str = Field(min_length=1, max_length=8000)
+    replacement: str = Field(min_length=0, max_length=8000)
     reason: str = Field(min_length=1, max_length=1000)
-    context_before: str | None = Field(None, max_length=6000)
-    context_after: str | None = Field(None, max_length=6000)
+    context_before: str | None = Field(None, max_length=MAX_SPELLING_QUOTE_CHARS)
+    context_after: str | None = Field(None, max_length=MAX_SPELLING_QUOTE_CHARS)
     review_reason: str | None = None
     pass_number: int | None = None
     provider_id: str | None = None
 
 
 class ContextSuggestion(Suggestion):
-    context_before: str = Field(min_length=1, max_length=6000)
-    context_after: str = Field(min_length=1, max_length=6000)
+    replacement: str = Field(min_length=1, max_length=8000)
+    context_before: str = Field(min_length=1, max_length=MAX_SPELLING_QUOTE_CHARS)
+    context_after: str = Field(min_length=1, max_length=MAX_SPELLING_QUOTE_CHARS)
 
 
-class ContextSuggestedText(BaseModel):
+MAX_SUGGESTIONS = 2000
+
+
+class ContextSuggestionBatch(BaseModel):
+    """Read the envelope before validating each model suggestion independently."""
+
     model_config = ConfigDict(extra="forbid", strict=True)
-    suggestions: list[ContextSuggestion] = Field(max_length=500)
+    suggestions: list[object] = Field(max_length=MAX_SUGGESTIONS)
+
+
+class ContextSuggestedText(ContextSuggestionBatch):
+    suggestions: list[ContextSuggestion] = Field(max_length=MAX_SUGGESTIONS)
 
 
 class RejectedSuggestion(BaseModel):
     """Reason-only record: no model prose or source text is retained here."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
-    evidence_id: str = Field(min_length=1, max_length=128)
+    evidence_id: str | None = Field(min_length=1, max_length=128)
     reason: str = Field(min_length=1, max_length=64)
     start: int | None = Field(None, ge=0)
     end: int | None = Field(None, ge=0)
@@ -157,7 +178,7 @@ class SpellingDispositionRequest(BaseModel):
 
 class SpellingDispositionBatch(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    suggestions: list[IgnoredSuggestion] = Field(min_length=1, max_length=1000)
+    suggestions: list[IgnoredSuggestion] = Field(min_length=1, max_length=5000)
 
     @model_validator(mode="after")
     def unique_suggestions(self):
@@ -192,6 +213,7 @@ class DetectionResponse(BaseModel):
     pass_name: str = "char_ocr"
     parent_run_id: str | None = None
     batch_group_id: str | None = None
+    visual_verification: dict[str, Any] | None = None
 
 
 class SpellingCheckSummary(BaseModel):
@@ -205,6 +227,7 @@ class SpellingCheckSummary(BaseModel):
     pass_number: int = 1
     total_passes: int = 2
     pass_name: str = "char_ocr"
+    visual_verification: dict[str, Any] | None = None
 
 
 class SpellingStatusSummary(BaseModel):

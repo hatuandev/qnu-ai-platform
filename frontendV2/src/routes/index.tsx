@@ -137,7 +137,7 @@ function LandingPage() {
                 Nhơn
               </span>
             </div>
-            <div className="flex flex-wrap items-center justify-center gap-3 text-[11px] text-muted-foreground sm:gap-4 sm:text-xs">
+            <div className="flex flex-wrap items-center justify-center gap-3 text-xs text-muted-foreground sm:gap-4 ">
               <span className="flex items-center gap-1">
                 <MapPin className="size-3.5 shrink-0" />
                 170 An Dương Vương, TP. Quy Nhơn

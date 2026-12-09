@@ -61,6 +61,7 @@ async def resolve_workspace_access(
     *,
     required_roles: Iterable[str] | None = None,
     for_update: bool = False,
+    for_share: bool = False,
     allow_suspended: bool = False,
 ) -> Workspace:
     """Return the workspace when the actor may use it, else fail closed.
@@ -75,6 +76,8 @@ async def resolve_workspace_access(
     stmt = select(Workspace).where(Workspace.id == workspace_id)
     if for_update:
         stmt = stmt.with_for_update().execution_options(populate_existing=True)
+    elif for_share:
+        stmt = stmt.with_for_update(read=True).execution_options(populate_existing=True)
     workspace = (await db.execute(stmt)).scalar_one_or_none()
     if workspace is None:
         raise EntityNotFound("Không tìm thấy workspace.", code="workspace_not_found")

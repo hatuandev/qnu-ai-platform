@@ -70,5 +70,34 @@ def test_indivisible_table_still_reports_model_input_overflow():
     content, documents = fixture()
     content["source_tables"][0]["table"]["rows"][1][0]["text"] = "Nội dung " * 1000
     with pytest.raises(AppException) as exc:
-        build_chunks(content, documents, 8160, size=contextual_size(content, documents))
+        build_chunks(content, documents, 8160, size=contextual_size(content, documents, 8160))
     assert exc.value.code == "index_table_group_too_large"
+
+
+def test_single_row_table_with_heavy_column_annotations_slims_search_prefix_without_losing_metadata():
+    content, documents = fixture(6)
+    table = content["source_tables"][0]["table"]
+    table["rows"][1][0]["text"] = "Dữ liệu bảng nhiều cột " * 25
+    cit = content["source_tables"][0]["citation"]
+    annotations = [
+        {
+            "target": f"table:{cit}:column:{col}",
+            "values": {"data_year": 2026 + col, "issued_year": 2026, "program": f"Ngành {col}"},
+            "evidence": [],
+        }
+        for col in range(3)
+    ]
+    # Budget fits the compact single-row table fragment itself, but NOT with the full JSON prefix.
+    raw_chunks = build_chunks(content, documents, 2000, annotations)
+    heaviest_raw = max(len(c.text.encode("utf-8")) for c in raw_chunks if c.kind == "table")
+    maximum = heaviest_raw + 120
+
+    original = build_chunks(
+        content, documents, maximum, annotations, size=contextual_size(content, documents, maximum)
+    )
+    enriched = enrich(original, content, documents, maximum)
+    assert all(len(c.text.encode("utf-8")) <= maximum for c in enriched)
+    assert all(original_text(c) == old.text for c, old in zip(enriched, original, strict=True))
+    table_chunks = [c for c in enriched if c.kind == "table"]
+    assert table_chunks
+    assert all(len(c.structure["retrieval_metadata"]) == 3 for c in table_chunks)

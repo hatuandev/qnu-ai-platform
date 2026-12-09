@@ -1,16 +1,17 @@
 import { Link, useLocation } from "@tanstack/react-router";
 import {
+  ArrowUpDown,
+  BarChart3,
+  Binary,
   BookOpen,
   Bot,
-  ChevronLeft,
-  ChevronRight,
   LayoutDashboard,
   MessagesSquare,
+  ScanText,
   Server,
   Settings,
   Workflow,
 } from "lucide-react";
-import { Button } from "@/components/ui/button";
 import { useUiStore } from "@/lib/ui-store";
 import { cn } from "@/lib/utils";
 import { WorkspaceSwitcher } from "./workspace-switcher";
@@ -62,17 +63,42 @@ const navigationSections: NavSection[] = [
     ],
   },
   {
+    heading: "Hạ tầng AI",
+    items: [
+      {
+        title: "Nhà cung cấp",
+        href: "/modelops",
+        icon: Server,
+      },
+      {
+        title: "Embedding",
+        href: "/modelops/embedding",
+        icon: Binary,
+      },
+      {
+        title: "Reranker",
+        href: "/modelops/reranker",
+        icon: ArrowUpDown,
+      },
+      {
+        title: "OCR",
+        href: "/modelops/ocr",
+        icon: ScanText,
+      },
+      {
+        title: "Thống kê Token",
+        href: "/modelops/usage",
+        icon: BarChart3,
+      },
+    ],
+  },
+  {
     heading: "Hệ thống",
     items: [
       {
         title: "Tác vụ",
         href: "/operations",
         icon: Workflow,
-      },
-      {
-        title: "Nhà cung cấp",
-        href: "/modelops",
-        icon: Server,
       },
       {
         title: "Cài đặt",
@@ -90,28 +116,43 @@ export function AppSidebar({
   mobile?: boolean;
   onNavigate?: () => void;
 }) {
-  const { pathname } = useLocation();
-  const { sidebarCollapsed: desktopCollapsed, toggleSidebar } = useUiStore();
+  const { pathname, search } = useLocation();
+  const { sidebarCollapsed: desktopCollapsed } = useUiStore();
   const sidebarCollapsed = !mobile && desktopCollapsed;
+  const searchSection =
+    typeof (search as Record<string, unknown> | undefined)?.section === "string"
+      ? String((search as Record<string, unknown>).section)
+      : undefined;
+  const isModelOpsDetail =
+    pathname.startsWith("/modelops/") &&
+    !pathname.startsWith("/modelops/embedding") &&
+    !pathname.startsWith("/modelops/reranker") &&
+    !pathname.startsWith("/modelops/ocr") &&
+    !pathname.startsWith("/modelops/usage");
 
   return (
     <aside
       className={cn(
-        "relative flex h-full flex-col border-r border-border/60 bg-card transition-all duration-200 select-none",
+        "relative flex h-full flex-col border-r bg-background transition-all duration-200 select-none",
         mobile ? "w-full" : sidebarCollapsed ? "w-16" : "w-64",
       )}
     >
-      {/* Sidebar Header: Workspace Switcher */}
-      <div className="flex h-14 items-center border-b border-border/60 px-2.5">
+      {/* Sidebar Header: Workspace Switcher (KTX parity - no bottom border) */}
+      <div
+        className={cn(
+          "flex px-3 pt-2.5 pb-1",
+          sidebarCollapsed && "justify-center px-0",
+        )}
+      >
         <WorkspaceSwitcher collapsed={sidebarCollapsed} />
       </div>
 
       {/* Navigation Links */}
-      <div className="flex-1 overflow-y-auto px-3 py-4 space-y-6">
+      <div className="flex-1 overflow-y-auto px-3 py-3 space-y-5">
         {navigationSections.map((section, idx) => (
-          <div key={section.heading || idx} className="space-y-1">
+          <div key={section.heading || idx}>
             {section.heading && !sidebarCollapsed && (
-              <div className="px-2 py-1 text-[11px] font-medium tracking-wider uppercase text-muted-foreground/80">
+              <div className="mb-1.5 px-2.5 type-metadata font-semibold tracking-[0.08em] uppercase text-muted-foreground/80">
                 {section.heading}
               </div>
             )}
@@ -119,8 +160,21 @@ export function AppSidebar({
               {section.items.map((item) => {
                 const Icon = item.icon;
                 const isActive =
-                  pathname === item.href ||
-                  pathname.startsWith(`${item.href}/`);
+                  item.href === "/modelops"
+                    ? pathname === "/modelops" ||
+                      (isModelOpsDetail &&
+                        (!searchSection || searchSection === "chat"))
+                    : item.href === "/modelops/embedding"
+                      ? pathname.startsWith("/modelops/embedding") ||
+                        (isModelOpsDetail && searchSection === "embedding")
+                      : item.href === "/modelops/reranker"
+                        ? pathname.startsWith("/modelops/reranker") ||
+                          (isModelOpsDetail && searchSection === "rerank")
+                        : item.href === "/modelops/ocr"
+                          ? pathname.startsWith("/modelops/ocr") ||
+                            (isModelOpsDetail && searchSection === "ocr")
+                          : pathname === item.href ||
+                            pathname.startsWith(`${item.href}/`);
 
                 return (
                   <Link
@@ -129,24 +183,15 @@ export function AppSidebar({
                     onClick={onNavigate}
                     title={sidebarCollapsed ? item.title : undefined}
                     className={cn(
-                      "group flex items-center gap-3 rounded-md px-2.5 py-2 text-sm font-medium transition-colors",
-                      isActive
-                        ? "bg-primary/10 text-primary font-semibold"
-                        : "text-muted-foreground hover:bg-muted hover:text-foreground",
-                      sidebarCollapsed && "justify-center px-0",
+                      "relative flex h-[var(--sidebar-item-height)] w-full items-center gap-2.5 rounded-md px-2.5 text-left text-sm font-medium text-muted-foreground no-underline transition-colors hover:bg-accent hover:text-accent-foreground",
+                      isActive &&
+                        "bg-accent font-semibold text-accent-foreground before:absolute before:inset-y-2 before:-left-[9px] before:w-0.5 before:rounded-full before:bg-primary",
+                      sidebarCollapsed && "justify-center px-0 before:hidden",
                     )}
                   >
-                    <Icon
-                      className={cn(
-                        "size-4 shrink-0 transition-colors",
-                        isActive
-                          ? "text-primary"
-                          : "text-muted-foreground group-hover:text-foreground",
-                      )}
-                      strokeWidth={1.75}
-                    />
+                    <Icon className="size-4 shrink-0" />
                     {!sidebarCollapsed && (
-                      <span className="truncate flex-1">{item.title}</span>
+                      <span className="truncate">{item.title}</span>
                     )}
                   </Link>
                 );
@@ -156,42 +201,26 @@ export function AppSidebar({
         ))}
       </div>
 
-      {/* Sidebar Footer with Collapse Toggle */}
-      <div className="border-t border-border/60 p-3 flex items-center justify-between">
-        {!sidebarCollapsed && (
-          <div className="flex items-center gap-2 overflow-hidden px-1">
-            <div className="size-7 rounded-full bg-primary/15 text-primary flex items-center justify-center text-xs font-semibold">
+      {/* Sidebar Footer: Account Info (KTX parity - collapse button lives on Topbar) */}
+      <div className="border-t px-3 py-2.5 flex items-center">
+        {!sidebarCollapsed ? (
+          <div className="flex items-center gap-2.5 overflow-hidden px-1.5">
+            <div className="size-8 shrink-0 rounded-full bg-secondary text-secondary-foreground flex items-center justify-center text-xs font-semibold">
               QN
             </div>
             <div className="flex flex-col min-w-0">
-              <span className="truncate text-xs font-medium text-foreground">
+              <span className="truncate text-sm font-semibold text-foreground">
                 Quản trị viên
               </span>
-              <span className="truncate text-[10px] text-muted-foreground">
+              <span className="truncate text-xs text-muted-foreground">
                 dev@qnu.edu.vn
               </span>
             </div>
           </div>
-        )}
-        {!mobile && (
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={toggleSidebar}
-            className={cn(
-              "size-8 p-0 text-muted-foreground hover:text-foreground",
-              sidebarCollapsed && "mx-auto",
-            )}
-            aria-label={
-              sidebarCollapsed ? "Mở rộng thanh bên" : "Thu gọn thanh bên"
-            }
-          >
-            {sidebarCollapsed ? (
-              <ChevronRight className="size-4" />
-            ) : (
-              <ChevronLeft className="size-4" />
-            )}
-          </Button>
+        ) : (
+          <div className="mx-auto size-8 rounded-full bg-secondary text-secondary-foreground flex items-center justify-center text-xs font-semibold">
+            QN
+          </div>
         )}
       </div>
     </aside>

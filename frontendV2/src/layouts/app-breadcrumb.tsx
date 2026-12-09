@@ -15,8 +15,26 @@ type BreadcrumbEntry = {
   to?: string;
 };
 
+function getModelOpsSectionMeta(section?: string | null): {
+  label: string;
+  to: string;
+} {
+  switch (section) {
+    case "embedding":
+      return { label: "Embedding", to: "/modelops/embedding" };
+    case "rerank":
+    case "reranker":
+      return { label: "Reranker", to: "/modelops/reranker" };
+    case "ocr":
+      return { label: "OCR", to: "/modelops/ocr" };
+    default:
+      return { label: "Nhà cung cấp", to: "/modelops" };
+  }
+}
+
 function getRouteCrumbs(
   pathname: string,
+  searchStr: string,
   workspaceName?: string,
 ): BreadcrumbEntry[] {
   const rootLabel = workspaceName || "QNU AI Platform";
@@ -52,7 +70,30 @@ function getRouteCrumbs(
   }
 
   if (pathname.startsWith("/modelops")) {
-    crumbs.push({ label: "Nhà cung cấp" });
+    if (pathname === "/modelops" || pathname === "/modelops/") {
+      crumbs.push({ label: "Nhà cung cấp" });
+      return crumbs;
+    }
+    if (pathname.startsWith("/modelops/embedding")) {
+      crumbs.push({ label: "Embedding" });
+      return crumbs;
+    }
+    if (pathname.startsWith("/modelops/reranker")) {
+      crumbs.push({ label: "Reranker" });
+      return crumbs;
+    }
+    if (pathname.startsWith("/modelops/ocr")) {
+      crumbs.push({ label: "OCR" });
+      return crumbs;
+    }
+    if (pathname.startsWith("/modelops/usage")) {
+      crumbs.push({ label: "Thống kê Token" });
+      return crumbs;
+    }
+    const sectionParam = new URLSearchParams(searchStr).get("section");
+    const parent = getModelOpsSectionMeta(sectionParam);
+    crumbs.push({ label: parent.label, to: parent.to });
+    crumbs.push({ label: "Chi tiết kết nối" });
     return crumbs;
   }
 
@@ -76,13 +117,13 @@ function getRouteCrumbs(
 }
 
 export function AppBreadcrumb() {
-  const { pathname } = useLocation();
+  const { pathname, searchStr } = useLocation();
   const activeWorkspace = useUiStore((s) => s.activeWorkspace);
-  const crumbs = getRouteCrumbs(pathname, activeWorkspace?.name);
+  const crumbs = getRouteCrumbs(pathname, searchStr, activeWorkspace?.name);
 
   return (
     <Breadcrumb className="min-w-0">
-      <BreadcrumbList className="gap-1.5 sm:gap-2 text-xs">
+      <BreadcrumbList className="type-supporting gap-1.5 text-muted-foreground">
         {crumbs.map((crumb, index) => {
           const isLast = index === crumbs.length - 1;
 
@@ -94,14 +135,14 @@ export function AppBreadcrumb() {
                 className={isLast ? "min-w-0" : "hidden md:inline-flex"}
               >
                 {isLast || !crumb.to ? (
-                  <BreadcrumbPage className="font-semibold text-foreground truncate max-w-[200px] sm:max-w-[320px]">
+                  <BreadcrumbPage className="font-medium text-foreground truncate max-w-[200px] sm:max-w-[320px]">
                     {crumb.label}
                   </BreadcrumbPage>
                 ) : (
                   <BreadcrumbLink asChild>
                     <Link
                       to={crumb.to}
-                      className="text-muted-foreground hover:text-primary transition-colors truncate max-w-[160px] sm:max-w-[240px]"
+                      className="text-muted-foreground hover:text-foreground transition-colors truncate max-w-[160px] sm:max-w-[240px]"
                     >
                       {crumb.label}
                     </Link>
@@ -110,9 +151,7 @@ export function AppBreadcrumb() {
               </BreadcrumbItem>
 
               {!isLast && (
-                <BreadcrumbSeparator className="hidden md:inline-flex text-muted-foreground/40">
-                  /
-                </BreadcrumbSeparator>
+                <BreadcrumbSeparator className="hidden md:inline-flex text-muted-foreground" />
               )}
             </Fragment>
           );

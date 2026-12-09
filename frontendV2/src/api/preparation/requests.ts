@@ -5,6 +5,7 @@
 import { v1Client } from "../v1-client";
 import { preparationPaths } from "./endpoints";
 import type {
+  PreparationBatchStatusResponse,
   PreparationCreatedResponse,
   PreparationIntent,
   PreparationRequestInput,
@@ -65,6 +66,18 @@ export async function cancelPreparationIntent(
   return v1Client.post<PreparationIntent>(
     preparationPaths.cancel(workspaceId, collectionId, intentId),
     {},
+    options,
+  );
+}
+
+export async function getPreparationBatchStatus(
+  workspaceId: string,
+  intentIds: string[],
+  options?: { signal?: AbortSignal },
+): Promise<PreparationBatchStatusResponse> {
+  return v1Client.post<PreparationBatchStatusResponse>(
+    preparationPaths.batchStatus(workspaceId),
+    { intent_ids: intentIds.slice(0, 100) },
     options,
   );
 }

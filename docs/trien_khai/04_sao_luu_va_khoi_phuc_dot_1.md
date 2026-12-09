@@ -32,7 +32,9 @@ Không bao gồm lịch sử S3 version bị thay thế/delete marker, Redis cac
 | `BACKUP_DRILL_ENABLED` | `false`; bật `true` trên host có Docker để dùng nút khôi phục thử |
 | `APP_IMAGE_TAG` | Release triển khai ghi trong manifest; phải giữ image/source và migration tương ứng riêng |
 
-Nơi lưu không được là thư mục gốc, working directory hoặc nằm trong prefix dữ liệu sẽ capture. Cần cấu hình storage đúng nơi app thực sự ghi; không tự dò/copy toàn bộ máy hay cả `.env`. Production Dockerfile có pg_dump/pg_restore 16 và các thư viện cần thiết, nhưng image build chưa được kiểm chứng trong phiên này.
+Nơi lưu không được là thư mục gốc, working directory hoặc nằm trong prefix dữ liệu sẽ capture. Cần cấu hình storage đúng nơi app thực sự ghi; không tự dò/copy toàn bộ máy hay cả `.env`.
+
+Image `backendV1` đóng gói `pg_dump` và `pg_restore` 16. Khi xem trước tệp `.dump` trong API V1, `pg_restore` đọc dữ liệu và tạo lệnh SQL để kiểm tra tính toàn vẹn. Chế độ xem trước không kết nối vào DB. Với backend chạy trực tiếp trên Windows, cần có `pg_restore` tương thích trong `PATH`; nếu thiếu, API trả `pg_restore_unavailable`. Kiểm tra này xác nhận khả năng đọc bản sao. Bước khôi phục thử vẫn xác nhận dữ liệu và schema ở môi trường đích.
 
 Không gắn Docker socket vào backend production để bật drill. Hãy tải `.qnubak` rồi dùng CLI trên máy vận hành có Docker. Drill dùng image PostgreSQL cùng major, image ID của `qnu_qdrant`/`qnu_minio` hiện có; PostgreSQL image cần sẵn local (`--pull=never`). Qdrant sandbox phải đúng version ghi trong manifest. Endpoint S3/Qdrant live có thể ở xa; drill hiện cần các container tham chiếu local để xác định image.
 

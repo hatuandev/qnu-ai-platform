@@ -22,16 +22,21 @@ export function AddModelDialog({
   onOpenChange,
   connection,
   prefillModelName,
+  defaultCapability,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   connection: Connection;
   prefillModelName?: string;
+  defaultCapability?: Capability;
 }) {
   const addModelMutation = useAddModelMutation(connection.id);
 
   const [modelName, setModelName] = useState("");
-  const [capabilities, setCapabilities] = useState<Capability[]>(["chat"]);
+  const [displayName, setDisplayName] = useState("");
+  const [capabilities, setCapabilities] = useState<Capability[]>([
+    defaultCapability ?? "chat",
+  ]);
   const [contextWindow, setContextWindow] = useState<number | "">("");
   const [maxOutput, setMaxOutput] = useState<number | "">("");
   const [embeddingDimension, setEmbeddingDimension] = useState<number | "">("");
@@ -40,22 +45,26 @@ export function AddModelDialog({
   useEffect(() => {
     if (open) {
       setModelName(prefillModelName || "");
-      // Auto-detect sensible capabilities based on model name
-      const lower = (prefillModelName || "").toLowerCase();
-      if (lower.includes("embed") || lower.includes("bge")) {
-        setCapabilities(["embedding"]);
-        setEmbeddingDimension(1536);
-      } else if (lower.includes("rerank")) {
-        setCapabilities(["rerank"]);
-      } else if (lower.includes("ocr") || lower.includes("mineru")) {
-        setCapabilities(["ocr"]);
+      setDisplayName("");
+      if (defaultCapability) {
+        setCapabilities([defaultCapability]);
       } else {
-        setCapabilities(["chat"]);
+        const lower = (prefillModelName || "").toLowerCase();
+        if (lower.includes("rerank")) {
+          setCapabilities(["rerank"]);
+        } else if (lower.includes("embed") || lower.includes("bge")) {
+          setCapabilities(["embedding"]);
+        } else if (lower.includes("ocr") || lower.includes("mineru")) {
+          setCapabilities(["ocr"]);
+        } else {
+          setCapabilities(["chat"]);
+        }
       }
+      setEmbeddingDimension("");
       setContextWindow("");
       setMaxOutput("");
     }
-  }, [open, prefillModelName]);
+  }, [open, prefillModelName, defaultCapability]);
 
   const toggleCapability = (cap: Capability) => {
     setCapabilities((prev) =>
@@ -88,6 +97,7 @@ export function AddModelDialog({
 
       await addModelMutation.mutateAsync({
         model_name: modelName.trim(),
+        display_name: displayName.trim() || undefined,
         capabilities,
         token_limits: tokenLimits,
         embedding_dimension:
@@ -145,39 +155,71 @@ export function AddModelDialog({
             </Field>
 
             <Field>
+              <FieldLabel htmlFor="model-display-name">
+                Tên hiển thị (tùy chọn)
+              </FieldLabel>
+              <Input
+                id="model-display-name"
+                value={displayName}
+                onChange={(e) => setDisplayName(e.target.value)}
+                maxLength={120}
+                placeholder="VD: QNU Smart, Gemini Flash... (để trống dùng Model Name)"
+              />
+              <FieldDescription>
+                Tên thân thiện hiển thị cho người dùng trong giao diện trò
+                chuyện.
+              </FieldDescription>
+            </Field>
+
+            <Field>
               <FieldLabel>Năng lực xử lý (Capabilities) *</FieldLabel>
-              <div className="grid grid-cols-2 gap-2 pt-1">
-                {(Object.keys(CAPABILITY_LABELS) as Capability[]).map((cap) => {
-                  const meta = CAPABILITY_LABELS[cap];
-                  const checked = capabilities.includes(cap);
-                  return (
-                    <label
-                      key={cap}
-                      htmlFor={`cap-${cap}`}
-                      className={`flex items-start gap-2.5 p-2.5 rounded-lg border text-xs cursor-pointer transition-colors ${
-                        checked
-                          ? "border-primary/40 bg-primary/5"
-                          : "border-border/60 hover:bg-muted/30"
-                      }`}
-                    >
-                      <Checkbox
-                        id={`cap-${cap}`}
-                        checked={checked}
-                        onCheckedChange={() => toggleCapability(cap)}
-                        className="mt-0.5"
-                      />
-                      <div className="min-w-0">
-                        <span className="font-semibold block">
-                          {meta.label}
-                        </span>
-                        <span className="text-[11px] text-muted-foreground line-clamp-2">
-                          {meta.description}
-                        </span>
-                      </div>
-                    </label>
-                  );
-                })}
-              </div>
+              {defaultCapability ? (
+                <div className="flex items-start gap-2.5 p-2.5 rounded-lg border border-primary/40 bg-primary/5 text-xs">
+                  <div className="min-w-0">
+                    <span className="font-semibold block text-foreground">
+                      {CAPABILITY_LABELS[defaultCapability].label}
+                    </span>
+                    <span className="text-xs text-muted-foreground">
+                      {CAPABILITY_LABELS[defaultCapability].description}
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 gap-2 pt-1">
+                  {(Object.keys(CAPABILITY_LABELS) as Capability[]).map(
+                    (cap) => {
+                      const meta = CAPABILITY_LABELS[cap];
+                      const checked = capabilities.includes(cap);
+                      return (
+                        <label
+                          key={cap}
+                          htmlFor={`cap-${cap}`}
+                          className={`flex items-start gap-2.5 p-2.5 rounded-lg border text-xs cursor-pointer transition-colors ${
+                            checked
+                              ? "border-primary/40 bg-primary/5"
+                              : "border-border/60 hover:bg-muted/30"
+                          }`}
+                        >
+                          <Checkbox
+                            id={`cap-${cap}`}
+                            checked={checked}
+                            onCheckedChange={() => toggleCapability(cap)}
+                            className="mt-0.5"
+                          />
+                          <div className="min-w-0">
+                            <span className="font-semibold block">
+                              {meta.label}
+                            </span>
+                            <span className="text-xs text-muted-foreground line-clamp-2">
+                              {meta.description}
+                            </span>
+                          </div>
+                        </label>
+                      );
+                    },
+                  )}
+                </div>
+              )}
             </Field>
 
             <div className="grid grid-cols-2 gap-4">

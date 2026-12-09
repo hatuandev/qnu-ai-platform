@@ -149,7 +149,7 @@ function CommandShortcut({
   return (
     <span
       className={cn(
-        "ml-auto hidden sm:inline-flex items-center gap-1 rounded-md border border-border/70 bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] font-medium tracking-tight text-muted-foreground transition-opacity",
+        "ml-auto hidden sm:inline-flex items-center gap-1 rounded-md border border-border/70 bg-muted/60 px-1.5 py-0.5 font-mono text-xs font-medium tracking-tight text-muted-foreground transition-opacity",
         className,
       )}
       {...props}

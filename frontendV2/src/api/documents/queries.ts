@@ -3,6 +3,7 @@
  */
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { knowledgeKeys } from "@/api/knowledge/queries";
 import {
   commitDecision,
   createCompiledDocument,
@@ -224,6 +225,25 @@ export function useRegisterCompiledDocumentVersionMutation(
             variables.documentId,
           ),
         });
+        void queryClient.invalidateQueries({
+          queryKey: [
+            ...knowledgeKeys.all,
+            "sources",
+            workspaceId,
+            collectionId,
+          ],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: [...knowledgeKeys.all, "source", workspaceId, collectionId],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: [
+            ...knowledgeKeys.all,
+            "sourceSummary",
+            workspaceId,
+            collectionId,
+          ],
+        });
       }
     },
   });
@@ -295,6 +315,25 @@ export function useCommitDecisionMutation(
         });
         void queryClient.invalidateQueries({
           queryKey: documentKeys.list(workspaceId, collectionId),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: [
+            ...knowledgeKeys.all,
+            "sources",
+            workspaceId,
+            collectionId,
+          ],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: [...knowledgeKeys.all, "source", workspaceId, collectionId],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: [
+            ...knowledgeKeys.all,
+            "sourceSummary",
+            workspaceId,
+            collectionId,
+          ],
         });
       }
     },

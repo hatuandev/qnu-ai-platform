@@ -98,3 +98,30 @@ def decode_dev_token(token: str) -> AuthActor:
         roles=list(payload.get("roles") or []),
         permissions=list(payload.get("permissions") or []),
     )
+
+
+def verify_actor_password(actor: AuthActor, password: str) -> None:
+    """Verify the current actor's login password for sensitive operations (e.g., secret export).
+
+    Raises HTTP 403 (not 401) so callers do not invalidate the active session on a typo.
+    """
+    if not password or not password.strip():
+        raise AppException(
+            "Vui lòng nhập mật khẩu hiện tại để xác nhận.",
+            code="invalid_password",
+            status_code=403,
+        )
+    settings = get_settings()
+    if actor.actor_id == DEV_ADMIN_ACTOR_ID:
+        expected = settings.DEV_ACCESS_PASSWORD or ""
+        if expected and hmac.compare_digest(password.encode("utf-8"), expected.encode("utf-8")):
+            return
+    else:
+        matched = resolve_seed_actor(password)
+        if matched is not None and matched.actor_id == actor.actor_id:
+            return
+    raise AppException(
+        "Mật khẩu xác nhận không đúng.",
+        code="invalid_password",
+        status_code=403,
+    )

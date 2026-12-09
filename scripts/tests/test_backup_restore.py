@@ -298,6 +298,217 @@ class BackupRestoreTests(unittest.TestCase):
         self.assertEqual(qdrant_headers(""), {})
         self.assertEqual(qdrant_headers("secret-qdrant-key"), {"api-key": "secret-qdrant-key"})
 
+    def test_compute_qdrant_target_hash_matches_qdrant_adapter(self):
+        from restore_system import compute_qdrant_target_hash
+
+        from qnu.adapters.vector.qdrant import QdrantVectorStore
+
+        for url in ("http://127.0.0.1:6333", "http://127.0.0.1:6333/", "http://qnu-qdrant:6333"):
+            self.assertEqual(
+                compute_qdrant_target_hash(url),
+                QdrantVectorStore(url).target_hash,
+            )
+
+    def test_reconcile_restored_vector_target_hashes_updates_db_and_reseals_manifest(self):
+        import asyncio
+        import hashlib
+        from unittest.mock import patch
+
+        from restore_system import (
+            compute_qdrant_target_hash,
+            reconcile_restored_vector_target_hashes,
+        )
+
+        old_hash = compute_qdrant_target_hash("http://qnu-qdrant:6333")
+        old_cfg = {"embedding_model": "@cf/baai/bge-m3", "vector_target_hash": old_hash}
+        old_manifest = {
+            "schema_version": "qnu.index.manifest/v1",
+            "run_id": "idx_1",
+            "config": old_cfg,
+            "dimension": 1024,
+        }
+        old_payload = json.dumps(old_manifest, sort_keys=True).encode("utf-8")
+        old_sha = hashlib.sha256(old_payload).hexdigest()
+        old_key = f"v1/workspaces/ws1/index/idx_1/manifest/{old_sha}.json"
+
+        store: dict[str, bytes] = {old_key: old_payload}
+        updates: list[tuple] = []
+
+        class FakeBlob:
+            async def get_bytes(self, key: str) -> bytes:
+                return store[key]
+
+            async def put_bytes(self, key: str, data: bytes, content_type: str) -> None:
+                store[key] = data
+
+        class FakeConn:
+            async def fetchval(self, sql: str):
+                return "kb_index_runs"
+
+            async def fetch(self, sql: str, *args):
+                return [
+                    {
+                        "id": "idx_1",
+                        "workspace_id": "ws1",
+                        "vector_collection": "qnu_v1_idx_abc",
+                        "config": json.dumps(old_cfg),
+                        "manifest_key": old_key,
+                        "manifest_sha256": old_sha,
+                    }
+                ]
+
+            async def execute(self, sql: str, *args):
+                updates.append(args)
+
+            async def close(self):
+                pass
+
+        async def fake_connect(dsn: str):
+            return FakeConn()
+
+        with patch("asyncpg.connect", side_effect=fake_connect):
+            res = asyncio.run(
+                reconcile_restored_vector_target_hashes(
+                    "postgresql+asyncpg://u:p@127.0.0.1/db",
+                    "http://127.0.0.1:6333/",
+                    ["qnu_v1_idx_abc", "qnu_v1_idx_abc"],
+                    blob_store=FakeBlob(),
+                )
+            )
+
+        expected_hash = compute_qdrant_target_hash("http://127.0.0.1:6333")
+        self.assertEqual(res["target_hash"], expected_hash)
+        self.assertEqual(res["updated_runs"], 1)
+        self.assertEqual(res["run_ids"], ["idx_1"])
+        self.assertEqual(len(updates), 1)
+        new_cfg_json, new_key, new_sha, updated_id = updates[0]
+        self.assertEqual(updated_id, "idx_1")
+        self.assertEqual(json.loads(new_cfg_json)["vector_target_hash"], expected_hash)
+        self.assertIn(new_key, store)
+        self.assertEqual(hashlib.sha256(store[new_key]).hexdigest(), new_sha)
+        self.assertEqual(json.loads(store[new_key])["config"]["vector_target_hash"], expected_hash)
+
+    def test_minio_backup_verify_and_delta_restore_roundtrip(self):
+        import hashlib
+
+        from backup_system import backup_minio_bucket
+        from restore_system import restore_minio_bucket
+
+        class FakeS3:
+            def __init__(self, initial: dict[str, tuple[bytes, str]] | None = None):
+                self.buckets: dict[str, dict[str, tuple[bytes, str]]] = {
+                    "qnu-ai-documents": dict(initial or {})
+                }
+                self.upload_calls: list[str] = []
+
+            def head_bucket(self, Bucket: str):
+                if Bucket not in self.buckets:
+                    raise RuntimeError("NoSuchBucket")
+
+            def create_bucket(self, Bucket: str):
+                self.buckets.setdefault(Bucket, {})
+
+            def get_paginator(self, op: str):
+                assert op == "list_objects_v2"
+                parent = self
+
+                class _Pag:
+                    def paginate(self, Bucket: str, Prefix: str = ""):
+                        items = []
+                        for k, (body, _ct) in sorted(parent.buckets.get(Bucket, {}).items()):
+                            if Prefix and not k.startswith(Prefix):
+                                continue
+                            items.append(
+                                {
+                                    "Key": k,
+                                    "Size": len(body),
+                                    "ETag": f'"{hashlib.md5(body).hexdigest()}"',
+                                }
+                            )
+                        yield {"Contents": items}
+
+                return _Pag()
+
+            def get_object(self, Bucket: str, Key: str):
+                body, ct = self.buckets[Bucket][Key]
+                return {
+                    "Body": io.BytesIO(body),
+                    "ContentLength": len(body),
+                    "ETag": f'"{hashlib.md5(body).hexdigest()}"',
+                    "ContentType": ct,
+                }
+
+            def upload_fileobj(self, fileobj, Bucket: str, Key: str, ExtraArgs=None):
+                data = fileobj.read()
+                ct = (ExtraArgs or {}).get("ContentType", "application/octet-stream")
+                self.buckets.setdefault(Bucket, {})[Key] = (data, ct)
+                self.upload_calls.append(Key)
+
+        src = FakeS3(
+            {
+                "v1/workspaces/ws1/index/idx_1/manifest/a.json": (b'{"ok":true}', "application/json"),
+                "v1/workspaces/ws1/docs/sample.pdf": (b"%PDF-1.7 sample", "application/pdf"),
+            }
+        )
+        cfg = {"storage_driver": "s3", "endpoint": "http://127.0.0.1:9000", "bucket": "qnu-ai-documents"}
+        backup_dir = self.root_path / "20261207_234500"
+        info = backup_minio_bucket(cfg, backup_dir / "minio", client=src)
+        self.assertEqual(info["object_count"], 2)
+
+        manifest = {
+            "schema_version": "qnu.system-backup/v1",
+            "backup_id": "backup_minio_test",
+            "created_at": "2026-12-07T23:45:00+00:00",
+            "target": "minio",
+            "alembic_head": None,
+            "items": [
+                {
+                    "kind": "minio_manifest",
+                    "bucket": info["bucket"],
+                    "path": info["manifest_file"],
+                    "size_bytes": info["manifest_size_bytes"],
+                    "sha256": info["manifest_sha256"],
+                    "object_count": info["object_count"],
+                },
+                {
+                    "kind": "minio",
+                    "bucket": info["bucket"],
+                    "path": info["tar_file"],
+                    "manifest_path": info["manifest_file"],
+                    "format": "tar",
+                    "size_bytes": info["tar_size_bytes"],
+                    "sha256": info["tar_sha256"],
+                    "object_count": info["object_count"],
+                    "total_object_bytes": info["total_object_bytes"],
+                },
+            ],
+        }
+        (backup_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        report = verify_backup(backup_dir)
+        self.assertEqual(report["status"], "verified")
+
+        # Restore into target that already has 1 identical object -> only 1 missing object uploaded
+        dst = FakeS3(
+            {
+                "v1/workspaces/ws1/docs/sample.pdf": (b"%PDF-1.7 sample", "application/pdf"),
+            }
+        )
+        res1 = restore_minio_bucket(cfg, backup_dir, manifest["items"][1], client=dst)
+        self.assertEqual(res1["uploaded_objects"], 1)
+        self.assertEqual(res1["skipped_objects"], 1)
+        self.assertEqual(dst.upload_calls, ["v1/workspaces/ws1/index/idx_1/manifest/a.json"])
+        self.assertEqual(
+            dst.buckets["qnu-ai-documents"]["v1/workspaces/ws1/index/idx_1/manifest/a.json"],
+            (b'{"ok":true}', "application/json"),
+        )
+
+        # Force overwrite re-uploads both objects
+        res2 = restore_minio_bucket(cfg, backup_dir, manifest["items"][1], overwrite=True, client=dst)
+        self.assertEqual(res2["uploaded_objects"], 2)
+        self.assertEqual(res2["skipped_objects"], 0)
+
+
+
 
 if __name__ == "__main__":
     unittest.main()

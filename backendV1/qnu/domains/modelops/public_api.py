@@ -20,13 +20,15 @@ from qnu.domains.modelops.capacity.service import (
     resolve_model_capacity,
 )
 from qnu.domains.modelops.catalog.service import catalog_service
-from qnu.domains.modelops.keys.scope import key_scope
+from qnu.domains.modelops.keys.scope import credential_owner, key_scope
 from qnu.domains.modelops.models import Provider, ProviderKey
 from qnu.domains.modelops.reasoning import (
     EXTRA_CONFIG_KEY,
+    ReasoningLevel,
     ReasoningPolicy,
     parse_policy,
     resolve_directive,
+    resolve_directive_for,
     trace_for,
 )
 from qnu.domains.modelops.registry import transport_for
@@ -51,10 +53,10 @@ OPTIONAL_CHAT_UNAVAILABLE_CODES = frozenset(
 )
 
 
-def _wait_for_completion(provider: Provider) -> bool:
+def _wait_for_completion(provider: Provider, owner: Provider | None = None) -> bool:
     from qnu.domains.modelops.resilience.service import effective_policy
 
-    return effective_policy(provider).wait_for_completion
+    return effective_policy(provider, owner).wait_for_completion
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +128,10 @@ class OcrRuntime:
         """Declared parameter for this model, or None to keep the server default."""
         return resolve_directive(self.reasoning_policy)
 
+    def reasoning_directive_for(self, preferred_level: ReasoningLevel = "off"):
+        """Resolved verified parameter preferring ``preferred_level`` for non-reasoning tasks."""
+        return resolve_directive_for(self.reasoning_policy, preferred_level)
+
     def reasoning_trace(self) -> dict[str, Any]:
         """Explain what was sent: applied parameter or the reason it was not."""
         return trace_for(self.reasoning_policy)
@@ -151,16 +157,20 @@ async def assert_provider_allowed(
 
 async def _active_key(db: AsyncSession, provider_id: str) -> ProviderKey | None:
     provider = await db.get(Provider, provider_id)
+    if provider is None:
+        return None
+    owner = await credential_owner(db, provider.id)
+    scope = key_scope(provider, owner_id=owner.id)
     stmt = (
         select(ProviderKey)
-        .where(key_scope(provider), ProviderKey.status == "active")
+        .where(scope, ProviderKey.status == "active")
         .order_by(ProviderKey.priority.asc(), ProviderKey.created_at.asc())
         .limit(1)
     )
     from qnu.domains.modelops.resilience.service import effective_policy
 
-    provider = await db.get(Provider, provider_id)
-    if provider is not None and effective_policy(provider).key_pool_enabled:
+    pool_enabled = effective_policy(provider, owner).key_pool_enabled
+    if pool_enabled:
         stmt = stmt.where(
             or_(
                 ProviderKey.cooldown_until.is_(None),
@@ -168,11 +178,11 @@ async def _active_key(db: AsyncSession, provider_id: str) -> ProviderKey | None:
             )
         )
     key = (await db.execute(stmt)).scalars().first()
-    if key is None and provider is not None and effective_policy(provider).key_pool_enabled:
+    if key is None and pool_enabled:
         existing = await db.scalar(
             select(ProviderKey.id)
             .where(
-                key_scope(provider),
+                scope,
                 ProviderKey.status == "active",
             )
             .limit(1)
@@ -217,6 +227,7 @@ async def resolve_ocr_runtime(
         raise DependencyUnavailable(
             "Không giải mã được credential OCR.", code="ocr_credentials_unreadable"
         ) from exc
+    owner = await db.get(Provider, provider.parent_id) if provider.parent_id else None
     return OcrRuntime(
         workspace_id=workspace_id,
         session_factory=async_sessionmaker(db.bind, expire_on_commit=False),
@@ -231,7 +242,7 @@ async def resolve_ocr_runtime(
         extra=extra,
         token_limits=capacity.token_limits,
         capacity_status=capacity.status,
-        wait_for_completion=_wait_for_completion(provider)
+        wait_for_completion=_wait_for_completion(provider, owner)
         if provider.provider_type == "mineru"
         else False,
     )
@@ -278,6 +289,7 @@ async def resolve_chat_runtime(
         ) from exc
     capacity = read_capacity(provider)
     effective = operational_budget(capacity, "chat")
+    owner = await db.get(Provider, provider.parent_id) if provider.parent_id else None
     return ChatRuntime(
         workspace_id=workspace_id,
         session_factory=async_sessionmaker(db.bind, expire_on_commit=False),
@@ -293,7 +305,7 @@ async def resolve_chat_runtime(
         capacity_status="provisional" if effective.status == "provisional" else capacity.status,
         operational_budget=effective,
         reasoning_policy=parse_policy((provider.extra_config or {}).get(EXTRA_CONFIG_KEY)),
-        wait_for_completion=_wait_for_completion(provider),
+        wait_for_completion=_wait_for_completion(provider, owner),
     )
 
 

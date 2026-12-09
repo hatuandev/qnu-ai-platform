@@ -28,6 +28,8 @@ export const TURN_ERROR_TEXT: Record<string, string> = {
     "Trợ lý cần bạn nêu rõ phạm vi (ngành/khóa/năm dữ liệu) trước khi trả lời.",
   chat_provider_changed:
     "Mô hình của trợ lý đã thay đổi trong khi xử lý; hãy gửi lại câu hỏi.",
+  conversation_model_unavailable:
+    "Mô hình AI bạn chọn vừa ngừng hiển thị cho trợ lý này.",
   conversation_route_invalid:
     "Bước điều phối câu hỏi trả về kết quả không hợp lệ.",
   answer_context_budget_exceeded:
@@ -56,7 +58,7 @@ export function ResolvedContextNotice({
   if (!res || orig === res) return null;
 
   return (
-    <div className="flex items-center gap-2 rounded-md border border-primary/20 bg-primary/5 px-2.5 py-1 text-[11px] text-muted-foreground animate-in fade-in-50 duration-200">
+    <div className="flex items-center gap-2 rounded-md border border-primary/20 bg-primary/5 px-2.5 py-1 text-xs text-muted-foreground animate-in fade-in-50 duration-200">
       <Sparkles className="size-3 text-primary shrink-0" />
       <span className="font-medium text-foreground">Ngữ cảnh làm rõ:</span>{" "}
       <span
@@ -72,77 +74,60 @@ export function ResolvedContextNotice({
 function directReplyBody(
   reply: DirectReply,
   onPromptClick?: (prompt: string) => void,
+  suggestedPrompts: string[] = [],
 ) {
   const isSocial = reply.route === "greeting" || reply.route === "courtesy";
   const isDirectChat = reply.route === "direct_chat";
+  const showRouteNotice =
+    reply.route === "guardrail" || reply.route === "protected_request";
   const rawAnswer = stripDocumentMarkers(reply.answer?.trim() || "");
   const displayAnswer =
     rawAnswer && rawAnswer !== "{}"
       ? rawAnswer
       : "Tôi đã ghi nhận câu hỏi của bạn. Về nội dung này, bạn có thể diễn đạt cụ thể hơn hoặc cung cấp thêm chi tiết để mình hỗ trợ chính xác nhất nhé.";
+  const promptsToShow = suggestedPrompts
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .slice(0, 3);
 
   return (
     <div className="space-y-3">
       <div className="space-y-2">
-        <Badge variant="secondary" className="h-4 px-1.5 text-[10px] font-normal">
-          {isDirectChat
-            ? "Hội thoại trực tiếp với mô hình AI"
-            : `Trả lời trực tiếp · ${DIRECT_ROUTE_TEXT[reply.route]}`}
-        </Badge>
+        {showRouteNotice ? (
+          <Badge variant="secondary" className="h-5 px-2 text-xs font-normal">
+            {DIRECT_ROUTE_TEXT[reply.route]}
+          </Badge>
+        ) : null}
         {isDirectChat ? (
-          <div className="text-sm leading-relaxed text-foreground">
+          <div className="text-sm leading-7 text-foreground">
             <MarkdownContent content={displayAnswer} />
           </div>
         ) : (
-          <p className="whitespace-pre-wrap text-sm leading-relaxed text-foreground">
+          <p className="whitespace-pre-wrap text-sm leading-7 text-foreground">
             {displayAnswer}
           </p>
         )}
       </div>
 
-      {isSocial && onPromptClick && (
-        <div className="pt-1.5 space-y-1.5 border-t border-border/40">
-          <p className="text-[11px] font-medium text-muted-foreground flex items-center gap-1">
-            <Sparkles className="size-3 text-primary" />
-            <span>Chủ đề nổi bật bạn có thể tra cứu ngay:</span>
+      {isSocial && onPromptClick && promptsToShow.length > 0 ? (
+        <div className="space-y-2 pt-2 border-t border-border/40">
+          <p className="text-xs font-medium text-muted-foreground">
+            Gợi ý câu hỏi nhanh
           </p>
           <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              onClick={() =>
-                onPromptClick(
-                  "Chỉ tiêu tuyển sinh ngành Sư phạm Lịch sử - Địa lý năm 2024 và 2025 là bao nhiêu?",
-                )
-              }
-              className="inline-flex items-center gap-1.5 rounded-lg border border-border/60 bg-muted/40 px-2.5 py-1 text-xs text-foreground/90 hover:bg-muted hover:border-primary/40 transition-colors cursor-pointer shadow-2xs"
-            >
-              <span>Chỉ tiêu tuyển sinh SP Lịch sử - Địa lý</span>
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                onPromptClick(
-                  "Tiêu chí chấm điểm LMS/LCMS theo Quyết định 4740 gồm những chức năng nào?",
-                )
-              }
-              className="inline-flex items-center gap-1.5 rounded-lg border border-border/60 bg-muted/40 px-2.5 py-1 text-xs text-foreground/90 hover:bg-muted hover:border-primary/40 transition-colors cursor-pointer shadow-2xs"
-            >
-              <span>Tiêu chí LMS/LCMS (QĐ 4740)</span>
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                onPromptClick(
-                  "Phương thức xét tuyển bằng học bạ năm 2025 có những điều kiện gì?",
-                )
-              }
-              className="inline-flex items-center gap-1.5 rounded-lg border border-border/60 bg-muted/40 px-2.5 py-1 text-xs text-foreground/90 hover:bg-muted hover:border-primary/40 transition-colors cursor-pointer shadow-2xs"
-            >
-              <span>Điều kiện xét tuyển học bạ 2025</span>
-            </button>
+            {promptsToShow.map((promptText) => (
+              <button
+                key={promptText}
+                type="button"
+                onClick={() => onPromptClick(promptText)}
+                className="inline-flex max-w-full items-center rounded-lg border border-border/60 bg-muted/35 px-3 py-1.5 text-left text-xs text-foreground/90 transition-colors hover:border-primary/40 hover:bg-muted/70 cursor-pointer"
+              >
+                <span className="line-clamp-1">{promptText}</span>
+              </button>
+            ))}
           </div>
         </div>
-      )}
+      ) : null}
     </div>
   );
 }
@@ -151,10 +136,12 @@ export function TurnResult({
   turn,
   onSelectEvidence,
   onPromptClick,
+  suggestedPrompts,
 }: {
   turn: ConversationTurn;
   onSelectEvidence?: (evidenceId: string, index: number) => void;
   onPromptClick?: (prompt: string) => void;
+  suggestedPrompts?: string[];
 }) {
   if (turn.status === "running") {
     return (
@@ -175,7 +162,7 @@ export function TurnResult({
         <span>
           {message ?? "Lượt hỏi thất bại."}
           {message && turn.error_code ? (
-            <span className="ml-1 font-mono text-[10px] text-muted-foreground">
+            <span className="ml-1 font-mono text-xs text-muted-foreground">
               {turn.error_code}
             </span>
           ) : null}
@@ -225,7 +212,7 @@ export function TurnResult({
 
   const replyContent =
     turn.result.status === "direct_reply" ? (
-      directReplyBody(turn.result, onPromptClick)
+      directReplyBody(turn.result, onPromptClick, suggestedPrompts)
     ) : (
       <AnswerBody result={turn.result} onSelectEvidence={onSelectEvidence} />
     );

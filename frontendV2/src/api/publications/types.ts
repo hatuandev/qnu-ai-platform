@@ -14,7 +14,7 @@ export type PublicationResponse = {
   welcome_message: string;
   starter_prompts: string[];
   allowed_embed_origins: string[];
-  max_turns_per_session: number;
+  max_turns_per_session: number | null;
   daily_token_budget: number | null;
   revision: number;
   updated_by: string | null;
@@ -30,7 +30,7 @@ export type PublicationUpdateRequest = {
   welcome_message: string;
   starter_prompts: string[];
   allowed_embed_origins?: string[];
-  max_turns_per_session: number;
+  max_turns_per_session: number | null;
   daily_token_budget: number | null;
   enabled: boolean;
   expected_revision: number | null;
@@ -51,7 +51,7 @@ export type PublicChatbotInfo = {
   welcome_message: string;
   starter_prompts: string[];
   allowed_embed_origins: string[];
-  max_turns_per_session: number;
+  max_turns_per_session: number | null;
   available: boolean;
   unavailable_reason: string | null;
   models?: PublicModelOption[];
@@ -75,8 +75,8 @@ export type PublicChatbotList = {
 export type PublicChatSession = {
   session_id: string;
   expires_in_seconds: number;
-  max_turns: number;
-  turns_remaining: number;
+  max_turns: number | null;
+  turns_remaining: number | null;
 };
 
 export type PublicTurnRequest = {
@@ -97,7 +97,7 @@ export type PublicTurnResponse = {
   answer: string | null;
   message: string | null;
   citations: PublicCitation[];
-  turns_remaining: number;
+  turns_remaining: number | null;
   model_name?: string | null;
   document_draft?: PublicDocumentDraft | null;
 };

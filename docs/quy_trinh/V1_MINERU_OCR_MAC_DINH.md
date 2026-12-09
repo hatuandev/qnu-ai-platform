@@ -23,6 +23,9 @@ Chọn model đó làm mặc định hệ thống và trong danh sách model đ�
 - POST mơ hồ chưa có task ID: trạng thái uncertain; kiểm tra ở server trước khi tạo
   lượt mới. Không tự retry để làm kết quả xanh.
 - Thiếu/trùng trang hoặc kết quả sai cấu trúc: báo lỗi; raw đã lưu giữ nguyên.
+- Nếu MinerU chỉ trả khối ảnh trên trang scan có ảnh nhúng, hệ thống thử OCR
+  riêng ảnh của trang đó. Ảnh và vị trí nguồn được giữ lại. Nếu vẫn chưa đọc
+  được chữ, bản nháp ghi cảnh báo đúng trang để đối chiếu trước khi xuất bản.
 - Chỉ có tín hiệu kỹ thuật hoàn tất không chứng minh OCR đúng chính tả. Người dùng
   vẫn phải xem và xác nhận nội dung quan trọng.
 - MinerU không công bố token: tổng token/chi phí là chưa biết; không tính0 như usage

@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import contextvars
 import hashlib
 import json
 import re
@@ -21,6 +22,9 @@ from qnu.domains.knowledge.preparation.models import (
 from qnu.domains.lifecycle import effects
 from qnu.domains.lifecycle.models import LifecycleAction, ResourceState
 from qnu.domains.lifecycle.purge_graph import (
+    CHUNK_BATCH,
+    _add,
+    _chunked,
     collection_history_counts,
     delete_rows,
     graph_for_collection,
@@ -39,6 +43,21 @@ from qnu.platform.logging import get_logger
 logger = get_logger(__name__)
 TASK = "source_purge_job"
 PURGE_KINDS = ("source", "collection")
+PURGE_OBJECT_CONCURRENCY = 12
+_INSPECTED_GRAPH_VAR: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "qnu_purge_inspected_graph", default=None
+)
+
+
+@contextlib.contextmanager
+def capture_inspected_graph():
+    """Let accept() reuse the graph computed by inspect() without changing inspect signatures."""
+    holder: dict = {}
+    token = _INSPECTED_GRAPH_VAR.set(holder)
+    try:
+        yield holder
+    finally:
+        _INSPECTED_GRAPH_VAR.reset(token)
 
 
 def is_purge_delete(row):
@@ -75,6 +94,8 @@ async def inspect_purge(db, kind, resource, blob, parameters=None):
         )
     else:
         graph = await loader(db, resource.workspace_id, resource.id, allow_published=True)
+    if (holder := _INSPECTED_GRAPH_VAR.get()) is not None:
+        holder["graph"] = graph
     plan = graph_plan(graph)
     versions = graph.get("kb_compiled_versions", {}).values()
     published = [row["id"] for row in versions if row["status"] == "published"]
@@ -270,7 +291,25 @@ async def _cancel(db, graph) -> None:
         await effects.cancel_job(db, "index", run)
 
 
-async def prepare(db, blob, vectors, actor, row, resource):
+async def _refresh_collection_index_sync(db, graph: dict, row) -> None:
+    """Sync only the single kb_index_sync row mutated by effects.withdraw without full re-scan."""
+    if row.kind != "collection":
+        return
+    sync_table = table("kb_index_sync")
+    graph["kb_index_sync"] = {}
+    await _add(
+        db,
+        graph,
+        sync_table.name,
+        select(sync_table).where(
+            sync_table.c.collection_id == row.resource_id,
+            sync_table.c.workspace_id == row.workspace_id,
+        ),
+        row.workspace_id,
+    )
+
+
+async def prepare(db, blob, vectors, actor, row, resource, *, initial_graph: dict | None = None):
     # A persisted task re-resolves server authority; never copy JWT roles into a queue payload.
     await resolve_workspace_access(
         db,
@@ -284,10 +323,12 @@ async def prepare(db, blob, vectors, actor, row, resource):
     await effects.withdraw(db, row, resource)
     checkpoint: list[dict] = []
     recorded: set[tuple[str, str]] = set()
-    # Re-scan after cancellation so children created by a stopping coordinator are
-    # recorded and stopped too; the bounded loop cannot chase an unbounded chain.
+    graph = initial_graph
+    # Re-scan only after cancelling active jobs so children created by a stopping
+    # coordinator are captured; an idle graph from inspect() needs no second full scan.
     for _ in range(3):
-        graph = await _graph_for(db, row)
+        if graph is None:
+            graph = await _graph_for(db, row)
         discovered = [
             entry
             for entry in await _checkpoint(db, graph)
@@ -299,6 +340,7 @@ async def prepare(db, blob, vectors, actor, row, resource):
             recorded.add((entry["table"], entry["id"]))
             checkpoint.append(entry)
         await _cancel(db, graph)
+        graph = None
     resource_state = await db.get(ResourceState, (row.workspace_id, row.kind, row.resource_id))
     if resource_state is None:
         db.add(
@@ -312,8 +354,12 @@ async def prepare(db, blob, vectors, actor, row, resource):
     else:
         resource_state.status, resource_state.revision = "deleted", resource_state.revision + 1
     await db.flush()
-    # Capture post-cancellation rows. Workers cannot create more source-derived work.
-    settled = await _graph_for(db, row)
+    # Capture post-cancellation rows. When no jobs ran, refresh only kb_index_sync.
+    if graph is None:
+        settled = await _graph_for(db, row)
+    else:
+        await _refresh_collection_index_sync(db, graph, row)
+        settled = graph
     plan = graph_plan(settled)
     plan["blob_target_hash"], plan["vector_target_hash"] = blob.target_hash, vectors.target_hash
     row.confirmed_by = row.confirmed_by or row.actor_ref
@@ -351,27 +397,41 @@ async def dispatch(row, queue):
         return False
 
 
+async def _object_sha256(blob, key: str) -> str | None:
+    if hasattr(blob, "sha256_of"):
+        return await blob.sha256_of(key)
+    if not await blob.exists(key):
+        return None
+    return hashlib.sha256(await blob.get_bytes(key)).hexdigest()
+
+
 async def _delete_objects(blob, plan, workspace_id):
     # Validate every key before the first object is removed.
-    for key in plan["objects"]:
-        if not key.startswith(
-            (
-                f"v1/workspaces/{workspace_id}/",
-                f"ocr-text/{workspace_id}/",
-                f"ocr-spelling/{workspace_id}/",
-            )
-        ):
+    allowed_prefixes = (
+        f"v1/workspaces/{workspace_id}/",
+        f"ocr-text/{workspace_id}/",
+        f"ocr-spelling/{workspace_id}/",
+    )
+    items = list(plan["objects"].items())
+    for key, _ in items:
+        if not key.startswith(allowed_prefixes):
             raise Conflict("Object ngoài phạm vi xóa.", code="purge_scope_invalid")
-    for key, expected in plan["objects"].items():
-        if (
-            await blob.exists(key)
-            and expected
-            and hashlib.sha256(await blob.get_bytes(key)).hexdigest() != expected
-        ):
-            raise Conflict("Object đã thay đổi so với lúc xác nhận.", code="purge_object_changed")
-        await blob.purge(key)
-        if await blob.exists(key):
-            raise Conflict("Object vẫn còn trong storage.", code="purge_storage_failed")
+
+    semaphore = asyncio.Semaphore(PURGE_OBJECT_CONCURRENCY)
+
+    async def _delete_one(key: str, expected: str | None) -> None:
+        async with semaphore:
+            if expected:
+                actual = await _object_sha256(blob, key)
+                if actual is not None and actual != expected:
+                    raise Conflict(
+                        "Object đã thay đổi so với lúc xác nhận.", code="purge_object_changed"
+                    )
+            await blob.purge(key)
+            if await blob.exists(key):
+                raise Conflict("Object vẫn còn trong storage.", code="purge_storage_failed")
+
+    await asyncio.gather(*(_delete_one(key, expected) for key, expected in items))
 
 
 async def _delete_vectors(db, vectors, graph):
@@ -444,16 +504,26 @@ def _ordered_raw(body: object, count: int) -> list[dict]:
 def _verified_entries(
     body: object, chunk_ids: list[str], sealed_chunks: dict[str, dict], digest
 ) -> list[dict]:
+    from qnu.domains.knowledge.compilation.artifacts import normalize_negative_zero_vector
+
     entries = _ordered_raw(body, len(chunk_ids))
+    verified: list[dict] = []
     for entry, chunk_id in zip(entries, chunk_ids, strict=True):
         sealed = sealed_chunks.get(chunk_id)
-        if (
-            sealed is None
-            or not isinstance(entry.get("embedding"), list)
-            or digest(entry["embedding"]) != sealed["vector_sha256"]
-        ):
+        embedding = entry.get("embedding") if isinstance(entry, dict) else None
+        if sealed is None or not isinstance(embedding, list):
             raise _mapping_conflict("Raw embedding không khớp manifest.")
-    return entries
+        expected = sealed["vector_sha256"]
+        if digest(embedding) == expected:
+            verified.append(entry)
+            continue
+        # PostgreSQL JSONB normalizes -0.0 -> 0.0 when persisting IndexChunk.vector; accept
+        # the canonicalized vector only when it matches the manifest hash verbatim.
+        normalized = normalize_negative_zero_vector(embedding)
+        if digest(normalized) != expected:
+            raise _mapping_conflict("Raw embedding không khớp manifest.")
+        verified.append({**entry, "embedding": normalized})
+    return verified
 
 
 async def _filtered_batch_receipts(
@@ -1005,6 +1075,9 @@ async def takeover(db, actor, workspace_id, action_id) -> LifecycleAction:
 
 
 async def _assert_exclusive_blobs(db, plan):
+    objects = sorted(plan["objects"])
+    if not objects:
+        return
     for name, fields in {
         "kb_source_revisions": ("storage_key",),
         "ocr_run_pages": ("image_key", "raw_key"),
@@ -1017,18 +1090,19 @@ async def _assert_exclusive_blobs(db, plan):
         "ocr_text_versions": ("document_key", "markdown_key"),
     }.items():
         target = table(name)
+        pk_cols = list(target.primary_key.columns)
+        selected_pks = {
+            tuple(row[col.name] for col in pk_cols) for row in plan["rows"].get(name, [])
+        }
         for field in fields:
-            if await db.scalar(
-                select(target.c[field])
-                .where(
-                    target.c[field].in_(list(plan["objects"])),
-                    ~selected(target, plan["rows"].get(name, [])),
-                )
-                .limit(1)
-            ):
-                raise Conflict(
-                    "Object còn được tài liệu khác tham chiếu.", code="purge_shared_object"
-                )
+            for object_batch in _chunked(objects, CHUNK_BATCH):
+                rows = (
+                    await db.execute(select(*pk_cols).where(target.c[field].in_(object_batch)))
+                ).all()
+                if any(tuple(row) not in selected_pks for row in rows):
+                    raise Conflict(
+                        "Object còn được tài liệu khác tham chiếu.", code="purge_shared_object"
+                    )
 
 
 async def source_purge_job(ctx, action_id):

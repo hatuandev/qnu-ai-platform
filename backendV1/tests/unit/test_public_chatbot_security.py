@@ -27,10 +27,7 @@ from qnu.platform.errors import AppException
 def test_normalize_origin_valid():
     assert normalize_origin("https://qnu.edu.vn") == "https://qnu.edu.vn"
     assert normalize_origin("http://localhost:3000") == "http://localhost:3000"
-    assert (
-        normalize_origin("https://sub.qnu.edu.vn:8443/test/path?foo=1#bar")
-        == "https://sub.qnu.edu.vn:8443"
-    )
+    assert normalize_origin("https://sub.qnu.edu.vn:8443") == "https://sub.qnu.edu.vn:8443"
     assert normalize_origin("https://QNU.EDU.VN/") == "https://qnu.edu.vn"
     assert normalize_origin("qnu.edu.vn") == "https://qnu.edu.vn"
     assert normalize_origin("localhost:3000") == "http://localhost:3000"
@@ -44,6 +41,12 @@ def test_normalize_origin_invalid():
         normalize_origin("javascript:alert(1)")
     with pytest.raises(ValueError, match="không hợp lệ"):
         normalize_origin("invalid domain with spaces")
+
+
+@pytest.mark.parametrize("suffix", ["/test/path", "?foo=1", "#bar"])
+def test_normalize_origin_rejects_url_components(suffix):
+    with pytest.raises(ValueError):
+        normalize_origin(f"https://sub.qnu.edu.vn:8443{suffix}")
 
 
 def test_publication_config_origins_cleaning():
@@ -215,3 +218,54 @@ async def test_turn_time_gate_first_turn_too_fast():
             )
         assert exc_info.value.code == "public_chat_too_fast"
         assert exc_info.value.status_code == 429
+
+
+def test_publication_config_allows_unlimited_turns():
+    config = PublicationConfig(
+        slug="tuyen-sinh",
+        display_name="Tuyển sinh QNU",
+        max_turns_per_session=None,
+    )
+    assert config.max_turns_per_session is None
+
+    capped = PublicationConfig(
+        slug="tuyen-sinh",
+        display_name="Tuyển sinh QNU",
+        max_turns_per_session=25,
+    )
+    assert capped.max_turns_per_session == 25
+
+    with pytest.raises(ValidationError):
+        PublicationConfig(
+            slug="tuyen-sinh",
+            display_name="Tuyển sinh QNU",
+            max_turns_per_session=0,
+        )
+
+
+@pytest.mark.asyncio
+async def test_reserve_turn_supports_unlimited_and_capped():
+    from qnu.domains.publications.public_service import _rate_limit, _reserve_turn
+
+    fake_redis = AsyncMock()
+    fake_redis.eval = AsyncMock(return_value='{"status":"ok","unlimited":true}')
+
+    with patch("qnu.domains.publications.public_service.get_redis", return_value=fake_redis):
+        remaining = await _reserve_turn("sess-1", "pub-1", None, 1800)
+        assert remaining is None
+        assert fake_redis.eval.call_args.args[4] == 0
+
+        # limit <= 0 disables rate limiting without touching Redis
+        fake_redis.incr = AsyncMock()
+        await _rate_limit("turns:test:pub-1", 0)
+        fake_redis.incr.assert_not_called()
+
+
+def test_public_model_label_prefers_display_name():
+    from qnu.domains.publications.public_service import _public_model_label
+
+    assert _public_model_label("qwen3.8-27b-q4", "QNU Smart 27B") == "QNU Smart 27B"
+    assert _public_model_label("qwen3.8-27b-q4", "   ") == "qwen3.8-27b-q4"
+    assert _public_model_label("qwen/qwen3.8-27b-q4", None) == "qwen3.8-27b-q4"
+
+

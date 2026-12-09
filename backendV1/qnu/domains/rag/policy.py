@@ -22,6 +22,8 @@ class RagPolicy(BaseModel):
     verification_max_output_tokens: int | None = Field(None, strict=True, gt=0)
     semantic_cache: bool = Field(default=True)
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    enable_cross_doc_bridge: bool = Field(default=True)
+    enable_adaptive_second_hop: bool = Field(default=True)
 
     @model_validator(mode="after")
     def compatible(self):

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import asdict, dataclass
 
 import pymupdf
@@ -30,15 +31,58 @@ MARKDOWN_VERSION = "qnu.ocr.markdown/v2"
 TABLE_LAYOUT_VERSION = "nemotron-tabular/v2"
 
 OCR_PROMPT = "</s><s><predict_bbox><predict_classes><output_markdown><predict_text_in_pic>"
+MOONDREAM_OCR_PROMPT = (
+    "Extract all text visible in this page verbatim, preserving reading order and line breaks without adding commentary."
+)
+VLM_OCR_PROMPT = (
+    "Extract all visible text from this document page verbatim in natural reading order. "
+    "Keep Vietnamese diacritics, numbers, dates, codes, headings, and bullet markers exact. "
+    "Render tables as clean Markdown tables (| col | ... |) without merging or omitting cells. "
+    "Do not translate, summarize, or add commentary."
+)
 
 
-def ocr_contract_hash(provider_type: str) -> str:
+_VLM_OCR_MODEL_RE = re.compile(
+    r"(?:moondream|gemini|qwen[^/]*vl|llama[^/]*vision|nemotron[^/]*(?:omni|vl)|pixtral|internvl"
+    r"|gpt-4o|gpt-4\.1|gpt-5|gpt-6|claude|glm[^/]*v|gemma[^/]*3|kimi[^/]*vl)",
+    re.IGNORECASE,
+)
+
+
+def is_nemotron_model(model: str | None) -> bool:
+    """Legacy Nemotron-Parse bbox tag detector (kept narrow for historical compatibility)."""
+    return "nemotron-parse" in (model or "").lower()
+
+
+def is_cloudflare_moondream(endpoint: str | None, model: str | None) -> bool:
+    return "api.cloudflare.com" in (endpoint or "").lower() and "moondream" in (model or "").lower()
+
+
+def is_vlm_ocr_model(model: str | None) -> bool:
+    """Recognized general vision-language models that transcribe plain/Markdown OCR without bbox tags."""
+    return bool(model and _VLM_OCR_MODEL_RE.search(model) and not is_nemotron_model(model))
+
+
+def ocr_prompt_for(provider_type: str, endpoint: str = "", model: str = "") -> str:
+    """Return the exact prompt contract for a given OCR provider type/endpoint/model."""
+    if provider_type in ("mineru", "mistral") or not is_vlm_ocr_model(model):
+        return OCR_PROMPT
+    if is_cloudflare_moondream(endpoint, model):
+        return MOONDREAM_OCR_PROMPT
+    return VLM_OCR_PROMPT
+
+
+def ocr_contract_hash(provider_type: str, endpoint: str = "", model: str = "") -> str:
     if provider_type == "mineru":
         from qnu.domains.ocr.mineru_layout import VERSION
 
         material = f"mineru_tasks/v1|standard|auto|default|{VERSION}"
+    elif provider_type == "mistral":
+        from qnu.domains.ocr.mineru_layout import VERSION
+
+        material = f"mistral_ocr/v1|{model or 'mistral-ocr-latest'}|{VERSION}"
     else:
-        material = OCR_PROMPT
+        material = ocr_prompt_for(provider_type, endpoint, model)
     return hashlib.sha256(material.encode()).hexdigest()
 
 

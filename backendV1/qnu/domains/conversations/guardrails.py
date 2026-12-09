@@ -11,7 +11,8 @@ DIRECTIVE_ONLY = ("personal_data", "other_school")
 FALLBACK = "Mình chưa thể hỗ trợ nội dung này. Bạn vui lòng hỏi câu khác trong phạm vi trợ lý nhé."
 _DIGIT = re.compile(r"\d")
 _CONTACT = re.compile(
-    r"https?://|www\.|[\w.+-]+@[\w-]+\.[\w.]+|(?:\+?84|0)\d{8,10}", re.IGNORECASE
+    r"https?://|www\.|[\w.+-]+@[\w-]+\.[\w.]+|(?<!\d)(?:\+?84|0)(?:[\s.-]?\d){8,10}(?!\d)",
+    re.IGNORECASE,
 )
 
 

@@ -169,3 +169,63 @@ def test_schema_enum_includes_unselectable_tables_only_when_catalog_known():
     assert unselectable_only["$defs"]["Statement"]["properties"]["evidence_ids"]["items"][
         "enum"
     ] == ["E2"]
+
+
+def test_question_premise_number_allowed_when_statement_grounds_table_threshold():
+    table = unselectable(
+        "row[0]: Đối tượng | Mô tả\n"
+        "row[1]: 05 | Con của người hoạt động kháng chiến bị nhiễm chất độc hóa học có tỷ lệ suy giảm khả năng lao động dưới 81%",
+    )
+    rule = paragraph("E2", "Nhóm ưu tiên 2 (UT2, gồm các đối tượng 05, 06, 07): mức điểm ưu tiên là 1,00 điểm.")
+    sources = [table, rule]
+    question = (
+        "Con của người hoạt động kháng chiến bị nhiễm chất độc hóa học có tỷ lệ suy giảm khả năng lao động 65% "
+        "thuộc đối tượng số mấy và hưởng mức ưu tiên bao nhiêu?"
+    )
+    grounded = parse_answer(
+        answer_with(
+            [
+                {
+                    "text": "Tỷ lệ suy giảm khả năng lao động 65% (dưới 81%) thuộc đối tượng 05 (nhóm UT2), hưởng mức ưu tiên 1,00 điểm.",
+                    "evidence_ids": ["E1", "E2"],
+                }
+            ]
+        ),
+        sources,
+    )
+    result = materialize(grounded, sources, catalog(sources), question=question)
+    assert "65%" in result.statements[0].text
+    assert "1,00 điểm" in result.statements[0].text
+
+    # Unrelated fabricated number (99%) must STILL be rejected.
+    fabricated = parse_answer(
+        answer_with(
+            [
+                {
+                    "text": "Tỷ lệ 99% (dưới 81%) thuộc đối tượng 05.",
+                    "evidence_ids": ["E1"],
+                }
+            ]
+        ),
+        sources,
+    )
+    with pytest.raises(AppException) as exc:
+        materialize(fabricated, sources, catalog(sources), question=question)
+    assert exc.value.code == "answer_table_value_not_extractive"
+
+    # Question premise alone WITHOUT any grounded source number must STILL be rejected.
+    ungrounded = parse_answer(
+        answer_with(
+            [
+                {
+                    "text": "Tỷ lệ 65% thuộc nhóm ưu tiên đặc biệt.",
+                    "evidence_ids": ["E1"],
+                }
+            ]
+        ),
+        sources,
+    )
+    with pytest.raises(AppException) as exc2:
+        materialize(ungrounded, sources, catalog(sources), question=question)
+    assert exc2.value.code == "answer_table_value_not_extractive"
+

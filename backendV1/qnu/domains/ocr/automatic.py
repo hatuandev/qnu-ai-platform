@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import replace
+from time import monotonic
 
 import pymupdf
 
@@ -28,10 +29,12 @@ from qnu.domains.ocr.execution import (
     _store_artifact,
     _sync_pages,
     logger,
+    run_ocr_with_fallback,
 )
 from qnu.domains.ocr.lease import commit_owned
 from qnu.domains.ocr.native import NATIVE_VERSION, extract_native_async, page_payload
 from qnu.domains.ocr.telemetry import observe_stage
+from qnu.domains.operations.jobs.live_logs import emit_job_log
 from qnu.domains.workspaces.access import resolve_workspace_access
 from qnu.platform.errors import AppException
 
@@ -43,7 +46,7 @@ async def resolve_runtime(db, run):
         await resolve_ocr_runtime(db, run.workspace_id, selected), routing_trace=routing
     )
     pinned = (run.config or {}).get("provider")
-    prompt_hash = ocr_contract_hash(runtime.provider_type)
+    prompt_hash = ocr_contract_hash(runtime.provider_type, runtime.base_url, runtime.model_name)
     if run.provider_id is not None and (
         run.provider_id != runtime.provider_id
         or not pinned
@@ -78,6 +81,15 @@ async def execute_auto(db, blob, run, actor, engine, config, settings):
             status_code=409,
         )
     payload = await read_revision_bytes(blob, scope)
+    ext_label = (scope.extension or "").lstrip(".").upper() or "FILE"
+    analyze_started = monotonic()
+    await emit_job_log(
+        "ocr",
+        run.id,
+        f"Đã tải tệp nguồn ({ext_label}, {len(payload) / 1024:.1f} KB) · Đang phân tích cấu trúc tài liệu...",
+        step="load_source",
+        meta={"format": ext_label, "byte_size": len(payload)},
+    )
     direct_word = scope.extension == ".docx"
     direct_excel = scope.extension == ".xlsx"
     direct_md = scope.extension == ".md"
@@ -182,35 +194,126 @@ async def execute_auto(db, blob, run, actor, engine, config, settings):
     run.pages_done = sum(1 for r in rows.values() if r.status == "completed")
     run.pages_failed = sum(1 for r in rows.values() if r.status == "failed")
     await commit_owned(db, run)
+    analyze_elapsed = round(monotonic() - analyze_started, 1)
+    native_pages = sum(1 for p in plan.pages if not p.needs_ocr)
+    ocr_page_nums = [p.page_number for p in plan.pages if p.needs_ocr]
+    ocr_pages = len(ocr_page_nums)
+    embedded_images = sum(len(p.images) for p in plan.pages)
+    native_blocks_list = [b for p in plan.pages if not p.needs_ocr for b in p.layout.blocks]
+    native_blocks = len(native_blocks_list)
+    titles_cnt = sum(1 for b in native_blocks_list if b.kind == "title")
+    paragraphs_cnt = sum(1 for b in native_blocks_list if b.kind == "text")
+    tables_list = [b for b in native_blocks_list if b.kind == "table" or b.table is not None]
+    tables_cnt = len(tables_list)
+    table_rows_cnt = sum(
+        len(b.table.rows) for b in tables_list if b.table is not None and b.table.rows
+    )
+    unsupported_tables = sum(
+        1 for b in tables_list if b.table is not None and b.table.status != "parsed"
+    )
+    all_warnings = list(
+        dict.fromkeys(w for p in plan.pages for w in (p.layout.warnings or ()))
+    )
+    if unsupported_tables:
+        all_warnings.append(f"unsupported_tables:{unsupported_tables}")
+
+    analyze_parts = [f"Phân tích {len(plan.pages)} trang xong ({analyze_elapsed}s): {native_pages} trang đọc trực tiếp"]
+    if ocr_pages:
+        pages_preview = ", ".join(str(n) for n in ocr_page_nums[:8]) + (
+            f"… (+{ocr_pages - 8})" if ocr_pages > 8 else ""
+        )
+        analyze_parts.append(f"{ocr_pages} trang cần OCR (trang {pages_preview})")
+    if embedded_images:
+        analyze_parts.append(f"{embedded_images} ảnh nhúng")
+    analyze_msg = ", ".join(analyze_parts)
+    if native_blocks:
+        breakdown = []
+        if titles_cnt:
+            breakdown.append(f"{titles_cnt} tiêu đề")
+        if paragraphs_cnt:
+            breakdown.append(f"{paragraphs_cnt} đoạn văn")
+        if tables_cnt:
+            row_txt = f", {table_rows_cnt} hàng" if table_rows_cnt else ""
+            breakdown.append(f"{tables_cnt} bảng{row_txt}")
+        detail_txt = f" ({', '.join(breakdown)})" if breakdown else ""
+        analyze_msg += f" · {native_blocks} khối{detail_txt}"
+    await emit_job_log(
+        "ocr",
+        run.id,
+        analyze_msg + ".",
+        step="analyze",
+        meta={
+            "pages_total": len(plan.pages),
+            "native_pages": native_pages,
+            "ocr_pages": ocr_pages,
+            "embedded_images": embedded_images or None,
+            "blocks": native_blocks or None,
+            "titles": titles_cnt or None,
+            "paragraphs": paragraphs_cnt or None,
+            "tables_count": tables_cnt or None,
+            "table_rows": table_rows_cnt or None,
+            "elapsed_s": analyze_elapsed,
+        },
+    )
+    if all_warnings:
+        await emit_job_log(
+            "ocr",
+            run.id,
+            f"Cảnh báo cấu trúc khi đọc trực tiếp: {', '.join(all_warnings[:8])}.",
+            level="warn",
+            step="structure_warn",
+            meta={"warnings": all_warnings[:10]},
+        )
     runtime = None
     if any(p.needs_ocr for p in plan.pages):
         runtime = await resolve_runtime(db, run)
-        if direct_word:
-            from qnu.domains.ocr.image_ocr import ocr_embedded_images
+        await emit_job_log(
+            "ocr",
+            run.id,
+            f"Bắt đầu OCR {ocr_pages} trang bằng {runtime.model_name} ({runtime.provider_type})...",
+            step="ocr_start",
+            meta={
+                "provider_id": runtime.provider_id,
+                "model_name": runtime.model_name,
+                "ocr_pages": ocr_pages,
+            },
+        )
 
-            await ocr_embedded_images(
-                db, blob, run, actor, runtime, plan.pages[0], rows[1], engine, word=True
-            )
-        elif inspector and runtime.provider_type == "mineru":
-            from qnu.domains.ocr.mineru_execution import ocr_pdf_pages
+        async def _run_auto_ocr(target_runtime) -> None:
+            if direct_word:
+                if target_runtime.provider_type not in ("mineru", "mistral"):
+                    raise AppException(
+                        "OCR ảnh nhúng DOCX hiện chỉ hỗ trợ MinerU hoặc Mistral.",
+                        code="ocr_provider_type_unsupported",
+                        status_code=422,
+                    )
+                from qnu.domains.ocr.image_ocr import ocr_embedded_images
 
-            await ocr_pdf_pages(
-                db, blob, run, actor, runtime, rendered, rows, engine, payload, plan
-            )
-        else:
-            await _ocr_pages(
-                db,
-                blob,
-                run,
-                actor,
-                runtime,
-                config,
-                rendered,
-                rows,
-                settings,
-                engine,
-                pdf=payload,
-            )
+                await ocr_embedded_images(
+                    db, blob, run, actor, target_runtime, plan.pages[0], rows[1], engine, word=True
+                )
+            elif inspector and target_runtime.provider_type in ("mineru", "mistral"):
+                from qnu.domains.ocr.mineru_execution import ocr_pdf_pages
+
+                await ocr_pdf_pages(
+                    db, blob, run, actor, target_runtime, rendered, rows, engine, payload, plan
+                )
+            else:
+                await _ocr_pages(
+                    db,
+                    blob,
+                    run,
+                    actor,
+                    target_runtime,
+                    config,
+                    rendered,
+                    rows,
+                    settings,
+                    engine,
+                    pdf=payload,
+                )
+
+        runtime = await run_ocr_with_fallback(db, run, runtime, rows, _run_auto_ocr)
     await resolve_workspace_access(db, actor, run.workspace_id, required_roles=WRITE_ROLES)
     await resolve_revision_scope(
         db, run.workspace_id, run.collection_id, run.source_id, run.revision_id

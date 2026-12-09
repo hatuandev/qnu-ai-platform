@@ -1,18 +1,20 @@
 """Review outputs stay immutable and separate from original compiler artifacts."""
 
-import hashlib
+from __future__ import annotations
 
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from qnu.domains.knowledge.compilation.artifact_store import (
+    find_artifact,
+    read_immutable_artifact,
+    store_immutable_artifact,
+)
 from qnu.domains.knowledge.compilation.review.models import (
     CompilationReview,
     CompilationReviewSegment,
     CompilationReviewSegmentArtifact,
     ReviewArtifact,
 )
-from qnu.domains.ocr.ids import new_id
-from qnu.platform.errors import Conflict, DependencyUnavailable, EntityNotFound
 from qnu.ports.blob_store import BlobStore
 
 TYPES = {
@@ -33,76 +35,53 @@ SEGMENT_TYPES = {
 async def store(
     db: AsyncSession, blob: BlobStore, row: CompilationReview, kind: str, payload: bytes
 ) -> ReviewArtifact:
-    sha = hashlib.sha256(payload).hexdigest()
-    previous = await db.scalar(
-        select(ReviewArtifact).where(
-            ReviewArtifact.review_id == row.id, ReviewArtifact.kind == kind
-        )
-    )
-    if previous:
-        if previous.sha256 != sha:
-            raise Conflict(
-                "Artifact review đã có nội dung khác.", code="compilation_review_artifact_conflict"
-            )
-        return previous
-    key = f"v1/workspaces/{row.workspace_id}/compilation-review/{row.id}/{kind}/{sha}"
-    try:
-        await blob.put_bytes(key, payload, TYPES[kind])
-        saved = await blob.get_bytes(key)
-        if saved != payload:
-            raise ValueError("readback mismatch")
-    except Exception as exc:
-        raise DependencyUnavailable(
-            "Không lưu được đầy đủ artifact review.", code="storage_unavailable"
-        ) from exc
-    artifact = ReviewArtifact(
-        id=new_id("rva"),
-        review_id=row.id,
+    return await store_immutable_artifact(
+        db,
+        blob,
+        model=ReviewArtifact,
+        parent_col=ReviewArtifact.review_id,
+        parent_field="review_id",
+        parent_id=row.id,
+        id_prefix="rva",
         kind=kind,
-        blob_key=key,
-        sha256=sha,
-        size_bytes=len(payload),
+        payload=payload,
+        blob_key_template=f"v1/workspaces/{row.workspace_id}/compilation-review/{row.id}/{kind}/{{sha}}",
         content_type=TYPES[kind],
+        conflict_message="Artifact review đã có nội dung khác.",
+        conflict_code="compilation_review_artifact_conflict",
+        store_error_message="Không lưu được đầy đủ artifact review.",
+        verify_readback=True,
     )
-    db.add(artifact)
-    await db.flush()
-    return artifact
 
 
 async def read(
     db: AsyncSession, blob: BlobStore, row: CompilationReview, kind: str
 ) -> tuple[ReviewArtifact, bytes]:
-    artifact = await db.scalar(
-        select(ReviewArtifact).where(
-            ReviewArtifact.review_id == row.id, ReviewArtifact.kind == kind
-        )
+    return await read_immutable_artifact(
+        db,
+        blob,
+        model=ReviewArtifact,
+        parent_col=ReviewArtifact.review_id,
+        parent_id=row.id,
+        kind=kind,
+        not_found_message="Chưa có artifact review.",
+        not_found_code="compilation_review_artifact_missing",
+        read_error_message="Không đọc được artifact review.",
+        read_error_code="storage_unavailable",
+        mismatch_message="Artifact review không khớp hash.",
+        mismatch_code="compilation_review_artifact_integrity",
     )
-    if artifact is None:
-        raise EntityNotFound("Chưa có artifact review.", code="compilation_review_artifact_missing")
-    try:
-        payload = await blob.get_bytes(artifact.blob_key)
-    except Exception as exc:
-        raise DependencyUnavailable(
-            "Không đọc được artifact review.", code="storage_unavailable"
-        ) from exc
-    if (
-        len(payload) != artifact.size_bytes
-        or hashlib.sha256(payload).hexdigest() != artifact.sha256
-    ):
-        raise DependencyUnavailable(
-            "Artifact review không khớp hash.", code="compilation_review_artifact_integrity"
-        )
-    return artifact, payload
 
 
 async def segment_artifact(
     db: AsyncSession, segment_id: str, kind: str
 ) -> CompilationReviewSegmentArtifact | None:
-    return await db.scalar(
-        select(CompilationReviewSegmentArtifact).where(
-            CompilationReviewSegmentArtifact.segment_id == segment_id,
-            CompilationReviewSegmentArtifact.kind == kind,
-        )
+    return await find_artifact(
+        db,
+        CompilationReviewSegmentArtifact,
+        CompilationReviewSegmentArtifact.segment_id,
+        segment_id,
+        kind,
     )
 
 
@@ -114,40 +93,26 @@ async def store_segment(
     kind: str,
     payload: bytes,
 ) -> CompilationReviewSegmentArtifact:
-    sha = hashlib.sha256(payload).hexdigest()
-    previous = await segment_artifact(db, segment.id, kind)
-    if previous is not None:
-        if previous.sha256 != sha:
-            raise Conflict(
-                "Artifact phần review đã có nội dung khác.",
-                code="compilation_review_segment_artifact_conflict",
-            )
-        return previous
-    key = (
-        f"v1/workspaces/{row.workspace_id}/compilation-review/{row.id}/segments/"
-        f"{segment.segment_index:04d}/{kind}/{sha}"
-    )
-    try:
-        await blob.put_bytes(key, payload, SEGMENT_TYPES[kind])
-        saved = await blob.get_bytes(key)
-        if saved != payload:
-            raise ValueError("readback mismatch")
-    except Exception as exc:
-        raise DependencyUnavailable(
-            "Không lưu được đầy đủ artifact phần review.", code="storage_unavailable"
-        ) from exc
-    artifact = CompilationReviewSegmentArtifact(
-        id=new_id("rva"),
-        segment_id=segment.id,
+    return await store_immutable_artifact(
+        db,
+        blob,
+        model=CompilationReviewSegmentArtifact,
+        parent_col=CompilationReviewSegmentArtifact.segment_id,
+        parent_field="segment_id",
+        parent_id=segment.id,
+        id_prefix="rva",
         kind=kind,
-        blob_key=key,
-        sha256=sha,
-        size_bytes=len(payload),
+        payload=payload,
+        blob_key_template=(
+            f"v1/workspaces/{row.workspace_id}/compilation-review/{row.id}/segments/"
+            f"{segment.segment_index:04d}/{kind}/{{sha}}"
+        ),
         content_type=SEGMENT_TYPES[kind],
+        conflict_message="Artifact phần review đã có nội dung khác.",
+        conflict_code="compilation_review_segment_artifact_conflict",
+        store_error_message="Không lưu được đầy đủ artifact phần review.",
+        verify_readback=True,
     )
-    db.add(artifact)
-    await db.flush()
-    return artifact
 
 
 async def read_segment(
@@ -156,23 +121,17 @@ async def read_segment(
     segment: CompilationReviewSegment,
     kind: str,
 ) -> tuple[CompilationReviewSegmentArtifact, bytes]:
-    artifact = await segment_artifact(db, segment.id, kind)
-    if artifact is None:
-        raise EntityNotFound(
-            "Chưa có artifact phần review.", code="compilation_review_segment_artifact_missing"
-        )
-    try:
-        payload = await blob.get_bytes(artifact.blob_key)
-    except Exception as exc:
-        raise DependencyUnavailable(
-            "Không đọc được artifact phần review.", code="storage_unavailable"
-        ) from exc
-    if (
-        len(payload) != artifact.size_bytes
-        or hashlib.sha256(payload).hexdigest() != artifact.sha256
-    ):
-        raise DependencyUnavailable(
-            "Artifact phần review không khớp hash.",
-            code="compilation_review_segment_artifact_integrity",
-        )
-    return artifact, payload
+    return await read_immutable_artifact(
+        db,
+        blob,
+        model=CompilationReviewSegmentArtifact,
+        parent_col=CompilationReviewSegmentArtifact.segment_id,
+        parent_id=segment.id,
+        kind=kind,
+        not_found_message="Chưa có artifact phần review.",
+        not_found_code="compilation_review_segment_artifact_missing",
+        read_error_message="Không đọc được artifact phần review.",
+        read_error_code="storage_unavailable",
+        mismatch_message="Artifact phần review không khớp hash.",
+        mismatch_code="compilation_review_segment_artifact_integrity",
+    )

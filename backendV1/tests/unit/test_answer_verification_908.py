@@ -160,3 +160,96 @@ async def test_reasoning_drift_before_verification_releases_unsent_usage(monkeyp
     assert caught.value.code == "answer_verification_provider_changed"
     assert not chat.complete.called
     assert settle.await_args.kwargs == {"total_tokens": 0, "failed": True}
+
+
+@pytest.mark.asyncio
+async def test_observe_verification_does_not_fail_answer_on_timeout_or_provider_error(monkeypatch):
+    from qnu.platform.errors import AppException
+
+    target = runtime()
+    request = ChatRequest(
+        endpoint=target.base_url,
+        model=target.model_name,
+        max_output_tokens=4096,
+        timeout_seconds=5,
+        api_key="test-only",
+    )
+    monkeypatch.setattr(
+        verification,
+        "prepare_chat_request",
+        AsyncMock(return_value=(target, request, SimpleNamespace(total_reserved_tokens=4096))),
+    )
+    monkeypatch.setattr(verification, "resolve_chat_runtime", AsyncMock(return_value=target))
+    monkeypatch.setattr(
+        verification.usage_service, "reserve", AsyncMock(return_value=SimpleNamespace(id="usage"))
+    )
+    settle = AsyncMock()
+    monkeypatch.setattr(verification.usage_service, "settle", settle)
+    monkeypatch.setattr(verification, "OBSERVE_VERIFICATION_TIMEOUT_SECONDS", 0.05)
+
+    async def slow_complete(*args, **kwargs):
+        import asyncio
+
+        await asyncio.sleep(0.5)
+
+    timeout_report = await verification.verify(
+        SimpleNamespace(commit=AsyncMock()),
+        SimpleNamespace(complete=slow_complete),
+        None,
+        "ws",
+        "answer",
+        AnswerRequest(question="Lịch xét tuyển?", verification_mode="observe"),
+        [Statement(text="Ngày 3/9/2026 nhập học.", evidence_ids=["E1"])],
+        [
+            EvidenceSource(
+                evidence_id="E1",
+                chunk_id="c1",
+                document_id="d1",
+                version_id="v1",
+                publication_decision_id="p1",
+                kind="paragraph",
+                score=1,
+                text="Ngày 3/9/2026 nhập học.",
+                citations={},
+                structure=None,
+            )
+        ],
+        AsyncMock(),
+    )
+    assert timeout_report["status"] == "error"
+    assert timeout_report["error_code"] == "answer_verification_timeout"
+
+    provider_err_report = await verification.verify(
+        SimpleNamespace(commit=AsyncMock()),
+        SimpleNamespace(
+            complete=AsyncMock(
+                side_effect=AppException(
+                    "Chưa xác định kết quả.",
+                    code="chat_provider_uncertain",
+                    status_code=504,
+                )
+            )
+        ),
+        None,
+        "ws",
+        "answer",
+        AnswerRequest(question="Lịch xét tuyển?", verification_mode="observe"),
+        [Statement(text="Ngày 3/9/2026 nhập học.", evidence_ids=["E1"])],
+        [
+            EvidenceSource(
+                evidence_id="E1",
+                chunk_id="c1",
+                document_id="d1",
+                version_id="v1",
+                publication_decision_id="p1",
+                kind="paragraph",
+                score=1,
+                text="Ngày 3/9/2026 nhập học.",
+                citations={},
+                structure=None,
+            )
+        ],
+        AsyncMock(),
+    )
+    assert provider_err_report["status"] == "error"
+    assert provider_err_report["error_code"] == "chat_provider_uncertain"
