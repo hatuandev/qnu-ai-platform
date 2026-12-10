@@ -143,9 +143,13 @@ class AnswerTrace(BaseModel):
     semantic_cache: dict = Field(default_factory=dict)
 
 
+EvidenceState = Literal["verified", "partial", "conflict", "outdated", "not_found"]
+
+
 class AnswerResponse(BaseModel):
     id: str
     status: Literal["answered", "insufficient_evidence"]
+    evidence_state: EvidenceState | None = None
     reason: (
         Literal[
             "no_eligible_content",

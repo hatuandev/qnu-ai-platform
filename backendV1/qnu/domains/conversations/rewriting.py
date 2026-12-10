@@ -187,7 +187,7 @@ async def resolve_turn(
         actor,
         conversation.workspace_id,
         "chat",
-        "route:" + turn.id,
+        f"route:{turn.id}:{runtime.provider_id}",
         digest(
             {
                 "messages": [m.content for m in messages],
@@ -399,7 +399,7 @@ async def _guardrail_reply(
         actor,
         conversation.workspace_id,
         "chat",
-        "guardrail:" + turn.id,
+        f"guardrail:{turn.id}:{runtime.provider_id}",
         digest(
             {
                 "messages": [m.content for m in retry_messages],

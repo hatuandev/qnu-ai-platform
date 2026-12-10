@@ -152,6 +152,11 @@ async def export_jobs(
     )
 
 
+@router.post("/jobs/clear")
+async def clear_jobs(workspace_id: str, db: DB, actor: Actor) -> dict:
+    return await service.clear_jobs_log(db, actor, workspace_id)
+
+
 @router.get("/summary")
 async def summary(workspace_id: str, db: DB, actor: Actor) -> dict:
     return await service.summary(db, actor, workspace_id)

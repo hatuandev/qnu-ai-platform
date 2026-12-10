@@ -1,11 +1,15 @@
 import { useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   CheckCircle2,
   Eye,
   Loader2,
   Save,
+  ShieldCheck,
   Undo2,
+  X,
 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
@@ -29,6 +33,13 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { formatProviderLabel } from "@/lib/default-models";
@@ -78,15 +89,38 @@ export function AssistantVisibleModelsTab({
     () => normalizeIds(assistant.rag_policy?.visible_chat_provider_ids),
     [assistant.rag_policy?.visible_chat_provider_ids],
   );
+  const serverFallbackIds = useMemo(
+    () => normalizeIds(assistant.rag_policy?.fallback_chat_provider_ids) ?? [],
+    [assistant.rag_policy?.fallback_chat_provider_ids],
+  );
   const [draftState, setDraftState] = useState<{
     revision: number;
     ids: string[] | null;
   } | null>(null);
+  const [fallbackDraftState, setFallbackDraftState] = useState<{
+    revision: number;
+    ids: string[];
+  } | null>(null);
   const editedIds =
     draftState?.revision === assistant.revision ? draftState.ids : undefined;
+  const editedFallbackIds =
+    fallbackDraftState?.revision === assistant.revision
+      ? fallbackDraftState.ids
+      : undefined;
 
   const effectiveVisibleIds =
     editedIds !== undefined ? editedIds : serverVisibleIds;
+  const effectiveFallbackIds =
+    editedFallbackIds !== undefined ? editedFallbackIds : serverFallbackIds;
+
+  const modelById = useMemo(
+    () => new Map(activeChatModels.map((m) => [m.id, m])),
+    [activeChatModels],
+  );
+  const availableFallbackOptions = useMemo(
+    () => activeChatModels.filter((m) => !effectiveFallbackIds.includes(m.id)),
+    [activeChatModels, effectiveFallbackIds],
+  );
 
   const visibleIdSet = useMemo(() => {
     if (effectiveVisibleIds === null) {
@@ -104,13 +138,21 @@ export function AssistantVisibleModelsTab({
   const defaultProviderId =
     assistant.chat_provider_id ?? systemDefaults?.chat_provider_id ?? null;
 
-  const isDirty = useMemo(() => {
+  const isVisibleDirty = useMemo(() => {
     if (editedIds === undefined) return false;
     if (editedIds === null && serverVisibleIds === null) return false;
     if (editedIds === null || serverVisibleIds === null) return true;
     if (editedIds.length !== serverVisibleIds.length) return true;
     return editedIds.some((id, idx) => id !== serverVisibleIds[idx]);
   }, [editedIds, serverVisibleIds]);
+
+  const isFallbackDirty = useMemo(() => {
+    if (editedFallbackIds === undefined) return false;
+    if (editedFallbackIds.length !== serverFallbackIds.length) return true;
+    return editedFallbackIds.some((id, idx) => id !== serverFallbackIds[idx]);
+  }, [editedFallbackIds, serverFallbackIds]);
+
+  const isDirty = isVisibleDirty || isFallbackDirty;
 
   const handleToggleModel = (providerId: string, checked: boolean) => {
     const activeIds = activeChatModels.map((m) => m.id);
@@ -143,6 +185,33 @@ export function AssistantVisibleModelsTab({
 
   const handleReset = () => {
     setDraftState(null);
+    setFallbackDraftState(null);
+  };
+
+  const handleAddFallback = (providerId: string) => {
+    if (!providerId || effectiveFallbackIds.includes(providerId)) return;
+    if (effectiveFallbackIds.length >= 5) return;
+    setFallbackDraftState({
+      revision: assistant.revision,
+      ids: [...effectiveFallbackIds, providerId],
+    });
+  };
+
+  const handleRemoveFallback = (providerId: string) => {
+    setFallbackDraftState({
+      revision: assistant.revision,
+      ids: effectiveFallbackIds.filter((id) => id !== providerId),
+    });
+  };
+
+  const handleMoveFallback = (index: number, delta: -1 | 1) => {
+    const target = index + delta;
+    if (target < 0 || target >= effectiveFallbackIds.length) return;
+    const next = [...effectiveFallbackIds];
+    const [moved] = next.splice(index, 1);
+    if (!moved) return;
+    next.splice(target, 0, moved);
+    setFallbackDraftState({ revision: assistant.revision, ids: next });
   };
 
   const handleSave = async () => {
@@ -158,14 +227,15 @@ export function AssistantVisibleModelsTab({
           ...basePayload,
           rag_policy: {
             ...basePayload.rag_policy,
-            visible_chat_provider_ids:
-              editedIds === undefined ? null : editedIds,
+            visible_chat_provider_ids: effectiveVisibleIds,
+            fallback_chat_provider_ids: effectiveFallbackIds,
           },
           expected_revision: assistant.revision,
         },
       });
       setDraftState(null);
-      toast.success(`Đã lưu danh sách mô hình hiển thị cho "${updated.name}".`);
+      setFallbackDraftState(null);
+      toast.success(`Đã lưu cấu hình mô hình cho "${updated.name}".`);
     } catch (err: unknown) {
       if (
         err instanceof ApiProblemError &&
@@ -315,6 +385,149 @@ export function AssistantVisibleModelsTab({
                 </div>
               );
             })
+          )}
+        </CardContent>
+      </Card>
+
+      <Card className="shadow-2xs">
+        <CardHeader className="pb-4 border-b border-border/60">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <ShieldCheck className="size-4 text-primary" />
+              <CardTitle className="text-sm font-semibold">
+                Mô hình dự phòng khi gặp sự cố
+              </CardTitle>
+              <Badge
+                variant={
+                  effectiveFallbackIds.length > 0 ? "secondary" : "outline"
+                }
+                className="h-5 px-1.5 text-xs font-normal"
+              >
+                {effectiveFallbackIds.length > 0
+                  ? `${effectiveFallbackIds.length} dự phòng`
+                  : "Chưa bật"}
+              </Badge>
+            </div>
+          </div>
+          <CardDescription className="text-xs mt-1">
+            Khi mô hình đang chọn gặp sự cố kết nối, quá tải (503/429) hoặc hết
+            hạn mức, trợ lý tự động chuyển lần lượt theo thứ tự bên dưới (tối đa
+            5 mô hình).
+          </CardDescription>
+        </CardHeader>
+
+        <CardContent className="p-4 sm:p-5 space-y-3">
+          {isLoading ? (
+            <Skeleton className="h-10 w-full" />
+          ) : (
+            <>
+              {effectiveFallbackIds.length === 0 ? (
+                <p className="text-xs text-muted-foreground">
+                  Chưa chọn mô hình dự phòng. Nếu mô hình chính gặp lỗi tạm thời
+                  từ nhà cung cấp, người dùng sẽ nhận thông báo thử lại.
+                </p>
+              ) : (
+                <div className="divide-y divide-border/60 rounded-lg border border-border/70">
+                  {effectiveFallbackIds.map((pid, idx) => {
+                    const model = modelById.get(pid);
+                    const primaryTitle = model
+                      ? model.display_name?.trim() || model.model_name
+                      : "Mô hình không còn hoạt động";
+                    const providerText = model
+                      ? formatProviderLabel(model)
+                      : "Nên gỡ bỏ khỏi danh sách dự phòng";
+
+                    return (
+                      <div
+                        key={pid}
+                        className="px-3.5 py-2.5 flex items-center justify-between gap-3"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <Badge
+                            variant="outline"
+                            className="h-5 px-1.5 text-xs font-medium tabular-nums shrink-0"
+                          >
+                            #{idx + 1}
+                          </Badge>
+                          <div className="min-w-0">
+                            <p className="truncate text-sm font-medium text-foreground">
+                              {primaryTitle}
+                            </p>
+                            <p className="truncate text-xs text-muted-foreground">
+                              {providerText}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1 shrink-0">
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="size-7 p-0 text-muted-foreground hover:text-foreground"
+                            disabled={idx === 0 || updateMutation.isPending}
+                            onClick={() => handleMoveFallback(idx, -1)}
+                            title="Ưu tiên cao hơn"
+                          >
+                            <ArrowUp className="size-3.5" />
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="size-7 p-0 text-muted-foreground hover:text-foreground"
+                            disabled={
+                              idx === effectiveFallbackIds.length - 1 ||
+                              updateMutation.isPending
+                            }
+                            onClick={() => handleMoveFallback(idx, 1)}
+                            title="Ưu tiên thấp hơn"
+                          >
+                            <ArrowDown className="size-3.5" />
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="size-7 p-0 text-muted-foreground hover:text-destructive"
+                            disabled={updateMutation.isPending}
+                            onClick={() => handleRemoveFallback(pid)}
+                            title="Gỡ khỏi dự phòng"
+                          >
+                            <X className="size-3.5" />
+                          </Button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {effectiveFallbackIds.length < 5 &&
+              availableFallbackOptions.length > 0 ? (
+                <Select
+                  value=""
+                  onValueChange={handleAddFallback}
+                  disabled={updateMutation.isPending}
+                >
+                  <SelectTrigger className="w-full sm:w-80 h-9 text-sm">
+                    <SelectValue placeholder="Thêm mô hình dự phòng..." />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {availableFallbackOptions.map((model) => {
+                      const title =
+                        model.display_name?.trim() || model.model_name;
+                      const providerText = formatProviderLabel(model);
+                      return (
+                        <SelectItem key={model.id} value={model.id}>
+                          {title} · {providerText}
+                        </SelectItem>
+                      );
+                    })}
+                  </SelectContent>
+                </Select>
+              ) : null}
+            </>
           )}
         </CardContent>
       </Card>

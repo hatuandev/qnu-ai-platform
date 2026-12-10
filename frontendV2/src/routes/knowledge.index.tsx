@@ -1,9 +1,10 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, Link } from "@tanstack/react-router";
 import {
   CheckCircle2,
   FolderPlus,
   ListChecks,
+  Loader2,
   RefreshCw,
   Upload,
 } from "lucide-react";
@@ -29,6 +30,10 @@ import type {
 import { usePendingDeletionsQuery } from "@/api/lifecycle/queries";
 import { ocrReviewKeys } from "@/api/ocr/queries";
 import { cancelTextReview, rerunTextReview } from "@/api/ocr/requests";
+import {
+  operationsKeys,
+  useOperationsJobsQuery,
+} from "@/api/operations/queries";
 import { ConfirmDialog } from "@/components/admin/confirm-dialog";
 import { DataTableBulkActions } from "@/components/admin/data-table-bulk-actions";
 import { DebouncedSearchInput } from "@/components/admin/debounced-search-input";
@@ -201,11 +206,14 @@ function KnowledgePage() {
         republishingCollection.id,
       );
       toast.success(
-        `Đã bắt đầu phát hành lại kho "${republishingCollection.name}". Bạn có thể theo dõi tiến trình tại Tiến trình & Tác vụ.`,
+        `Đã bắt đầu phát hành lại kho "${republishingCollection.name}". Tiến độ sẽ hiển thị trực tiếp ngay trên trang này.`,
       );
       setRepublishingCollection(null);
       void queryClient.invalidateQueries({
         queryKey: knowledgeKeys.collections(activeWorkspaceId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: operationsKeys.all,
       });
     } catch (error) {
       toast.error(
@@ -217,6 +225,68 @@ function KnowledgePage() {
       setIsRepublishing(false);
     }
   };
+
+  const activeIndexParams = useMemo(
+    () =>
+      selectedCollectionId
+        ? {
+            kind: "index",
+            status: "active",
+            collection_id: selectedCollectionId,
+            limit: 1,
+          }
+        : undefined,
+    [selectedCollectionId],
+  );
+  const { data: activeIndexData } = useOperationsJobsQuery(
+    activeWorkspaceId,
+    activeIndexParams,
+    { enabled: Boolean(activeWorkspaceId && selectedCollectionId) },
+  );
+  const activeIndexJob = activeIndexData?.items?.[0] ?? null;
+  const activeIndexPct = useMemo(() => {
+    if (!activeIndexJob?.progress_total || activeIndexJob.progress_total <= 0) {
+      return null;
+    }
+    const done = activeIndexJob.progress_done ?? 0;
+    return Math.max(
+      0,
+      Math.min(100, Math.round((done / activeIndexJob.progress_total) * 100)),
+    );
+  }, [activeIndexJob]);
+
+  const prevActiveIndexRef = useRef<{
+    collectionId: string | null;
+    jobId: string | null;
+  }>({ collectionId: null, jobId: null });
+
+  useEffect(() => {
+    const prev = prevActiveIndexRef.current;
+    const currentJobId = activeIndexJob?.id ?? null;
+    if (
+      prev.collectionId === selectedCollectionId &&
+      prev.jobId &&
+      !currentJobId &&
+      activeWorkspaceId
+    ) {
+      void queryClient.invalidateQueries({
+        queryKey: knowledgeKeys.collections(activeWorkspaceId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: knowledgeKeys.all,
+      });
+      toast.success("Đã hoàn tất phát hành lại kho tri thức.");
+    }
+    prevActiveIndexRef.current = {
+      collectionId: selectedCollectionId ?? null,
+      jobId: currentJobId,
+    };
+  }, [
+    activeIndexJob?.id,
+    selectedCollectionId,
+    activeWorkspaceId,
+    queryClient,
+  ]);
 
   const handleStopDocSpelling = async (doc: SourceResponse) => {
     const runId = doc.processing?.id;
@@ -862,7 +932,11 @@ function KnowledgePage() {
             {currentCollection && (
               <Button
                 variant="outline"
-                disabled={totalSources === 0 || isRepublishing}
+                disabled={
+                  totalSources === 0 ||
+                  isRepublishing ||
+                  Boolean(activeIndexJob)
+                }
                 onClick={() =>
                   setRepublishingCollection({
                     id: currentCollection.id,
@@ -871,8 +945,16 @@ function KnowledgePage() {
                 }
                 className="gap-1.5 whitespace-nowrap"
               >
-                <RefreshCw className="size-4" />
-                <span>Phát hành lại</span>
+                <RefreshCw
+                  className={activeIndexJob ? "size-4 animate-spin" : "size-4"}
+                />
+                <span>
+                  {activeIndexJob
+                    ? activeIndexPct !== null
+                      ? `Đang phát hành (${activeIndexPct}%)`
+                      : "Đang phát hành..."
+                    : "Phát hành lại"}
+                </span>
               </Button>
             )}
             <Button
@@ -896,6 +978,41 @@ function KnowledgePage() {
           </div>
         }
       />
+
+      {activeIndexJob && (
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-3 border-b border-border/60">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Loader2 className="size-4 shrink-0 animate-spin text-primary" />
+            <span className="text-sm font-medium text-foreground whitespace-nowrap">
+              {activeIndexJob.status === "queued"
+                ? "Đang chờ phát hành lại kho tri thức"
+                : "Đang phát hành lại kho tri thức"}
+            </span>
+            <span className="text-xs text-muted-foreground tabular-nums truncate">
+              {activeIndexJob.progress_total &&
+              activeIndexJob.progress_total > 0
+                ? `${(activeIndexJob.progress_done ?? 0).toLocaleString("vi-VN")} / ${activeIndexJob.progress_total.toLocaleString("vi-VN")} đoạn (${activeIndexPct ?? 0}%)`
+                : "Đang chuẩn bị dữ liệu..."}
+            </span>
+          </div>
+          <div className="flex items-center gap-3 shrink-0">
+            <div className="h-1.5 w-36 sm:w-44 rounded-full bg-muted overflow-hidden">
+              <div
+                className="h-full rounded-full bg-primary transition-[width] duration-300"
+                style={{
+                  width: `${activeIndexPct !== null ? Math.max(activeIndexPct, activeIndexJob.status === "running" ? 4 : 0) : 12}%`,
+                }}
+              />
+            </div>
+            <Link
+              to="/operations"
+              className="text-xs font-medium text-primary hover:underline whitespace-nowrap"
+            >
+              Xem nhật ký
+            </Link>
+          </div>
+        </div>
+      )}
 
       {/* 2. Flat Filter Bar (KTX style - search left, Select filters + ViewModeToggle right) */}
       <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3 pb-2 border-b border-border/60">

@@ -26,7 +26,7 @@ def tag_failure(error: AppException, response: httpx.Response) -> AppException:
         usage = data.get("usage") if isinstance(data, dict) else None
         tokens = usage.get("total_tokens") if isinstance(usage, dict) else None
         error.usage_tokens = tokens if type(tokens) is int and tokens >= 0 else None
-    except ValueError:
+    except (ValueError, httpx.StreamError):
         error.usage_tokens = None
     error.provider_failure = ProviderFailure(response.status_code, delay)
     return error

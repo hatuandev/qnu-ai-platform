@@ -25,6 +25,25 @@ _EXPLICIT_COHORT_RE = re.compile(
     r"(?<!tổ hợp\s)(?<!phòng\s)(?<!mã\s)\b(?:k(\d{2})|khóa\s+(\d{2})(?!\s*(?:năm|tháng|tuần|ngày|giờ|tiết|học\s*kỳ|tín\s*chỉ)\b))\b",
     re.IGNORECASE,
 )
+_COHORT_SENSITIVE_TOPIC_RE = re.compile(
+    r"\b(?:học\s+phí|đơn\s+giá|tín\s+chỉ|chuẩn\s+đầu\s+ra|chương\s+trình\s+đào\s+tạo|"
+    r"khung\s+đào\s+tạo|học\s+bổng|miễn[\s,]*giảm\s+học\s+phí|niên\s+khóa)\b",
+    re.IGNORECASE,
+)
+_GRADUATION_OUTCOME_Q_RE = re.compile(
+    r"\b(?:chuẩn\s+đầu\s+ra|tiêu\s+chuẩn\s+(?:đối\s+với\s+)?sinh\s+viên\s+tốt\s+nghiệp|"
+    r"điều\s+kiện\s+(?:xét\s+)?tốt\s+nghiệp\s+(?:đại\s+học|ra\s+trường))\b",
+    re.IGNORECASE,
+)
+_GRADUATION_OUTCOME_ADMISSION_MIX_RE = re.compile(
+    r"\b(?:chỉ\s+tiêu|tổ\s+hợp|điểm\s+sàn|điểm\s+chuẩn|học\s+phí|xét\s+tuyển|nhập\s+học)\b",
+    re.IGNORECASE,
+)
+_GRADUATION_OUTCOME_SRC_RE = re.compile(
+    r"\b(?:chuẩn\s+đầu\s+ra|điều\s+kiện\s+(?:xét\s+)?tốt\s+nghiệp|tiêu\s+chuẩn\s+tốt\s+nghiệp|"
+    r"xét\s+công\s+nhận\s+tốt\s+nghiệp)\b",
+    re.IGNORECASE,
+)
 
 
 def _extract_explicit_cohorts(text: str) -> set[str]:
@@ -33,6 +52,24 @@ def _extract_explicit_cohorts(text: str) -> set[str]:
         for m in _EXPLICIT_COHORT_RE.finditer(text or "")
         if (m.group(1) or m.group(2))
     }
+
+
+def _is_missing_explicit_cohort(
+    question: str,
+    cohort_num: str,
+    cited_cohorts: set[str],
+    all_cohorts: set[str],
+) -> bool:
+    """True when an explicit intake cohort conflicts with sources or is absent for a cohort-bound topic.
+
+    Allows general intake-year admission/enrollment procedure documents (e.g. 'Hướng dẫn nhập học
+    năm 2026' without literal 'K49' tag) when no conflicting cohort appears in cited/retrieved docs.
+    """
+    if cohort_num in cited_cohorts:
+        return False
+    if cited_cohorts or (all_cohorts - {cohort_num}):
+        return True
+    return bool(_COHORT_SENSITIVE_TOPIC_RE.search(question or ""))
 _COMPARISON_CUE_RE = re.compile(
     r"\b(?:so\s+sánh|khác\s+nhau|chênh\s+lệch|giữa\s+.*?\s+và)\b", re.IGNORECASE
 )
@@ -133,9 +170,8 @@ def _enforce_hard_invariants(
                     statements=[],
                     assessment=answer.assessment,
                     message=(
-                        f"Hiện tại tôi chưa tìm thấy thông tin về điểm chuẩn trúng tuyển năm {q_year} "
-                        "trong các tài liệu hiện có. Bạn vui lòng cung cấp thêm văn bản công bố chính thức "
-                        "hoặc kiểm tra lại khi nhà trường công bố nhé."
+                        f"Xin lỗi bạn, mình chưa tìm thấy thông tin chính thức về điểm chuẩn trúng tuyển năm {q_year} "
+                        "trong các tài liệu hiện có. Bạn vui lòng theo dõi thông báo chính thức của Nhà trường khi có cập nhật nhé."
                     ),
                 )
 
@@ -157,17 +193,42 @@ def _enforce_hard_invariants(
                 if src.evidence_id in cited_eids or src.document_id in cited_doc_ids
             )
             cited_cohorts = _extract_explicit_cohorts(same_doc_text)
-            if cohort_num not in cited_cohorts:
+            all_cohorts = _extract_explicit_cohorts(
+                "\n".join(
+                    f"{src.source_title or ''} {_visible_text(src)}"
+                    for src in by_evidence.values()
+                )
+            )
+            if _is_missing_explicit_cohort(question, cohort_num, cited_cohorts, all_cohorts):
                 return ModelAnswer(
                     status="insufficient_evidence",
                     statements=[],
                     assessment=answer.assessment,
                     message=(
-                        f"Hiện tại tôi chưa tìm thấy thông tin dành riêng cho khóa K{cohort_num} "
-                        "trong các tài liệu hiện có. Bạn vui lòng cung cấp thêm văn bản quy định "
-                        "hoặc tài liệu áp dụng cho khóa này để tôi hỗ trợ chính xác hơn nhé."
+                        f"Xin lỗi bạn, mình chưa tìm thấy thông tin chính thức dành riêng cho khóa K{cohort_num} "
+                        "trong các tài liệu hiện có của trợ lý."
                     ),
                 )
+    # 4. Pure graduation-outcome query (e.g. 'chuẩn đầu ra ngoại ngữ/nghề nghiệp') when ZERO
+    # retrieved sources actually discuss graduation standards (prevents padding with 2024/2026 admission tables).
+    if (
+        _GRADUATION_OUTCOME_Q_RE.search(question)
+        and not _GRADUATION_OUTCOME_ADMISSION_MIX_RE.search(question)
+    ):
+        all_ev_text = "\n".join(
+            f"{src.source_title or ''} {_visible_text(src)}" for src in by_evidence.values()
+        )
+        if not _GRADUATION_OUTCOME_SRC_RE.search(all_ev_text):
+            return ModelAnswer(
+                status="insufficient_evidence",
+                statements=[],
+                assessment=answer.assessment,
+                message=(
+                    "Mình chưa tìm thấy quy định về chuẩn đầu ra hoặc điều kiện tốt nghiệp "
+                    "của ngành này trong các tài liệu hiện có. Bạn vui lòng tham khảo chương trình "
+                    "đào tạo hoặc thông báo chính thức của Nhà trường nhé."
+                ),
+            )
     return None
 
 
@@ -191,15 +252,27 @@ def _target_benchmark_year(question: str) -> int | None:
     return None
 
 
+_SHORTHAND_DOC_NUM_RE = re.compile(
+    r"\b(?:quyết\s+định|qđ|qd|thông\s+tư|tt|nghị\s+định|nđ|nd|thông\s+báo|tb|hướng\s+dẫn|hd|kế\s+hoạch|kh)"
+    r"\s+(?:số\s+)?(\d{1,5})\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_COMBO_CODE_Q_RE = re.compile(
+    r"\b(?:mã\s+tổ\s+hợp|tổ\s+hợp)\s+([ABCDXKT]\d{2})\b",
+    re.IGNORECASE,
+)
+
+
 def should_skip_appeal_for_hard_invariant(
     question: str | None,
     sources: list[EvidenceSource],
 ) -> bool:
     """True when a first-pass clean abstention is guaranteed by hard factual invariants.
 
-    Avoids wasting an extra LLM appeal roundtrip (and streaming bogus fallback text)
-    when the retrieved sources provably lack the requested single benchmark year or
-    single explicit cohort (e.g. 2026 benchmark scores or K48/K50 tuition).
+    Avoids wasting an extra LLM appeal roundtrip (and adaptive 2nd-hop) when the retrieved
+    sources provably lack the requested single benchmark year, single explicit cohort
+    (e.g. 2026 benchmark scores or K48/K50 tuition), explicit document number (e.g. QĐ 1325),
+    or explicit admission combo code (e.g. X99).
     """
     if not question or not sources:
         return False
@@ -223,16 +296,34 @@ def should_skip_appeal_for_hard_invariant(
             )
             if not has_data_year:
                 return True
+    all_text = "\n".join(f"{src.source_title or ''} {_visible_text(src)}" for src in sources)
     if not _COMPARISON_CUE_RE.search(question):
         q_cohorts = _extract_explicit_cohorts(question)
         if len(q_cohorts) == 1:
             cohort_num = next(iter(q_cohorts))
-            all_text = "\n".join(
-                f"{src.source_title or ''} {_visible_text(src)}" for src in sources
-            )
-            if cohort_num not in _extract_explicit_cohorts(all_text):
+            all_cohorts = _extract_explicit_cohorts(all_text)
+            if _is_missing_explicit_cohort(question, cohort_num, all_cohorts, all_cohorts):
                 return True
-    return False
+    # Explicit document number (e.g. 'QĐ 1325', 'Quyết định 532') absent from all retrieved sources.
+    shorthand_nums = list(dict.fromkeys(m.group(1) for m in _SHORTHAND_DOC_NUM_RE.finditer(question)))
+    if len(shorthand_nums) == 1:
+        num_str = shorthand_nums[0]
+        if not re.search(rf"(?<!\d){re.escape(num_str)}(?!\d)", all_text):
+            return True
+    # Explicit admission combo code (e.g. 'mã tổ hợp X99') absent from all retrieved sources.
+    combo_codes = list(
+        dict.fromkeys(m.group(1).upper() for m in _EXPLICIT_COMBO_CODE_Q_RE.finditer(question))
+    )
+    if len(combo_codes) == 1:
+        code_str = combo_codes[0]
+        if not re.search(rf"(?<![A-Za-z0-9]){re.escape(code_str)}(?![A-Za-z0-9])", all_text, re.IGNORECASE):
+            return True
+    # Pure graduation-outcome query when zero retrieved sources mention graduation standards.
+    return bool(
+        _GRADUATION_OUTCOME_Q_RE.search(question)
+        and not _GRADUATION_OUTCOME_ADMISSION_MIX_RE.search(question)
+        and not _GRADUATION_OUTCOME_SRC_RE.search(all_text)
+    )
 
 _INLINE_LATEX_OP_MAP = {
     "ge": "≥",

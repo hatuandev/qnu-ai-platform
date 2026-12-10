@@ -17,6 +17,7 @@ from qnu.domains.knowledge.policies.access import load_collection
 from qnu.domains.modelops.models import ModelUsageRecord
 from qnu.domains.operations.jobs.catalog import SPECS, job_union, load_job, page_views, view
 from qnu.domains.operations.jobs.live_logs import (
+    delete_job_logs,
     read_job_logs,
     synthesize_fallback_logs_from_db,
 )
@@ -29,6 +30,7 @@ from qnu.domains.workspaces.access import (
     resolve_workspace_access,
 )
 from qnu.domains.workspaces.models import WorkspaceEvent
+from qnu.domains.workspaces.public_api import record_workspace_event
 from qnu.platform.errors import EntityNotFound
 
 READ_ROLES = ("admin", "editor", "reviewer")
@@ -75,14 +77,88 @@ def _duration_seconds(item: JobView) -> float | None:
 def _progress_text(item: JobView) -> str:
     if item.progress_total is not None:
         done = item.progress_done or 0
+        pct_suffix = ""
+        if item.progress_total > 0:
+            pct = min(100, int((done / item.progress_total) * 100))
+            pct_suffix = f" ({pct}%)"
         if item.kind == "ocr":
-            return f"{done}/{item.progress_total} trang"
+            return f"{done}/{item.progress_total} trang{pct_suffix}"
         if item.kind in {"index", "spelling"}:
-            return f"{done}/{item.progress_total} đoạn"
-        return f"{done}/{item.progress_total}"
+            return f"{done}/{item.progress_total} đoạn{pct_suffix}"
+        return f"{done}/{item.progress_total}{pct_suffix}"
     if item.usage_tokens:
         return f"{item.usage_tokens} token"
     return ""
+
+
+JOBS_CLEARED_EVENT_ACTION = "operations.jobs_cleared"
+
+
+async def _jobs_cleared_before(db: AsyncSession, workspace_id: str) -> datetime | None:
+    row = await db.scalar(
+        select(WorkspaceEvent)
+        .where(
+            WorkspaceEvent.workspace_id == workspace_id,
+            WorkspaceEvent.action == JOBS_CLEARED_EVENT_ACTION,
+        )
+        .order_by(WorkspaceEvent.created_at.desc())
+        .limit(1)
+    )
+    if row is None:
+        return None
+    detail = row.detail if isinstance(row.detail, dict) else {}
+    raw_cleared_at = detail.get("cleared_at")
+    if isinstance(raw_cleared_at, str) and raw_cleared_at:
+        try:
+            return datetime.fromisoformat(raw_cleared_at)
+        except ValueError:
+            pass
+    return row.created_at
+
+
+async def clear_jobs_log(
+    db: AsyncSession,
+    actor: AuthActor,
+    workspace_id: str,
+) -> dict:
+    """Hide finished operation rows from the operations log view and purge their live Redis streams."""
+    await authorize(db, actor, workspace_id, write=True)
+    previous_cleared = await _jobs_cleared_before(db, workspace_id)
+    now = utcnow()
+    source = job_union(
+        workspace_id,
+        None,
+        None,
+        None,
+        cleared_before=previous_cleared,
+    )
+    finished_rows = (
+        await db.execute(
+            select(source.c.kind, source.c.id)
+            .where(~source.c.status.in_(("queued", "running")))
+            .order_by(source.c.created_at.desc())
+            .limit(2000)
+        )
+    ).all()
+    refs = [(str(kind), str(job_id)) for kind, job_id in finished_rows]
+    cleared_streams = await delete_job_logs(refs)
+    await record_workspace_event(
+        db,
+        workspace_id=workspace_id,
+        actor=actor,
+        action=JOBS_CLEARED_EVENT_ACTION,
+        detail={
+            "cleared_at": now.isoformat(),
+            "cleared_jobs": len(refs),
+            "cleared_streams": cleared_streams,
+        },
+    )
+    await db.commit()
+    return {
+        "cleared_at": now.isoformat(),
+        "cleared_jobs": len(refs),
+        "cleared_streams": cleared_streams,
+    }
 
 
 def _resolve_status_filter(status: str | None) -> tuple[str | None, tuple[str, ...] | None, str | None]:
@@ -160,6 +236,7 @@ async def list_jobs(
         await load_collection(db, workspace_id, collection_id)
     sql_status, sql_statuses, post_mode = _resolve_status_filter(status)
     query = (q or "").strip() or None
+    cleared_before = await _jobs_cleared_before(db, workspace_id)
     source = job_union(
         workspace_id,
         kind,
@@ -168,6 +245,7 @@ async def list_jobs(
         statuses=sql_statuses,
         created_from=created_from,
         created_to=created_to,
+        cleared_before=cleared_before,
     )
     if post_mode is None and query is None:
         total = await db.scalar(select(func.count()).select_from(source))
@@ -392,6 +470,7 @@ async def list_grouped_jobs(
         await load_collection(db, workspace_id, collection_id)
     sql_status, sql_statuses, post_mode = _resolve_status_filter(status)
     query = (q or "").strip() or None
+    cleared_before = await _jobs_cleared_before(db, workspace_id)
     source = job_union(
         workspace_id,
         kind,
@@ -400,6 +479,7 @@ async def list_grouped_jobs(
         statuses=sql_statuses,
         created_from=created_from,
         created_to=created_to,
+        cleared_before=cleared_before,
     )
     refs = (
         await db.execute(
@@ -811,7 +891,8 @@ async def job_detail(db: AsyncSession, actor: AuthActor, workspace_id: str, kind
 
 async def summary(db: AsyncSession, actor: AuthActor, workspace_id: str) -> dict:
     await authorize(db, actor, workspace_id)
-    source = job_union(workspace_id, None, None, None)
+    cleared_before = await _jobs_cleared_before(db, workspace_id)
+    source = job_union(workspace_id, None, None, None, cleared_before=cleared_before)
     counts = (
         await db.execute(
             select(source.c.kind, source.c.status, func.count()).group_by(
@@ -828,6 +909,7 @@ async def summary(db: AsyncSession, actor: AuthActor, workspace_id: str) -> dict
         None,
         statuses=("failed", "uncertain"),
         created_from=since_24h,
+        cleared_before=cleared_before,
     )
     recent_counts = dict(
         (
@@ -836,16 +918,20 @@ async def summary(db: AsyncSession, actor: AuthActor, workspace_id: str) -> dict
             )
         ).all()
     )
-    superseded_24h = (
-        await db.scalar(
-            select(func.count()).where(
-                SPECS["index"].model.workspace_id == workspace_id,
-                SPECS["index"].model.requested_at >= since_24h,
-                SPECS["index"].model.status.in_(("failed", "cancelled")),
-                SPECS["index"].model.error_code == "index_publication_changed",
+    superseded_filters = [
+        SPECS["index"].model.workspace_id == workspace_id,
+        SPECS["index"].model.requested_at >= since_24h,
+        SPECS["index"].model.status.in_(("failed", "cancelled")),
+        SPECS["index"].model.error_code == "index_publication_changed",
+    ]
+    if cleared_before is not None:
+        superseded_filters.append(
+            or_(
+                SPECS["index"].model.requested_at > cleared_before,
+                SPECS["index"].model.finished_at > cleared_before,
             )
         )
-    ) or 0
+    superseded_24h = (await db.scalar(select(func.count()).where(*superseded_filters))) or 0
 
     stuck_leases = 0
     for spec in SPECS.values():

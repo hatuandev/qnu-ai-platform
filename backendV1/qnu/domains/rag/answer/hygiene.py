@@ -190,6 +190,74 @@ def clean_text(text: str) -> tuple[str, dict]:
     }
 
 
+_INSUFFICIENT_MARKDOWN_CUT_RE = re.compile(
+    r"(?:^|\n)[ \t]*(?:#{1,6}[ \t]+\S|\|[^|\n]+\||Dưới đây là thông tin tổng quan)",
+    re.IGNORECASE,
+)
+
+_REPETITION_LOOP_RE = re.compile(r"([^\n]{24,220}?)(?:[\s;|,.]*\1){3,}")
+_LATEX_TEXT_PLACEHOLDER_RE = re.compile(r"\$\$\s*\\text\{[^{}]{1,40}\}\s*\$\$")
+_PROMPT_META_LEAK_RE = re.compile(
+    r"(?:\btext\s+E\d+\s+trong\s+prompt\b|\btrong\s+prompt\s+gốc\b|"
+    r"\bđều\s+bị\s+thay\s+bằng\s+\[trống\]|\bkiểm\s+tra\s+lại\s+text\s+E\d+\b)",
+    re.IGNORECASE,
+)
+
+
+def detect_degenerate_text(text: str) -> str | None:
+    """Detect model degeneration (repetition loop, unfilled LaTeX placeholders, or prompt-meta leak).
+
+    Runs on both prose and Markdown tables so table cells cannot hide repetition loops.
+    """
+    if not text:
+        return None
+    if _PROMPT_META_LEAK_RE.search(text):
+        return "prompt_meta_leak"
+    if len(_LATEX_TEXT_PLACEHOLDER_RE.findall(text)) >= 3:
+        return "latex_placeholder_leak"
+    # Check both contiguous repetition and high-frequency repeated clauses separated by ';' or newlines
+    if _REPETITION_LOOP_RE.search(text):
+        return "repetition_loop"
+    clauses = [
+        " ".join(part.split())
+        for part in re.split(r"[;\n]+", text)
+        if len(" ".join(part.split())) >= 28
+    ]
+    if len(clauses) >= 4:
+        counts: dict[str, int] = {}
+        for clause in clauses:
+            counts[clause] = counts.get(clause, 0) + 1
+            if counts[clause] >= 4:
+                return "repetition_loop"
+    return None
+
+
+def detect_degenerate_output(answer: ModelAnswer) -> str | None:
+    """Return degeneration reason if any answered statement contains broken output."""
+    if answer.status != "answered":
+        return None
+    for statement in answer.statements:
+        reason = detect_degenerate_text(statement.text)
+        if reason is not None:
+            return reason
+    return None
+
+
+def _sanitize_insufficient_message(message: str) -> str:
+    """Keep insufficient_evidence messages concise (1-3 sentences) with no leaked Markdown tables."""
+    cut = _INSUFFICIENT_MARKDOWN_CUT_RE.search(message)
+    cleaned = message[: cut.start()].strip() if cut else message.strip()
+    if len(cleaned) > 450:
+        first_para = cleaned.split("\n\n", 1)[0].strip()
+        cleaned = first_para[:450].rstrip()
+    if not cleaned:
+        return (
+            "Mình chưa tìm thấy thông tin phù hợp trong nguồn hiện có. "
+            "Bạn vui lòng kiểm tra lại nội dung hoặc theo dõi thông báo chính thức từ Nhà trường nhé."
+        )
+    return cleaned
+
+
 def clean_model_answer(answer: ModelAnswer, question: str) -> tuple[ModelAnswer, dict]:
     report = {
         "version": VERSION,
@@ -221,6 +289,11 @@ def clean_model_answer(answer: ModelAnswer, question: str) -> tuple[ModelAnswer,
         status = "insufficient_evidence"
         message = None
         report["emptied"] = True
+    if status == "insufficient_evidence" and message:
+        sanitized_msg = _sanitize_insufficient_message(message)
+        if sanitized_msg != message:
+            report["insufficient_message_trimmed"] = True
+            message = sanitized_msg
     visible = "\n".join(item.text for item in statements) or (message or "")
     report["language_mismatch"] = has_vietnamese(question) and looks_foreign(visible)
     return (

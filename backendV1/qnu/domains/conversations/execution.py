@@ -25,10 +25,12 @@ from qnu.domains.conversations.document_export import (
     ExportFormat,
     active_draft_prompt_context,
     dialogue_turn_policy,
+    disabled_format_inline_note,
     disabled_format_refusal_message,
     disabled_requested_format,
     enabled_export_formats,
     export_policy_prompt_addon,
+    has_substantive_content_request,
     is_abnormally_truncated_reply,
     is_incomplete_draft_preamble,
     strip_leading_repeated_greeting,
@@ -48,7 +50,7 @@ from qnu.domains.modelops.inference.service import prepare_chat_request
 from qnu.domains.modelops.providers.service import provider_service
 from qnu.domains.modelops.usage.service import usage_service
 from qnu.domains.rag.answer.schemas import AnswerRequest
-from qnu.domains.rag.answer.service import answer
+from qnu.domains.rag.answer.service import PROVIDER_FALLBACK_ERROR_CODES, answer
 from qnu.domains.workspaces.public_api import record_workspace_event
 from qnu.platform.errors import AppException, Conflict
 from qnu.platform.logging import get_logger
@@ -428,6 +430,13 @@ async def send(
                 config.get("rag_policy", {})
             ).visible_chat_provider_ids
         )
+        live_fallback_ids = (
+            live_assistant.fallback_chat_provider_ids
+            if live_assistant is not None
+            else AssistantRagPolicy.model_validate(
+                config.get("rag_policy", {})
+            ).fallback_chat_provider_ids
+        )
         live_default_provider_id = (
             live_assistant.chat_provider_id
             if live_assistant is not None
@@ -441,6 +450,34 @@ async def send(
             live_default_provider_id,
             allowed_provider_ids=live_visible_ids,
         )
+
+        async def _resolve_turn_with_fallback(
+            initial_pid: str | None,
+        ) -> tuple[DirectReply | None, str | None]:
+            candidates: list[str | None] = [
+                initial_pid,
+                *[pid for pid in live_fallback_ids if pid and pid != initial_pid],
+            ]
+            first_exc: AppException | None = None
+            for idx, cand_pid in enumerate(candidates):
+                try:
+                    return await resolve_turn(
+                        db,
+                        actor,
+                        conversation,
+                        turn,
+                        chat,
+                        provider_id_override=cand_pid,
+                    )
+                except AppException as exc:
+                    if exc.code not in PROVIDER_FALLBACK_ERROR_CODES:
+                        raise
+                    if first_exc is None:
+                        first_exc = exc
+                    if idx + 1 >= len(candidates):
+                        raise first_exc from exc
+            assert first_exc is not None
+            raise first_exc
 
         spec_retrieval = None
         spec_retrieval_query: str | None = None
@@ -508,31 +545,22 @@ async def send(
                 if on_event is not None:
                     await on_event({"type": "stage", "stage": "retrieval"})
                 (reply, provider_id), spec_retrieval = await asyncio.gather(
-                    resolve_turn(
-                        db,
-                        actor,
-                        conversation,
-                        turn,
-                        chat,
-                        provider_id_override=effective_provider_id,
-                    ),
+                    _resolve_turn_with_fallback(effective_provider_id),
                     _run_speculative_search(),
                 )
                 if spec_retrieval is not None:
                     spec_retrieval_query = turn.question
             else:
-                reply, provider_id = await resolve_turn(
-                    db,
-                    actor,
-                    conversation,
-                    turn,
-                    chat,
-                    provider_id_override=effective_provider_id,
-                )
+                reply, provider_id = await _resolve_turn_with_fallback(effective_provider_id)
         if reply is None:
             live_formats = await _live_export_formats(db, conversation, live_assistant)
             early_disabled_fmt = disabled_requested_format(turn.question, live_formats)
-            if early_disabled_fmt is not None:
+            hybrid_disabled_fmt = (
+                early_disabled_fmt
+                if early_disabled_fmt is not None and has_substantive_content_request(turn.question)
+                else None
+            )
+            if early_disabled_fmt is not None and hybrid_disabled_fmt is None:
                 result = DirectReply(
                     id=turn.id,
                     status="direct_reply",
@@ -590,9 +618,9 @@ async def send(
                             (t.result or {}).get("answer")
                             or (t.result or {}).get("message")
                             or ""
-                        ).strip()[:1200],
+                        ).strip()[:3000],
                     }
-                    for t in completed_prior[-6:]
+                    for t in completed_prior[-10:]
                 ]
                 result = await answer(
                     db,
@@ -626,6 +654,8 @@ async def send(
                     on_event=on_event,
                     precomputed_retrieval=spec_retrieval,
                     precomputed_retrieval_query=spec_retrieval_query,
+                    fallback_provider_ids=live_fallback_ids,
+                    ops_turn_id=turn.id,
                 )
                 raw_rag_text = (
                     "\n".join(s.text for s in result.statements)
@@ -648,6 +678,11 @@ async def send(
                     result = result.model_copy(
                         update={"answer": rag_override, "statements": []}
                     )
+                if hybrid_disabled_fmt is not None and result.status == "answered":
+                    base_text = (result.answer or raw_rag_text or "").rstrip()
+                    note = disabled_format_inline_note(hybrid_disabled_fmt, base_text)
+                    if note:
+                        result = result.model_copy(update={"answer": base_text + note})
         else:
             result = reply
         await check()

@@ -2,6 +2,7 @@ import type { BlobResponse } from "../client";
 import { v1Client } from "../v1-client";
 import { operationsPaths } from "./endpoints";
 import type {
+  ClearOperationsLogsResponse,
   JobLogsSnapshotResponse,
   OperationActionView,
   OperationJobGroupListResponse,
@@ -456,4 +457,13 @@ export async function fetchJobArtifact(
     filename: res.fileName || fallbackName,
     blob: res.blob,
   };
+}
+
+export async function clearOperationsJobsLog(
+  workspaceId: string,
+): Promise<ClearOperationsLogsResponse> {
+  return v1Client.post<ClearOperationsLogsResponse>(
+    operationsPaths.jobsClear(workspaceId),
+    {},
+  );
 }

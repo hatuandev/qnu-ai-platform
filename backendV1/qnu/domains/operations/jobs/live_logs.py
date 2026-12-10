@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
 from typing import Any, Literal
 
 from sqlalchemy import select
@@ -172,6 +173,22 @@ async def wait_job_logs(
         for entry_id, fields in rows:
             entries.append(_parse_entry(entry_id, fields))
     return entries
+
+
+async def delete_job_logs(refs: Sequence[tuple[str, str]]) -> int:
+    """Best-effort deletion of Redis live-log streams for the given (kind, job_id) pairs."""
+    keys = [_stream_key(kind, job_id) for kind, job_id in refs if kind and job_id]
+    if not keys:
+        return 0
+    deleted = 0
+    try:
+        redis = get_redis()
+        for start in range(0, len(keys), 200):
+            batch = keys[start : start + 200]
+            deleted += int(await redis.delete(*batch))
+    except Exception:
+        return deleted
+    return deleted
 
 
 def synthesize_fallback_logs(item: Any) -> list[dict[str, Any]]:
@@ -803,6 +820,7 @@ __all__ = [
     "JOB_LOG_TTL_SECONDS",
     "MAX_JOB_LOG_ENTRIES",
     "LogLevel",
+    "delete_job_logs",
     "emit_job_log",
     "read_job_logs",
     "sanitize_meta",

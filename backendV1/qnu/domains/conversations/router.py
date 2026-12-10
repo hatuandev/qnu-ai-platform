@@ -3,12 +3,12 @@ import json
 from typing import Annotated
 
 import anyio
-from fastapi import APIRouter, Depends, Header, Query, Request, Response
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Depends, File, Form, Header, Query, Request, Response, UploadFile
+from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from qnu.api.dependencies import get_actor, get_blob_store, get_db
-from qnu.domains.conversations import history, service
+from qnu.domains.conversations import batch_eval, history, service
 from qnu.domains.conversations.access import owned
 from qnu.domains.conversations.document_export import (
     ExportFormat,
@@ -27,6 +27,7 @@ from qnu.domains.conversations.schemas import (
     TurnResponse,
 )
 from qnu.domains.identity.actor import AuthActor
+from qnu.domains.workspaces.access import resolve_workspace_access
 from qnu.platform.database import AsyncSessionFactory
 from qnu.platform.errors import AppException
 from qnu.ports.blob_store import BlobStore
@@ -67,6 +68,95 @@ async def listing(
     return await service.listing(db, actor, workspace_id, limit, offset, assistant_id)
 
 
+@router.get("/batch-eval/template")
+async def batch_eval_template(workspace_id: str, db: DB, actor: Actor) -> Response:
+    await resolve_workspace_access(db, actor, workspace_id)
+    payload = batch_eval.build_sample_excel()
+    return Response(
+        payload,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": 'attachment; filename="mau-kiem-thu-qnu-ai.xlsx"',
+        },
+    )
+
+
+@router.post("/batch-eval/preview")
+async def batch_eval_preview(
+    workspace_id: str,
+    db: DB,
+    actor: Actor,
+    file: UploadFile = File(...),
+) -> dict:
+    await resolve_workspace_access(db, actor, workspace_id)
+    raw = await file.read(batch_eval.MAX_UPLOAD_BYTES + 1)
+    parsed = batch_eval.parse_excel_upload(raw, file.filename or "questions.xlsx")
+    return parsed.preview_dict()
+
+
+@router.post("/batch-eval/jobs")
+async def batch_eval_start(
+    workspace_id: str,
+    request: Request,
+    db: DB,
+    actor: Actor,
+    blob: Blob,
+    file: UploadFile = File(...),
+    assistant_id: str = Form(...),
+    model: str | None = Form(None),
+    provider_id: str | None = Form(None),
+    include_docs: bool = Form(True),
+    questions_per_file: int = Form(25),
+) -> dict:
+    raw = await file.read(batch_eval.MAX_UPLOAD_BYTES + 1)
+    return await batch_eval.start_batch_eval_job(
+        db,
+        blob,
+        request.app.state.container,
+        actor,
+        workspace_id,
+        assistant_id=assistant_id,
+        upload_bytes=raw,
+        filename=file.filename or "questions.xlsx",
+        model=model,
+        provider_id=provider_id,
+        include_docs=include_docs,
+        questions_per_file=questions_per_file,
+    )
+
+
+@router.get("/batch-eval/jobs/{job_id}")
+async def batch_eval_status(
+    workspace_id: str, job_id: str, db: DB, actor: Actor
+) -> dict:
+    return await batch_eval.get_batch_eval_job(db, actor, workspace_id, job_id)
+
+
+@router.post("/batch-eval/jobs/{job_id}/cancel")
+async def batch_eval_cancel(
+    workspace_id: str, job_id: str, db: DB, actor: Actor
+) -> dict:
+    return await batch_eval.cancel_batch_eval_job(db, actor, workspace_id, job_id)
+
+
+@router.get("/batch-eval/jobs/{job_id}/download")
+async def batch_eval_download(
+    workspace_id: str, job_id: str, db: DB, actor: Actor
+) -> FileResponse:
+    zip_path, filename = await batch_eval.get_batch_eval_download(db, actor, workspace_id, job_id)
+    return FileResponse(
+        path=zip_path,
+        media_type="application/zip",
+        filename=filename,
+        headers={
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
 @router.get("/{conversation_id}", response_model=ConversationResponse)
 async def detail(workspace_id: str, conversation_id: str, db: DB, actor: Actor):
     return await owned(db, actor, workspace_id, conversation_id)
@@ -77,6 +167,14 @@ async def update(
     workspace_id: str, conversation_id: str, body: ConversationUpdate, db: DB, actor: Actor
 ):
     return await service.update(db, actor, workspace_id, conversation_id, body)
+
+
+@router.delete("/{conversation_id}", status_code=204)
+async def delete_conversation(
+    workspace_id: str, conversation_id: str, db: DB, actor: Actor
+):
+    await service.remove(db, actor, workspace_id, conversation_id)
+    return Response(status_code=204)
 
 
 @router.post("/{conversation_id}/turns", response_model=TurnResponse)

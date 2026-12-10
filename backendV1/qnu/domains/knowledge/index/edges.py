@@ -40,7 +40,7 @@ MAX_CITED_DOCS_PER_CHUNK = 3
 _PAREN_TUPLE_RE = re.compile(r"\(([^()]{3,140})\)")
 _ATTR_SEGMENT_RE = re.compile(r"(?:^|[;\n])\s*([^;:\n]{2,80}):\s*([^;\n]+)")
 _ROW_CARD_SUBJECT_RE = re.compile(
-    r"^Đối\s+tượng:\s*(.+?)\s*\(Mã:\s*([^)]+)\)\s*$",
+    r"^Đối\s+tượng:\s*(.+?)\s*\(Mã:\s*([^)]+)\)(?:\s*\|\s*Nhóm:[^\n]*)?\s*$",
     re.MULTILINE,
 )
 _DOC_NUMBER_RE = re.compile(

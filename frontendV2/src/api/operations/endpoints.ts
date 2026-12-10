@@ -22,6 +22,8 @@ export const operationsPaths = {
     `/workspaces/${workspaceId}/operations/jobs/grouped`,
   jobsExport: (workspaceId: string) =>
     `/workspaces/${workspaceId}/operations/jobs/export`,
+  jobsClear: (workspaceId: string) =>
+    `/workspaces/${workspaceId}/operations/jobs/clear`,
   job: (workspaceId: string, kind: string, id: string) =>
     `/workspaces/${workspaceId}/operations/jobs/${kind}/${id}`,
   jobLog: (workspaceId: string, kind: string, id: string) =>

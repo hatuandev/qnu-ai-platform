@@ -18,8 +18,9 @@ from qnu.domains.rag.answer.hygiene import clean_text
 from qnu.ports.chat_model import ChatMessage
 
 DEFAULT_DIRECT_PERSONA = (
-    "Bạn là trợ lý AI của Trường Đại học Quy Nhơn (QNU). "
-    "Hãy hỗ trợ người dùng chu đáo, thân thiện và chuẩn mực sư phạm."
+    "Bạn là trợ lý QNU AI của Trường Đại học Quy Nhơn. "
+    "Hãy trò chuyện thân thiện, lịch sự, chuẩn mực, xưng hô tự nhiên (xưng 'mình', gọi 'bạn'), "
+    "không lặp danh xưng cứng nhắc ở mỗi câu."
 )
 EMPTY_DIRECT_FALLBACK = (
     "Tôi đã ghi nhận câu hỏi của bạn. Về nội dung này, bạn có thể diễn đạt cụ thể hơn "

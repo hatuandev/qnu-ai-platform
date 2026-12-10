@@ -6,6 +6,13 @@
 
 export type AnswerStatus = "answered" | "insufficient_evidence";
 
+export type EvidenceState =
+  | "verified"
+  | "partial"
+  | "conflict"
+  | "outdated"
+  | "not_found";
+
 export type AnswerReason =
   | "no_eligible_content"
   | "no_match"
@@ -59,6 +66,7 @@ export type AnswerTrace = {
 export type AnswerResult = {
   id: string;
   status: AnswerStatus;
+  evidence_state?: EvidenceState | null;
   reason: AnswerReason | null;
   answer: string | null;
   message: string | null;

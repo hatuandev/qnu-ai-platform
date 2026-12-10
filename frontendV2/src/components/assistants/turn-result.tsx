@@ -1,15 +1,19 @@
 import {
+  ChevronDown,
   CircleHelp,
   Loader2,
   Sparkles,
   TriangleAlert,
   XCircle,
 } from "lucide-react";
+import { useState } from "react";
 import type { ConversationTurn, DirectReply } from "@/api/conversations";
 import { AnswerBody } from "@/components/assistants/answer-body";
 import { stripDocumentMarkers } from "@/components/assistants/document-preview-pane";
 import { MarkdownContent } from "@/components/knowledge/markdown-content";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 
 export const TURN_ERROR_TEXT: Record<string, string> = {
   conversation_turn_failed:
@@ -52,21 +56,48 @@ export function ResolvedContextNotice({
   originalQuestion: string;
   resolvedQuestion?: string | null;
 }) {
+  const [expanded, setExpanded] = useState(false);
+
   if (!resolvedQuestion) return null;
   const orig = originalQuestion.trim().toLowerCase();
   const res = resolvedQuestion.trim().toLowerCase();
   if (!res || orig === res) return null;
 
+  const isLong = resolvedQuestion.length > 100;
+
   return (
-    <div className="flex items-center gap-2 rounded-md border border-primary/20 bg-primary/5 px-2.5 py-1 text-xs text-muted-foreground animate-in fade-in-50 duration-200">
-      <Sparkles className="size-3 text-primary shrink-0" />
-      <span className="font-medium text-foreground">Ngữ cảnh làm rõ:</span>{" "}
-      <span
-        className="italic text-foreground/80 truncate max-w-[500px]"
+    <div className="flex items-start gap-1.5 text-xs text-muted-foreground">
+      <Sparkles className="mt-0.5 size-3.5 shrink-0 text-primary/70" />
+      <p
+        className={cn(
+          "min-w-0 flex-1 leading-relaxed",
+          !expanded && isLong && "line-clamp-1",
+        )}
         title={resolvedQuestion}
       >
-        "{resolvedQuestion}"
-      </span>
+        <span className="font-medium text-muted-foreground">
+          Ngữ cảnh làm rõ:
+        </span>{" "}
+        <span className="italic text-foreground/75">“{resolvedQuestion}”</span>
+      </p>
+      {isLong ? (
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="h-5 shrink-0 gap-0.5 px-1.5 text-xs text-muted-foreground hover:text-foreground"
+          onClick={() => setExpanded((prev) => !prev)}
+          aria-expanded={expanded}
+        >
+          <span>{expanded ? "Thu gọn" : "Xem đủ"}</span>
+          <ChevronDown
+            className={cn(
+              "size-3 transition-transform",
+              expanded && "rotate-180",
+            )}
+          />
+        </Button>
+      ) : null}
     </div>
   );
 }
@@ -116,14 +147,16 @@ function directReplyBody(
           </p>
           <div className="flex flex-wrap gap-2">
             {promptsToShow.map((promptText) => (
-              <button
+              <Button
                 key={promptText}
                 type="button"
+                variant="outline"
+                size="sm"
                 onClick={() => onPromptClick(promptText)}
-                className="inline-flex max-w-full items-center rounded-lg border border-border/60 bg-muted/35 px-3 py-1.5 text-left text-xs text-foreground/90 transition-colors hover:border-primary/40 hover:bg-muted/70 cursor-pointer"
+                className="h-auto max-w-full justify-start rounded-lg border-border/60 bg-muted/35 px-3 py-1.5 text-left text-xs font-normal text-foreground/90 hover:border-primary/40 hover:bg-muted/70"
               >
                 <span className="line-clamp-1">{promptText}</span>
-              </button>
+              </Button>
             ))}
           </div>
         </div>
@@ -137,11 +170,13 @@ export function TurnResult({
   onSelectEvidence,
   onPromptClick,
   suggestedPrompts,
+  hideSourceActions = false,
 }: {
   turn: ConversationTurn;
   onSelectEvidence?: (evidenceId: string, index: number) => void;
   onPromptClick?: (prompt: string) => void;
   suggestedPrompts?: string[];
+  hideSourceActions?: boolean;
 }) {
   if (turn.status === "running") {
     return (
@@ -214,7 +249,11 @@ export function TurnResult({
     turn.result.status === "direct_reply" ? (
       directReplyBody(turn.result, onPromptClick, suggestedPrompts)
     ) : (
-      <AnswerBody result={turn.result} onSelectEvidence={onSelectEvidence} />
+      <AnswerBody
+        result={turn.result}
+        onSelectEvidence={onSelectEvidence}
+        hideSourceActions={hideSourceActions}
+      />
     );
 
   return (

@@ -38,6 +38,9 @@ class SourceReviewOverview(BaseModel):
     can_approve: bool = False
 
 
+EffectiveStatus = Literal["active", "superseded", "expired"]
+
+
 class SourceResponse(BaseModel):
     """Current view of a logical source, resolved from its latest revision."""
 
@@ -48,6 +51,8 @@ class SourceResponse(BaseModel):
     title: str
     document_number: str | None = None
     document_number_source: Literal["manual", "auto"] | None = None
+    effective_status: EffectiveStatus = "active"
+    superseded_by_note: str | None = None
     status: str
     revision_count: int
     current_revision_no: int
@@ -76,6 +81,8 @@ class SourceMoveRequest(BaseModel):
 class SourceRenameRequest(BaseModel):
     title: str
     document_number: str | None = Field(None, max_length=120)
+    effective_status: EffectiveStatus | None = None
+    superseded_by_note: str | None = Field(None, max_length=255)
 
 
 class SourceTextVersionRef(BaseModel):

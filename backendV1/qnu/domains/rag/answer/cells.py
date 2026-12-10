@@ -622,16 +622,23 @@ def materialize(
         )
         error.validation_issues = [{"path": ["lookups"], "type": "table_value_requires_cell"}]
         raise error
-    # When len(selected) > 3 or prose enumeration is explicitly allowed, prose statements
-    # citing selectable tables are retained; they MUST still pass _unsupported_numbers so
-    # fabricated rows/figures cannot slip through.
+    # Retain grounded prose citing selectable tables when synthesizing >=2 cells,
+    # rendering a structured Markdown table, or when prose enumeration is allowed;
+    # single-cell plain lookups (len(selected) == 1 without a Markdown table) keep
+    # strict cell-only projection. Retained prose ALWAYS passes _unsupported_numbers.
+    has_markdown_table = any(
+        re.search(r"\|\s*:?-{3,}:?\s*\|", st.text or "") for st in answer.statements
+    )
+    retain_selectable_prose = (
+        len(selected) >= 2 or allow_prose_enumeration or has_markdown_table
+    )
     checked_tables = (
         structured
-        if (len(selected) > 3 or allow_prose_enumeration)
+        if retain_selectable_prose
         else (structured - non_bridge_selectable)
     )
     selected_cell_numbers_by_eid: dict[str, set[str]] = {}
-    if len(selected) > 3:
+    if retain_selectable_prose and selected:
         for key in selected:
             tbl, cell = allowed[key]
             eid = tbl["evidence_id"]
@@ -666,30 +673,44 @@ def materialize(
             for item in dropped
         ][:20]
         raise error
+    selected_eids = {allowed[k][0]["evidence_id"] for k in selected}
     dropped_numbers = list(dict.fromkeys(number for item in dropped for number in item["numbers"]))
     if dropped_numbers:
         if report is not None:
             report["dropped_statements"] = dropped
             report["dropped_numbers"] = dropped_numbers
-        assessment = list(answer.assessment)
-        if len(assessment) < MAX_ASSESSMENTS:
-            assessment.append(
-                Requirement(
-                    label=(
-                        "Không xác minh được dữ kiện số trong nguồn đã dẫn: "
-                        + ", ".join(dropped_numbers)
-                    )[:500],
-                    status="missing",
-                    evidence_ids=[],
-                )
+        unreplaced_numbers = list(
+            dict.fromkeys(
+                number
+                for item in dropped
+                if not selected_eids.intersection(answer.statements[item["index"]].evidence_ids)
+                for number in item["numbers"]
             )
-        answer = answer.model_copy(update={"assessment": assessment})
+        )
+        if unreplaced_numbers:
+            assessment = list(answer.assessment)
+            if len(assessment) < MAX_ASSESSMENTS:
+                assessment.append(
+                    Requirement(
+                        label=(
+                            "Không xác minh được dữ kiện số trong nguồn đã dẫn: "
+                            + ", ".join(unreplaced_numbers)
+                        )[:500],
+                        status="missing",
+                        evidence_ids=[],
+                    )
+                )
+            answer = answer.model_copy(update={"assessment": assessment})
     dropped_indexes = {item["index"] for item in dropped}
     statements = [
         s.model_copy(deep=True)
         for index, s in enumerate(answer.statements)
         if index not in dropped_indexes
-        and (not selected or len(selected) > 3 or not non_bridge_selectable.intersection(s.evidence_ids))
+        and (
+            not selected
+            or retain_selectable_prose
+            or not non_bridge_selectable.intersection(s.evidence_ids)
+        )
     ]
     complete_citations(statements, sources)
     emitted_names, emitted_lists = set(), set()
@@ -707,11 +728,33 @@ def materialize(
         and any(selectable.intersection(st.evidence_ids) for st in statements)
         and any(_cell_covered_by_statements(allowed[k][1], statements_norm) for k in selected)
     )
+    q_explicit_years = {
+        int(m.group(0))
+        for m in re.finditer(r"\b20\d{2}\b", question or "")
+    }
+    q_asks_multi_or_hist_year = bool(
+        re.search(
+            r"\b(?:các\s+năm|những\s+năm|2\s+năm|hai\s+năm|gần\s+nhất|năm\s+trước|qua\s+các\s+năm)\b",
+            question or "",
+            re.IGNORECASE,
+        )
+    )
     covered_cells: list[dict] = []
     for key in selected:
         table, cell = allowed[key]
         if statements and _cell_covered_by_statements(cell, statements_norm):
             covered_cells.append(cell)
+            continue
+        # Never append a raw historical-year cell (e.g. 2024 quota) to a grounded answer
+        # when the user pinned an explicit target year (e.g. 2026) without asking for history.
+        cell_year = cell.get("data_year")
+        if (
+            statements
+            and len(q_explicit_years) == 1
+            and not q_asks_multi_or_hist_year
+            and cell_year is not None
+            and int(cell_year) not in q_explicit_years
+        ):
             continue
         field = " / ".join(table["fields"][str(cell["column"])])
         if _is_off_topic_lookup_tail(
@@ -723,6 +766,7 @@ def materialize(
             question_folded=question_folded,
             has_covered_table_prose=has_covered_table_prose,
         ):
+            covered_cells.append(cell)
             continue
         if cell.get("row_name"):
             source = by_evidence[table["evidence_id"]]

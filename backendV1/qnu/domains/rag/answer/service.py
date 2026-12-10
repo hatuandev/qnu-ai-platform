@@ -1,6 +1,7 @@
 """Retrieval → evidence → ModelOps generation → citation and current-source validation."""
 
 import asyncio
+import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -17,7 +18,9 @@ from qnu.domains.knowledge.publication.evidence import digest
 from qnu.domains.modelops.inference.service import prepare_chat_request
 from qnu.domains.modelops.public_api import resolve_chat_runtime
 from qnu.domains.modelops.usage.service import usage_service
+from qnu.domains.operations.jobs.live_logs import emit_job_log
 from qnu.domains.rag.answer import cache as answer_cache
+from qnu.domains.rag.answer import semantic_cache
 from qnu.domains.rag.answer.cells import VERSION as CELLS_VERSION
 from qnu.domains.rag.answer.context import expand_collections, expand_context
 from qnu.domains.rag.answer.coverage import assess, plan_for, plan_ready
@@ -40,6 +43,9 @@ from qnu.domains.rag.answer.projection import PAYLOAD_VERSION
 from qnu.domains.rag.answer.retrieval import search
 from qnu.domains.rag.answer.schemas import AnswerRequest, AnswerResponse, AnswerTrace, ModelAnswer
 from qnu.domains.rag.answer.selection import select_hits
+from qnu.domains.rag.answer.service_stages import (
+    bridge_lookup_eids as _bridge_lookup_eids,
+)
 from qnu.domains.rag.answer.service_stages import (
     build_cache_keys,
     build_validation_failed_detail,
@@ -115,6 +121,54 @@ def _has_meaningful_conversation_memory(memory: dict | None) -> bool:
     return isinstance(facts, dict) and any(v is not None and v != "" for v in facts.values())
 
 
+_SYNTHESIS_OR_COMPARISON_RE = re.compile(
+    r"\b(?:so\s+sánh|chênh\s+lệch|lập\s+bảng|tóm\s+tắt|tổng\s+hợp|"
+    r"mốc\s+thời\s+gian|lịch\s+trình|quy\s+trình|"
+    r"đối\s+chiếu|giữa\s+(?:hai|2|các))\b",
+    re.IGNORECASE,
+)
+
+
+def _wants_table_statement_synthesis(
+    question: str,
+    selection: dict,
+    envelope: dict,
+) -> bool:
+    """Allow strict-schema models to cite selectable tables in prose for comparisons/tables/360 profiles."""
+    needs = selection.get("needs", {})
+    if (envelope.get("computed") or {}).get("list_enumeration"):
+        return True
+    if any(
+        isinstance(item, dict) and item.get("type") == "entity_profile"
+        for item in (envelope.get("cross_doc_links") or ())
+    ):
+        return True
+    if needs.get("comparison") or (needs.get("enumeration") and not needs.get("single_value")):
+        return True
+    return bool(_SYNTHESIS_OR_COMPARISON_RE.search(question or ""))
+
+
+PROVIDER_FALLBACK_ERROR_CODES = frozenset(
+    {
+        "chat_provider_unavailable",
+        "chat_provider_rate_limited",
+        "chat_provider_timeout",
+        "chat_provider_unreachable",
+        "chat_provider_auth_failed",
+        "chat_provider_quota_exceeded",
+        "provider_unavailable",
+        "provider_timeout",
+        "model_quota_exceeded",
+        "provider_inactive",
+        "provider_not_found",
+        "fallback_exhausted",
+        "answer_output_degenerate",
+        "chat_response_incomplete",
+        "chat_response_empty",
+    }
+)
+
+
 async def answer(
     db: AsyncSession,
     blob: BlobStore,
@@ -138,6 +192,247 @@ async def answer(
     on_event: Callable[[dict], Awaitable[None]] | None = None,
     precomputed_retrieval=None,
     precomputed_retrieval_query: str | None = None,
+    fallback_provider_ids: list[str] | None = None,
+    ops_turn_id: str | None = None,
+) -> AnswerResponse:
+    fallbacks = [
+        pid
+        for pid in dict.fromkeys(
+            (p or "").strip() for p in (fallback_provider_ids or []) if isinstance(p, str)
+        )
+        if pid and pid != req.provider_id
+    ]
+    if not fallbacks:
+        return await _answer_once(
+            db,
+            blob,
+            embedding,
+            vectors,
+            chat,
+            actor,
+            workspace_id,
+            collection_id,
+            req,
+            retrieval_query=retrieval_query,
+            clarify_source_reference=clarify_source_reference,
+            persona=persona,
+            checkpoint=checkpoint,
+            reranker=reranker,
+            compose_insufficient_message=compose_insufficient_message,
+            collection_ids=collection_ids,
+            public_channel=public_channel,
+            is_follow_up=is_follow_up,
+            on_event=on_event,
+            precomputed_retrieval=precomputed_retrieval,
+            precomputed_retrieval_query=precomputed_retrieval_query,
+        )
+
+    candidates: list[str | None] = [req.provider_id, *fallbacks]
+    retrieval_cache: dict = {}
+    if precomputed_retrieval is not None and precomputed_retrieval_query is not None:
+        retrieval_cache["retrieval"] = precomputed_retrieval
+        retrieval_cache["query"] = precomputed_retrieval_query
+    attempts: list[dict] = []
+    primary_exc: AppException | None = None
+
+    for idx, candidate_pid in enumerate(candidates):
+        attempt_req = (
+            req if idx == 0 else req.model_copy(update={"provider_id": candidate_pid})
+        )
+        try:
+            res = await _answer_once(
+                db,
+                blob,
+                embedding,
+                vectors,
+                chat,
+                actor,
+                workspace_id,
+                collection_id,
+                attempt_req,
+                retrieval_query=retrieval_query,
+                clarify_source_reference=clarify_source_reference,
+                persona=persona,
+                checkpoint=checkpoint,
+                reranker=reranker,
+                compose_insufficient_message=compose_insufficient_message,
+                collection_ids=collection_ids,
+                public_channel=public_channel,
+                is_follow_up=is_follow_up,
+                on_event=on_event,
+                precomputed_retrieval=retrieval_cache.get("retrieval"),
+                precomputed_retrieval_query=retrieval_cache.get("query"),
+                _retrieval_out=retrieval_cache,
+            )
+            if idx > 0 and primary_exc is not None:
+                res.trace.fallback = {
+                    **(res.trace.fallback or {}),
+                    "provider_fallback": {
+                        "used": True,
+                        "primary_provider_id": req.provider_id,
+                        "primary_error_code": primary_exc.code,
+                        "selected_provider_id": res.trace.provider_id,
+                        "selected_model": res.trace.model_name,
+                        "attempts": attempts,
+                    },
+                }
+            return res
+        except AppException as exc:
+            if exc.code not in PROVIDER_FALLBACK_ERROR_CODES:
+                raise
+            attempts.append(
+                {
+                    "provider_id": candidate_pid,
+                    "error_code": exc.code,
+                    "status_code": exc.status_code,
+                }
+            )
+            if primary_exc is None:
+                primary_exc = exc
+            if idx + 1 >= len(candidates):
+                raise primary_exc from exc
+            next_pid = candidates[idx + 1]
+            logger.warning(
+                "answer_provider_fallback_switched",
+                workspace_id=workspace_id,
+                failed_provider_id=candidate_pid,
+                error_code=exc.code,
+                next_provider_id=next_pid,
+                attempt=idx + 1,
+            )
+            if ops_turn_id:
+                await emit_job_log(
+                    "turn",
+                    ops_turn_id,
+                    f"Mô hình gặp lỗi ({exc.code}), tự động chuyển sang mô hình dự phòng #{idx + 1}.",
+                    level="warn",
+                    step="fallback",
+                    meta={
+                        "primary_provider_id": candidate_pid,
+                        "error_code": exc.code,
+                        "next_provider_id": next_pid,
+                    },
+                )
+            if on_event is not None:
+                await on_event({"type": "reset", "stage": "generating"})
+
+    assert primary_exc is not None
+    raise primary_exc
+
+
+async def _prepare_fast_public_cache(
+    db: AsyncSession,
+    workspace_id: str,
+    collection_ids: list[str],
+    req: AnswerRequest,
+    effective_query: str,
+    persona: str,
+) -> tuple[str, list[str], str] | None:
+    """Compute a generation- & validity-bound cache key before retrieval for public single-turn queries."""
+    if db is None or not hasattr(db, "execute") or not collection_ids:
+        return None
+    norm_q = semantic_cache.normalize_for_semantic_cache(effective_query)
+    if not norm_q:
+        return None
+    try:
+        from sqlalchemy import select
+
+        from qnu.domains.knowledge.index.models import IndexRun
+        from qnu.domains.knowledge.models import KBSource
+        from qnu.domains.modelops.models import Provider
+
+        run_rows = (
+            await db.execute(
+                select(IndexRun.collection_id, IndexRun.id, IndexRun.generation).where(
+                    IndexRun.workspace_id == workspace_id,
+                    IndexRun.collection_id.in_(collection_ids),
+                    IndexRun.is_active.is_(True),
+                    IndexRun.status == "completed",
+                )
+            )
+        ).all()
+        if len(run_rows) != len(collection_ids):
+            return None
+        collection_runs = [(str(cid), str(rid), int(gen)) for cid, rid, gen in run_rows]
+        index_run_ids = [rid for _, rid, _ in collection_runs]
+
+        non_active_rows = (
+            await db.execute(
+                select(KBSource.id, KBSource.effective_status, KBSource.superseded_by_note).where(
+                    KBSource.workspace_id == workspace_id,
+                    KBSource.collection_id.in_(collection_ids),
+                    KBSource.effective_status != "active",
+                )
+            )
+        ).all()
+        validity_fp = digest(
+            sorted((str(sid), str(st), str(note or "")) for sid, st, note in non_active_rows)
+        )
+
+        model_name: str | None = None
+        if req.provider_id:
+            model_name = await db.scalar(
+                select(Provider.model_name).where(Provider.id == req.provider_id)
+            )
+
+        policy_fp = digest(
+            {
+                "top_k": req.top_k,
+                "retrieval_mode": req.retrieval_mode,
+                "candidate_k": req.candidate_k,
+                "rrf_k": req.rrf_k,
+                "rerank_provider_id": req.rerank_provider_id,
+                "scope_resolution": req.scope_resolution,
+                "context_window": req.context_window,
+                "context_max_bytes": req.context_max_bytes,
+                "verification_mode": req.verification_mode,
+                "enable_cross_doc_bridge": req.enable_cross_doc_bridge,
+                "enable_adaptive_second_hop": req.enable_adaptive_second_hop,
+                "temperature": getattr(req, "temperature", None),
+                "metadata_filter": req.metadata_filter.model_dump(mode="json", exclude_none=True),
+            }
+        )
+        fast_key = semantic_cache.fast_public_cache_key(
+            workspace_id=workspace_id,
+            collection_runs=collection_runs,
+            normalized_query=norm_q,
+            persona=persona,
+            provider_id=req.provider_id,
+            model_name=str(model_name) if model_name else None,
+            policy_fingerprint=policy_fp,
+            validity_fingerprint=validity_fp,
+            prompt_version=f"{PROMPT_VERSION}:public-stream-v7:first",
+        )
+        return fast_key, index_run_ids, norm_q
+    except Exception as exc:
+        logger.warning("fast_public_cache_key_failed", error=str(exc))
+        return None
+
+
+async def _answer_once(
+    db: AsyncSession,
+    blob: BlobStore,
+    embedding: EmbeddingModel,
+    vectors: VectorStore,
+    chat: ChatModel,
+    actor: AuthActor,
+    workspace_id: str,
+    collection_id: str,
+    req: AnswerRequest,
+    *,
+    retrieval_query: str | None = None,
+    clarify_source_reference: bool = False,
+    persona: str = "",
+    checkpoint: Callable[[], Awaitable[None]] | None = None,
+    reranker: Reranker | None = None,
+    compose_insufficient_message: bool = False,
+    collection_ids: list[str] | None = None,
+    public_channel: bool = False,
+    is_follow_up: bool = False,
+    on_event: Callable[[dict], Awaitable[None]] | None = None,
+    precomputed_retrieval=None,
+    precomputed_retrieval_query: str | None = None,
+    _retrieval_out: dict | None = None,
 ) -> AnswerResponse:
     async def _emit(event: dict) -> None:
         if on_event is not None:
@@ -153,8 +448,42 @@ async def answer(
 
     # Slice 5: Multi-turn Contextual Query Rewriter
     has_memory = _has_meaningful_conversation_memory(req.conversation_memory)
+    upstream_rewritten = bool(
+        retrieval_query and retrieval_query.strip() and retrieval_query.strip() != req.question.strip()
+    )
     effective_query = retrieval_query or req.question
-    if (req.history and len(req.history) >= 1) or has_memory:
+    if upstream_rewritten:
+        from qnu.domains.rag.answer.rewriter import (
+            has_unresolved_anaphora,
+            rewrite_contextual_query,
+        )
+
+        if has_unresolved_anaphora(effective_query) and (
+            (req.history and len(req.history) >= 1) or has_memory
+        ):
+            effective_query, rewrite_trace = rewrite_contextual_query(
+                effective_query, req.history, conversation_memory=req.conversation_memory
+            )
+            trace.rewriting = (
+                rewrite_trace
+                if rewrite_trace.get("rewritten")
+                else {
+                    "rewritten": True,
+                    "mode": "upstream_router",
+                    "original_question": req.question,
+                    "resolved_question": retrieval_query,
+                    "history_turns_count": len(req.history or ()),
+                }
+            )
+        else:
+            trace.rewriting = {
+                "rewritten": True,
+                "mode": "upstream_router",
+                "original_question": req.question,
+                "resolved_question": retrieval_query,
+                "history_turns_count": len(req.history or ()),
+            }
+    elif (req.history and len(req.history) >= 1) or has_memory:
         from qnu.domains.rag.answer.rewriter import rewrite_contextual_query
 
         effective_query, rewrite_trace = rewrite_contextual_query(
@@ -169,6 +498,65 @@ async def answer(
         calc_req = CalculationRequest.model_validate(req.calculation)
         calc_result = evaluate_expression(calc_req)
         trace.calculator = calc_result.model_dump(mode="json")
+
+    fast_public_cache_key: str | None = None
+    fast_public_index_run_ids: list[str] = []
+    if (
+        public_channel
+        and not is_follow_up
+        and not req.history
+        and not has_memory
+        and req.fact_query is None
+        and req.calculation is None
+        and req.document_ids is None
+        and semantic_cache.ttl_seconds() > 0
+    ):
+        fast_started = time.monotonic()
+        fast_ctx = await _prepare_fast_public_cache(
+            db, workspace_id, ids, req, effective_query, persona
+        )
+        if fast_ctx is not None:
+            fast_public_cache_key, fast_public_index_run_ids, fast_norm_q = fast_ctx
+            fast_entry = await semantic_cache.get_fast_public_cache(fast_public_cache_key)
+            if fast_entry is not None:
+                try:
+                    cached_resp = AnswerResponse.model_validate(fast_entry.response)
+                except Exception:
+                    await semantic_cache.discard_semantic_cache(fast_public_cache_key)
+                else:
+                    fast_ms = round((time.monotonic() - fast_started) * 1000, 3)
+                    cached_resp.id = answer_id
+                    cached_resp.trace.usage_id = None
+                    cached_resp.trace.prompt_tokens = 0
+                    cached_resp.trace.completion_tokens = 0
+                    cached_resp.trace.total_tokens = 0
+                    cached_resp.trace.stage_ms = {
+                        "fast_cache": fast_ms,
+                        "total": round((time.monotonic() - request_started) * 1000, 3),
+                    }
+                    cached_resp.trace.cache = {
+                        "version": semantic_cache.FAST_PUBLIC_CACHE_VERSION,
+                        "status": "early_hit",
+                        "key": fast_public_cache_key,
+                        "saved_tokens": fast_entry.saved_tokens,
+                    }
+                    cached_resp.trace.semantic_cache = {
+                        "status": "early_hit",
+                        "key": fast_public_cache_key,
+                        "normalized_query": fast_norm_q,
+                        "saved_tokens": fast_entry.saved_tokens,
+                    }
+                    if on_event is not None and cached_resp.answer:
+                        clean_delta = re.sub(r"\s*\[[Ee]\d+\]", "", cached_resp.answer)
+                        if clean_delta:
+                            await _emit({"type": "delta", "text": clean_delta})
+                    logger.info(
+                        "rag_fast_public_cache_hit",
+                        answer_id=answer_id,
+                        fast_ms=fast_ms,
+                        saved_tokens=fast_entry.saved_tokens,
+                    )
+                    return cached_resp
 
     if (
         precomputed_retrieval is not None
@@ -202,6 +590,9 @@ async def answer(
             verify=False,
         )
         trace.stage_ms["retrieval"] = round((time.monotonic() - request_started) * 1000, 3)
+    if _retrieval_out is not None and "retrieval" not in _retrieval_out:
+        _retrieval_out["retrieval"] = retrieval
+        _retrieval_out["query"] = effective_query
     trace.retrieval = retrieval.trace
     if clarify_source_reference and len({hit.document_id for hit in retrieval.hits}) > 1:
         raise Conflict(
@@ -273,6 +664,7 @@ async def answer(
             trace.verification["skip_reason"] = "no_evidence"
             if compose_insufficient_message:
                 await compose_message(response.reason)
+        response.evidence_state = "not_found"
         trace.stage_ms["total"] = round((time.monotonic() - request_started) * 1000, 3)
         return response
     selected_hits, selection = select_hits(
@@ -331,14 +723,27 @@ async def answer(
     if constraints:
         trace.context["rule_constraints"] = constraints
 
-    # Slice 6B: Partial Amendments Resolution & Scope Facets
+    # Slice 6B: Live source validity & Partial Amendments Resolution
     from qnu.domains.rag.answer.amendments import (
         detect_amendment_inquiry,
         filter_by_scope_facets,
         resolve_amendments,
     )
+    from qnu.domains.rag.answer.validity import (
+        apply_source_validity,
+        load_document_validity,
+    )
 
     is_amend_inq = detect_amendment_inquiry(effective_query)
+    validity_by_doc = await load_document_validity(
+        db, workspace_id, [s.document_id for s in sources]
+    )
+    sources, validity_trace = apply_source_validity(
+        sources, validity_by_doc, effective_query, is_amendment_inquiry=is_amend_inq
+    )
+    if validity_trace.get("non_active_document_ids"):
+        trace.context["source_validity"] = validity_trace
+
     sources, amend_trace = resolve_amendments(sources, is_amendment_inquiry=is_amend_inq)
     if amend_trace.get("amendments_detected"):
         trace.context["amendments"] = amend_trace
@@ -411,7 +816,16 @@ async def answer(
     proof_started = time.monotonic()
     proof = await evidence_proof()
     trace.stage_ms["proof"] = round((time.monotonic() - proof_started) * 1000, 3)
-    answer_schema = output_schema(sources, cells=cells, include_assessment=not public_channel)
+    allow_table_statements = _wants_table_statement_synthesis(
+        effective_query or req.question, selection, envelope
+    )
+    answer_schema = output_schema(
+        sources,
+        cells=cells,
+        include_assessment=not public_channel,
+        allow_table_statements=allow_table_statements,
+        bridge_lookup_eids=_bridge_lookup_eids(sources, trace.context.get("cross_doc_links")),
+    )
     trace.context["packing"] = payload_metrics(messages, answer_schema, evidence_bytes)
     prepare_started = time.monotonic()
     req_temperature = getattr(req, "temperature", None)
@@ -563,29 +977,22 @@ async def answer(
                 req.question, sources
             )
             if on_event is not None:
-                from qnu.domains.rag.answer.streaming import JsonAnswerTextStreamExtractor
-
                 await _emit({"type": "stage", "stage": "generation"})
-                # When a clean first-pass abstention will trigger an appeal pass,
-                # suppress streaming the tentative refusal message so the user never
-                # sees a refusal stream out, get wiped, and then stream a second reply.
-                may_appeal_on_abstain = (
-                    plan_ready(plan_for(sources, trace.context))
-                    and _low_rerank_skip_score(trace.retrieval) is None
-                    and not skip_appeal_hard_invariant
-                )
-                gen_extractor = JsonAnswerTextStreamExtractor(
-                    stream_abstention_message=not may_appeal_on_abstain
-                )
+                if public_channel:
+                    from qnu.domains.rag.answer.streaming import JsonAnswerTextStreamExtractor
 
-                async def _on_gen_token(raw_chunk: str) -> None:
-                    nonlocal gen_emitted_any
-                    delta = gen_extractor.feed(raw_chunk)
-                    if delta:
-                        gen_emitted_any = True
-                        await _emit({"type": "delta", "text": delta})
+                    stream_extractor = JsonAnswerTextStreamExtractor(
+                        stream_abstention_message=False
+                    )
 
-                gen_request = replace(gen_request, on_token=_on_gen_token)
+                    async def _on_rag_stream_token(piece: str) -> None:
+                        nonlocal gen_emitted_any
+                        visible = stream_extractor.feed(piece)
+                        if visible:
+                            gen_emitted_any = True
+                            await _emit({"type": "delta", "text": visible})
+
+                    gen_request = replace(gen_request, on_token=_on_rag_stream_token)
             if gen_request.output_schema is not None and gen_request.frequency_penalty is None:
                 gen_request = replace(
                     gen_request, frequency_penalty=STRUCTURED_OUTPUT_FREQUENCY_PENALTY
@@ -594,7 +1001,7 @@ async def answer(
             result = None
             materialization = {}
             selection_needs = selection.get("needs", {})
-            allow_prose_enumeration = bool(
+            allow_prose_enumeration = allow_table_statements or bool(
                 (envelope.get("computed") or {}).get("list_enumeration")
             ) or (
                 bool(selection_needs.get("enumeration"))
@@ -907,25 +1314,32 @@ async def answer(
             strictly_improves_coverage,
         )
 
-        run_hop2, hop2_reason, hop2_missing = should_run_adaptive_second_hop(
-            req,
-            draft,
-            cached=cached,
-            first_error=first_error,
-            skip_appeal_hard_invariant=skip_appeal_hard_invariant,
-            has_db=db is not None and hasattr(db, "get") and hasattr(db, "scalar"),
-            original_question=effective_query,
-            public_channel=public_channel,
-            retrieval_trace=trace.retrieval,
-            missing_query_doc_numbers=bridge_trace.get("missing_query_doc_numbers"),
-        )
+        # On public streaming turns where Hop-1 already streamed an answered reply to the
+        # user, skip Hop-2 so we never wipe/replace a table or answer mid-flight.
+        # Abstentions keep gen_emitted_any=False (stream_abstention_message=False), so
+        # Hop-2 still rescues insufficient Hop-1 turns seamlessly with zero flash.
+        if public_channel and gen_emitted_any and draft.status == "answered":
+            run_hop2, hop2_reason, hop2_missing = False, "streamed_public_answered", []
+        else:
+            run_hop2, hop2_reason, hop2_missing = should_run_adaptive_second_hop(
+                req,
+                draft,
+                cached=cached,
+                first_error=first_error,
+                skip_appeal_hard_invariant=skip_appeal_hard_invariant,
+                has_db=db is not None and hasattr(db, "get") and hasattr(db, "scalar"),
+                original_question=effective_query,
+                public_channel=public_channel,
+                retrieval_trace=trace.retrieval,
+                missing_query_doc_numbers=bridge_trace.get("missing_query_doc_numbers"),
+            )
         if run_hop2:
             hop2_started = time.monotonic()
             relax_catalog = hop2_reason == "catalog_scope_overfiltered"
             hop2_query = (
                 effective_query
                 if relax_catalog
-                else build_second_hop_query(hop2_missing, effective_query)
+                else build_second_hop_query(hop2_missing, effective_query, draft=draft)
             )
             hop2_trace: dict = {
                 "enabled": True,
@@ -1006,6 +1420,17 @@ async def answer(
                     scope=hop2_retrieval.trace.get("hit_scope") if len(ids) > 1 else None,
                     bundles=bundles,
                 )
+                hop2_validity_by_doc = await load_document_validity(
+                    db, workspace_id, [s.document_id for s in hop2_sources]
+                )
+                hop2_sources, hop2_validity_trace = apply_source_validity(
+                    hop2_sources,
+                    hop2_validity_by_doc,
+                    effective_query,
+                    is_amendment_inquiry=is_amend_inq,
+                )
+                if hop2_validity_trace.get("non_active_document_ids"):
+                    hop2_ctx["source_validity"] = hop2_validity_trace
                 try:
                     hop2_messages, hop2_cells, hop2_envelope, hop2_bytes, hop2_skipped = (
                         _pack_messages(
@@ -1048,8 +1473,19 @@ async def answer(
                             req.document_ids,
                         )
                     )
+                    hop2_allow_table_statements = _wants_table_statement_synthesis(
+                        effective_query or req.question,
+                        hop2_cells.get("selection", {}),
+                        hop2_envelope,
+                    )
                     hop2_schema = output_schema(
-                        hop2_sources, cells=hop2_cells, include_assessment=not public_channel
+                        hop2_sources,
+                        cells=hop2_cells,
+                        include_assessment=not public_channel,
+                        allow_table_statements=hop2_allow_table_statements,
+                        bridge_lookup_eids=_bridge_lookup_eids(
+                            hop2_sources, hop2_ctx.get("cross_doc_links")
+                        ),
                     )
                     hop2_runtime, hop2_request, hop2_budget = await prepare_chat_request(
                         db,
@@ -1098,7 +1534,7 @@ async def answer(
                             raise
                         hop2_req = bind_usage(hop2_request, hop2_usage.id)
                         if on_event is not None:
-                            await _emit({"type": "stage", "stage": "retrieval"})
+                            await _emit({"type": "stage", "stage": "appeal"})
                         if (
                             hop2_req.output_schema is not None
                             and hop2_req.frequency_penalty is None
@@ -1137,7 +1573,7 @@ async def answer(
                             hop2_report: dict = {}
                             hop2_hygiene: dict = {}
                             hop2_selection_needs = hop2_cells.get("selection", {}).get("needs", {})
-                            hop2_allow_prose_enumeration = bool(
+                            hop2_allow_prose_enumeration = hop2_allow_table_statements or bool(
                                 (hop2_envelope.get("computed") or {}).get("list_enumeration")
                             ) or (
                                 bool(hop2_selection_needs.get("enumeration"))
@@ -1268,6 +1704,8 @@ async def answer(
         sem_key=sem_key,
         norm_q=norm_q,
         sem_cache_ttl=sem_cache_ttl,
+        fast_public_cache_key=fast_public_cache_key,
+        fast_public_index_run_ids=fast_public_index_run_ids,
         compose_insufficient_message=compose_insufficient_message,
         request_started=request_started,
         safety_check=safety_check,

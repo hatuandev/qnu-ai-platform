@@ -90,6 +90,9 @@ async def _embed_pending(db, blob, run, actor, model: EmbeddingModel, vectors: V
             )
         ).all()
     )
+    total_chunks = len(rows)
+    completed_chunks = sum(1 for row in rows if row.vector is not None)
+    last_logged_pct = -1
     size = run.config["embedding_batch_size"]
     for start in range(0, len(rows), size):
         batch = [row for row in rows[start : start + size] if row.vector is None]
@@ -168,6 +171,22 @@ async def _embed_pending(db, blob, run, actor, model: EmbeddingModel, vectors: V
         run.pending_batch = None
         await commit_owned(db, run)
         await usage_service.settle(db, usage.id, total_tokens=result.total_tokens)
+        completed_chunks += len(batch)
+        pct = min(100, int((completed_chunks / total_chunks) * 100)) if total_chunks > 0 else 100
+        if completed_chunks >= total_chunks or (pct - last_logged_pct) >= 5:
+            last_logged_pct = pct
+            await emit_job_log(
+                "index",
+                run.id,
+                f"Đang tạo vector embedding: {completed_chunks}/{total_chunks} đoạn ({pct}%).",
+                step="embed",
+                meta={
+                    "chunks_done": completed_chunks,
+                    "chunks_total": total_chunks,
+                    "pct": pct,
+                    "total_tokens": result.total_tokens,
+                },
+            )
         logger.info(
             "index_batch_embedded",
             run_id=run.id,
@@ -190,7 +209,9 @@ async def _write_vectors(db, blob, run, actor, vectors: VectorStore) -> None:
             .order_by(IndexChunk.ordinal)
         )
     ).all()
-    for start in range(0, len(rows), 64):
+    total_vectors = len(rows)
+    last_vector_pct = -1
+    for start in range(0, total_vectors, 64):
         points = []
         for chunk, binding in rows[start : start + 64]:
             if chunk.vector is None or len(chunk.vector) != run.dimension:
@@ -211,6 +232,21 @@ async def _write_vectors(db, blob, run, actor, vectors: VectorStore) -> None:
             )
         await assert_claim(db, run)
         await vectors.upsert(run.vector_collection, points)
+        done_vectors = min(total_vectors, start + 64)
+        vec_pct = min(100, int((done_vectors / total_vectors) * 100)) if total_vectors > 0 else 100
+        if total_vectors > 128 and (done_vectors >= total_vectors or (vec_pct - last_vector_pct) >= 25):
+            last_vector_pct = vec_pct
+            await emit_job_log(
+                "index",
+                run.id,
+                f"Đang nạp vector lên Qdrant: {done_vectors}/{total_vectors} đoạn ({vec_pct}%).",
+                step="vectors",
+                meta={
+                    "chunks_done": done_vectors,
+                    "chunks_total": total_vectors,
+                    "pct": vec_pct,
+                },
+            )
     await commit_owned(db, run)
 
 
@@ -499,20 +535,21 @@ async def execute_run(
                 if isinstance(item, dict)
             )
             chunks_total = getattr(run, "chunks_total", 0)
+            init_pct = min(100, int((chunks_done / chunks_total) * 100)) if chunks_total > 0 else 0
             await emit_job_log(
                 "index",
                 run.id,
-                f"Đang tạo vector embedding ({chunks_done}/{chunks_total} đoạn)...",
+                f"Bắt đầu tạo vector embedding ({chunks_done}/{chunks_total} đoạn · {init_pct}%)...",
                 step="embed",
-                meta={"chunks_done": chunks_done, "chunks_total": chunks_total},
+                meta={"chunks_done": chunks_done, "chunks_total": chunks_total, "pct": init_pct},
             )
             await _embed_pending(db, blob, run, actor, model, vectors)
             await emit_job_log(
                 "index",
                 run.id,
-                f"Đã tạo xong embedding ({chunks_total} đoạn). Đang nạp vector lên Qdrant...",
+                f"Đã tạo xong embedding ({chunks_total} đoạn · 100%). Đang nạp vector lên Qdrant...",
                 step="vectors",
-                meta={"chunks_total": chunks_total},
+                meta={"chunks_done": chunks_total, "chunks_total": chunks_total, "pct": 100},
             )
             await _write_vectors(db, blob, run, actor, vectors)
             await emit_job_log(
@@ -529,6 +566,19 @@ async def execute_run(
                 step="activate",
             )
             status = await _activate(db, blob, run, actor, vectors)
+            await emit_job_log(
+                "index",
+                run.id,
+                f"Hoàn tất phát hành chỉ mục đợt #{run.generation} ({run.chunks_total} đoạn · 100%).",
+                level="success",
+                step="finished",
+                meta={
+                    "chunks_done": run.chunks_total,
+                    "chunks_total": run.chunks_total,
+                    "pct": 100,
+                    "generation": run.generation,
+                },
+            )
             logger.info(
                 "index_completed", run_id=run.id, generation=run.generation, chunks=run.chunks_total
             )

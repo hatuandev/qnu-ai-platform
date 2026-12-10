@@ -28,6 +28,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from qnu.platform.database import Base
 
 SOURCE_STATUSES = ("stored",)
+EFFECTIVE_STATUSES = ("active", "superseded", "expired")
 
 
 def utcnow() -> datetime:
@@ -110,6 +111,10 @@ class KBSource(Base):
         ),
         UniqueConstraint("id", "collection_id", "workspace_id", name="uq_kb_source_scope"),
         CheckConstraint("status IN ('stored')", name="ck_kb_source_status"),
+        CheckConstraint(
+            "effective_status IN ('active', 'superseded', 'expired')",
+            name="ck_kb_source_effective_status",
+        ),
         CheckConstraint("latest_revision_no >= 1", name="ck_kb_source_latest_revision"),
         CheckConstraint(
             "serving_revision_no >= 1 AND serving_revision_no <= latest_revision_no",
@@ -128,6 +133,10 @@ class KBSource(Base):
     )
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     document_number: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    effective_status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="active", server_default="active"
+    )
+    superseded_by_note: Mapped[str | None] = mapped_column(String(255), nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="stored")
     latest_revision_no: Mapped[int] = mapped_column(Integer, nullable=False)
     serving_revision_no: Mapped[int] = mapped_column(

@@ -47,6 +47,19 @@ export async function createConversation(
   );
 }
 
+export async function deleteConversation(
+  workspaceId: string,
+  conversationId: string,
+  options?: { signal?: AbortSignal },
+): Promise<void> {
+  await v1Client.delete<void>(
+    conversationPaths.detail(workspaceId, conversationId),
+    {
+      signal: options?.signal,
+    },
+  );
+}
+
 export async function sendConversationTurn(
   workspaceId: string,
   conversationId: string,

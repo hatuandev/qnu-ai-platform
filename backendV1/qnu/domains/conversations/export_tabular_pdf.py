@@ -196,19 +196,34 @@ def _markdown_to_simple_html(draft: DocumentDraft) -> str:
     return f"<html><head><meta charset='utf-8'><style>{css}</style></head><body>{''.join(parts)}</body></html>"
 
 
+MAX_PDF_PAGES = 100
+
+
 def _render_pdf_pymupdf(draft: DocumentDraft) -> bytes:
-    """Fallback PDF renderer using PyMuPDF Story on A4 pages."""
+    """Fallback PDF renderer using PyMuPDF Story on A4 pages with bounded pagination."""
     story = pymupdf.Story(html=_markdown_to_simple_html(draft))
     mediabox = pymupdf.paper_rect("a4")
     content_rect = mediabox + (56, 56, -56, -56)
     buf = io.BytesIO()
     writer = pymupdf.DocumentWriter(buf)
     more = 1
-    while more:
+    pages = 0
+    stalled_empty = 0
+    while more and pages < MAX_PDF_PAGES:
         device = writer.begin_page(mediabox)
-        more, _ = story.place(content_rect)
+        more, filled = story.place(content_rect)
         story.draw(device)
         writer.end_page()
+        pages += 1
+        if getattr(filled, "is_empty", False):
+            stalled_empty += 1
+            if stalled_empty >= 2:
+                logger.warning("document_export_pdf_stalled_empty_page", pages=pages)
+                break
+        else:
+            stalled_empty = 0
+    if more and pages >= MAX_PDF_PAGES:
+        logger.warning("document_export_pdf_page_limit_reached", max_pages=MAX_PDF_PAGES)
     writer.close()
     return buf.getvalue()
 

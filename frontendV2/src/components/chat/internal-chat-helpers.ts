@@ -1,4 +1,4 @@
-import type { ConversationTurn } from "@/api/conversations";
+import type { Conversation, ConversationTurn } from "@/api/conversations";
 
 export const DRAFT_VALUE = "__draft__";
 export const DEFAULT_MODEL_VALUE = "__default__";
@@ -79,6 +79,56 @@ export function formatTime(isoString: string): string {
     hour: "2-digit",
     minute: "2-digit",
   });
+}
+
+export interface ConversationDateGroup {
+  key: string;
+  label: string;
+  items: Conversation[];
+}
+
+export function groupConversationsByDate(
+  conversations: readonly Conversation[],
+  now: Date = new Date(),
+): ConversationDateGroup[] {
+  const startOfToday = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate(),
+  ).getTime();
+  const msPerDay = 24 * 60 * 60 * 1000;
+  const startOfYesterday = startOfToday - msPerDay;
+  const startOfLast7Days = startOfToday - 6 * msPerDay;
+
+  const buckets: Record<string, ConversationDateGroup> = {
+    today: { key: "today", label: "Hôm nay", items: [] },
+    yesterday: { key: "yesterday", label: "Hôm qua", items: [] },
+    last7: { key: "last7", label: "7 ngày qua", items: [] },
+    older: { key: "older", label: "Trước đó", items: [] },
+  };
+
+  for (const conv of conversations) {
+    const raw = conv.updated_at || conv.created_at;
+    const ts = raw ? new Date(raw).getTime() : Number.NaN;
+    if (Number.isNaN(ts)) {
+      buckets.older.items.push(conv);
+    } else if (ts >= startOfToday) {
+      buckets.today.items.push(conv);
+    } else if (ts >= startOfYesterday) {
+      buckets.yesterday.items.push(conv);
+    } else if (ts >= startOfLast7Days) {
+      buckets.last7.items.push(conv);
+    } else {
+      buckets.older.items.push(conv);
+    }
+  }
+
+  return [
+    buckets.today,
+    buckets.yesterday,
+    buckets.last7,
+    buckets.older,
+  ].filter((group) => group.items.length > 0);
 }
 
 export function turnAnswerText(turn: ConversationTurn): string | null {

@@ -137,6 +137,8 @@ export type SourceReviewOverview = {
   can_approve: boolean;
 };
 
+export type EffectiveStatus = "active" | "superseded" | "expired";
+
 export type SourceResponse = {
   id: string;
   workspace_id: string;
@@ -145,6 +147,8 @@ export type SourceResponse = {
   title: string;
   document_number?: string | null;
   document_number_source?: "manual" | "auto" | null;
+  effective_status?: EffectiveStatus;
+  superseded_by_note?: string | null;
   status: string;
   revision_count: number;
   current_revision_no: number;
@@ -173,6 +177,8 @@ export type SourceMoveRequest = {
 export type SourceRenameRequest = {
   title: string;
   document_number?: string | null;
+  effective_status?: EffectiveStatus;
+  superseded_by_note?: string | null;
 };
 
 export type SourceListParams = PageParams & {

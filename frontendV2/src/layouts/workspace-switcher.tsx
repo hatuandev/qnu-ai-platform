@@ -290,11 +290,11 @@ export function WorkspaceSwitcher({ collapsed }: { collapsed: boolean }) {
             {!collapsed && (
               <>
                 <div className="flex flex-1 flex-col min-w-0 text-left">
-                  <span className="truncate text-sm font-semibold tracking-tight text-foreground">
+                  <span
+                    className="truncate text-sm font-semibold tracking-tight text-foreground"
+                    title={activeWorkspace.name}
+                  >
                     {activeWorkspace.name}
-                  </span>
-                  <span className="truncate text-xs text-muted-foreground font-mono">
-                    {activeWorkspace.code}
                   </span>
                 </div>
                 <ChevronsUpDown className="size-3.5 shrink-0 text-muted-foreground ml-auto" />

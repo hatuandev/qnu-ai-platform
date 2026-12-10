@@ -53,6 +53,7 @@ __all__ = [
     "active_draft_prompt_context",
     "content_disposition_header",
     "dialogue_turn_policy",
+    "disabled_format_inline_note",
     "disabled_format_refusal_message",
     "disabled_requested_format",
     "drafting_prompt_addon",
@@ -60,6 +61,7 @@ __all__ = [
     "export_policy_prompt_addon",
     "export_turn_document",
     "extract_document_draft",
+    "has_substantive_content_request",
     "is_abnormally_truncated_reply",
     "is_incomplete_draft_preamble",
     "render_docx",
@@ -358,8 +360,10 @@ def export_policy_prompt_addon(formats: list[ExportFormat]) -> str:
             "\n\n[QUY TẮC TẠO & XUẤT TỆP]\n"
             "Trợ lý hiện KHÔNG có chức năng tạo hoặc xuất tệp (DOCX, PDF, Excel). "
             "TUYỆT ĐỐI KHÔNG dùng thẻ <<<DOCUMENT ...>>>. "
-            "Nếu người dùng yêu cầu tạo hoặc xuất tệp Word/DOCX, PDF hoặc Excel, "
-            "hãy trả lời ngắn gọn, rõ ràng rằng trợ lý hiện không có chức năng tạo tệp định dạng đó."
+            "Nếu người dùng CHỈ yêu cầu tạo hoặc xuất tệp Word/DOCX, PDF hoặc Excel, "
+            "hãy trả lời ngắn gọn rằng trợ lý hiện không có chức năng tạo tệp định dạng đó. "
+            "Nếu người dùng ĐỒNG THỜI yêu cầu lập bảng, tóm tắt, so sánh hoặc hỏi thông tin, "
+            "HÃY VẪN trả lời và lập bảng Markdown đầy đủ trực tiếp trong khung chat, không từ chối phần nội dung."
         )
     enabled_labels = ", ".join(fmt.upper() for fmt in formats)
     disabled = [fmt.upper() for fmt in _ALL_EXPORT_FORMATS if fmt not in formats]
@@ -439,10 +443,44 @@ def disabled_requested_format(
     return None
 
 
+_SUBSTANTIVE_CONTENT_CUE_RE = re.compile(
+    r"\b(?:lập\s+bảng|tạo\s+bảng|tóm\s+tắt|so\s+sánh|liệt\s+kê|tổng\s+hợp|"
+    r"phân\s+tích|giải\s+thích|cho\s+(?:em|tôi|mình)\s+(?:hỏi|biết)|"
+    r"bao\s+nhiêu|là\s+gì|như\s+thế\s+nào)\b",
+    re.IGNORECASE,
+)
+
+
+def has_substantive_content_request(question: str) -> bool:
+    """True when the user also asks for an in-chat summary/table/comparison/answer besides file export."""
+    return bool(_SUBSTANTIVE_CONTENT_CUE_RE.search(question or ""))
+
+
 def disabled_format_refusal_message(fmt: ExportFormat) -> str:
     """Fallback refusal message when the user asks to generate a disabled file format."""
     label = _EXPORT_FORMAT_LABELS.get(fmt, fmt.upper())
     return f"Hiện tại trợ lý không có chức năng tạo tệp định dạng {label}."
+
+
+_ALREADY_MENTIONS_EXPORT_UNAVAILABLE_RE = re.compile(
+    r"(?:không\s+(?:có\s+chức\s+năng|thể|hỗ\s+trợ)|chưa\s+(?:bật|hỗ\s+trợ))\s+"
+    r"[^\n.]{0,45}(?:tệp|file|word|docx|pdf|excel|xlsx)",
+    re.IGNORECASE,
+)
+
+
+def disabled_format_inline_note(fmt: ExportFormat, existing_text: str | None = None) -> str:
+    """Polite 1-line note appended when answering a hybrid content+disabled-export request in chat.
+
+    Skips appending when ``existing_text`` already clearly informs the user that file export is unavailable.
+    """
+    if existing_text and _ALREADY_MENTIONS_EXPORT_UNAVAILABLE_RE.search(existing_text):
+        return ""
+    label = _EXPORT_FORMAT_LABELS.get(fmt, fmt.upper())
+    return (
+        f"\n\n*(Lưu ý: Hiện tại trợ lý chưa bật tính năng tải tệp định dạng {label}; "
+        "bạn có thể sao chép trực tiếp nội dung phía trên.)*"
+    )
 
 
 def requested_export_format(question: str) -> ExportFormat | None:
@@ -456,10 +494,10 @@ def requested_export_format(question: str) -> ExportFormat | None:
     return None
 
 
-MAX_DIRECT_HISTORY_TURNS = 6
-MAX_HISTORY_QUESTION_CHARS = 800
-MAX_HISTORY_ANSWER_CHARS = 1200
-MAX_DIRECT_HISTORY_CHARS = 4800
+MAX_DIRECT_HISTORY_TURNS = 8
+MAX_HISTORY_QUESTION_CHARS = 1200
+MAX_HISTORY_ANSWER_CHARS = 3000
+MAX_DIRECT_HISTORY_CHARS = 12000
 
 
 class DirectHistoryEntry(BaseModel):

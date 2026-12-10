@@ -334,6 +334,7 @@ def _prune_off_entity_tables(
     *,
     table_links: list[dict] | None,
     is_open_enum: bool,
+    protected_ids: set[str] | None = None,
 ) -> tuple[list, list[str]]:
     """Drop giant sibling table pages that do not mention the queried entity when the same doc already has a match."""
     if is_open_enum or not sources:
@@ -375,6 +376,70 @@ def _prune_off_entity_tables(
             and src.document_id in matched_docs
             and src.chunk_id not in kept_table_cids
             and src.chunk_id not in protected_support
+            and (not protected_ids or src.chunk_id not in protected_ids)
+            and (src.structure or {}).get("table_role") != "key_value_appendix"
+        ):
+            dropped.append(src.chunk_id)
+            continue
+        kept.append(src)
+    return (kept, dropped) if kept else (sources, [])
+
+
+def _prune_redundant_tables_for_entity_profile(
+    sources: list,
+    entity_profile: dict | None,
+    *,
+    protected_ids: set[str] | None = None,
+    is_comparison: bool = False,
+) -> tuple[list, list[str]]:
+    """Drop giant non-bridge full-page tables when compact entity_profile row_cards already cover the doc.
+
+    Prevents 15-30 KB full-page tables (e.g. Bảng 4 or TB học phí K49) from crowding out
+    compact entity_profile row_cards, attribute_legend paragraphs, and bridged lookup_appendix
+    cards during byte-budget packing on 1-entity or 2-entity queries.
+    On comparison queries, never drop tables if fewer than 2 distinct base entities were resolved
+    (otherwise the unresolved entity's table rows would be lost).
+    """
+    if not isinstance(entity_profile, dict) or not sources:
+        return sources, []
+    entities = entity_profile.get("entities") or []
+    if not (1 <= len(entities) <= 4):
+        return sources, []
+    distinct_bases = entity_profile.get("distinct_base_entities")
+    if distinct_bases is None:
+        distinct_bases = len(
+            {
+                fold_vn(str(e.get("base_norm") or e.get("name") or e.get("code") or ""))
+                for e in entities
+                if isinstance(e, dict)
+            }
+        )
+    if is_comparison and distinct_bases < 2:
+        return sources, []
+    entity_keys = [
+        fold_vn(str(e.get("code") or e.get("name") or ""))
+        for e in entities
+        if isinstance(e, dict) and (e.get("code") or e.get("name"))
+    ]
+    if not entity_keys:
+        return sources, []
+
+    covered_docs: set[str] = set()
+    for src in sources:
+        if src.kind != "row_card" or not src.document_id:
+            continue
+        folded_text = fold_vn(src.text or "")
+        if any(k in folded_text for k in entity_keys):
+            covered_docs.add(src.document_id)
+    if not covered_docs:
+        return sources, []
+
+    kept, dropped = [], []
+    for src in sources:
+        if (
+            src.kind == "table"
+            and src.document_id in covered_docs
+            and (not protected_ids or src.chunk_id not in protected_ids)
             and (src.structure or {}).get("table_role") != "key_value_appendix"
         ):
             dropped.append(src.chunk_id)
@@ -428,15 +493,25 @@ def pack_messages(req, sources, context, **options):
         sources,
         table_links=context.get("table_links"),
         is_open_enum=is_open_collection_enum,
+        protected_ids=mandatory_added_ids | bridge_priority_ids,
     )
     if dropped_off_ent:
         sources[:] = kept_after_off_ent
         context["off_entity_tables_dropped"] = dropped_off_ent
+    kept_after_ep_tbl, dropped_ep_tables = _prune_redundant_tables_for_entity_profile(
+        sources,
+        context.get("entity_profile"),
+        protected_ids=mandatory_added_ids | bridge_priority_ids,
+        is_comparison=bool(needs.get("comparison")),
+    )
+    if dropped_ep_tables:
+        sources[:] = kept_after_ep_tbl
+        context["entity_profile_tables_dropped"] = dropped_ep_tables
     kept_after_point, dropped_point_tables = _prefer_row_cards_for_point_lookup(
         resolved_q,
         sources,
         primary_ids=primary_ids,
-        mandatory_added_ids=mandatory_added_ids,
+        mandatory_added_ids=mandatory_added_ids | bridge_priority_ids,
         is_multi_row=is_multi_row,
     )
     if dropped_point_tables:
@@ -509,24 +584,34 @@ def pack_messages(req, sources, context, **options):
         tbl_ext = context.get("table_extremes")
         if isinstance(tbl_ext, dict) and tbl_ext.get("max_entries") and tbl_ext.get("min_entries"):
             eid_by_chunk = {s.chunk_id: s.evidence_id for s in sources}
-            max_items = [
-                {
-                    "name": item["name"],
-                    "code": item["code"],
-                    "value": item["value"],
-                    **({"evidence_id": eid_by_chunk[item["chunk_id"]]} if item["chunk_id"] in eid_by_chunk else {}),
+            def _fmt_extreme_items(
+                raw_items: list[dict], *, eid_map: dict[str, str] = eid_by_chunk
+            ) -> list[dict]:
+                return [
+                    {
+                        "name": item["name"],
+                        "code": item["code"],
+                        "value": item["value"],
+                        **(
+                            {"evidence_id": eid_map[item["chunk_id"]]}
+                            if item["chunk_id"] in eid_map
+                            else {}
+                        ),
+                    }
+                    for item in raw_items
+                ]
+
+            max_items = _fmt_extreme_items(tbl_ext["max_entries"])
+            min_items = _fmt_extreme_items(tbl_ext["min_entries"])
+            filtered_block: dict = {}
+            if tbl_ext.get("filtered_max_entries") and tbl_ext.get("filtered_min_entries"):
+                filtered_block = {
+                    "excluded_filter_phrase": tbl_ext.get("excluded_filter_phrase"),
+                    "filtered_max_value": tbl_ext.get("filtered_max_value"),
+                    "filtered_max_entries": _fmt_extreme_items(tbl_ext["filtered_max_entries"]),
+                    "filtered_min_value": tbl_ext.get("filtered_min_value"),
+                    "filtered_min_entries": _fmt_extreme_items(tbl_ext["filtered_min_entries"]),
                 }
-                for item in tbl_ext["max_entries"]
-            ]
-            min_items = [
-                {
-                    "name": item["name"],
-                    "code": item["code"],
-                    "value": item["value"],
-                    **({"evidence_id": eid_by_chunk[item["chunk_id"]]} if item["chunk_id"] in eid_by_chunk else {}),
-                }
-                for item in tbl_ext["min_entries"]
-            ]
             computed = {
                 **(computed or {}),
                 "table_extremes": {
@@ -538,6 +623,7 @@ def pack_messages(req, sources, context, **options):
                     "min_value": tbl_ext["min_value"],
                     "min_tied_count": tbl_ext["min_tied_count"],
                     "min_entries": min_items,
+                    **filtered_block,
                     **(
                         {"excluded_zero_entries": tbl_ext["excluded_zero_entries"]}
                         if tbl_ext.get("excluded_zero_entries")
@@ -546,7 +632,8 @@ def pack_messages(req, sources, context, **options):
                     "rule": (
                         "Kết quả cực trị toàn bảng do BE tính toán tất định trên TOÀN BỘ các dòng của bảng nguồn. "
                         "BẮT BUỘC dùng đúng max_value/max_entries cho giá trị cao nhất và min_value/min_entries cho giá trị thấp nhất "
-                        "(TUYỆT ĐỐI không trộn các ngành trong excluded_zero_entries mang giá trị 0/chưa tuyển sinh vào danh sách min_entries), "
+                        "(nếu câu hỏi có điều kiện loại trừ nhóm/ngành thì dùng đúng filtered_max_value/filtered_max_entries và "
+                        "filtered_min_value/filtered_min_entries; TUYỆT ĐỐI không trộn các ngành trong excluded_zero_entries mang giá trị 0/chưa tuyển sinh vào danh sách min_entries), "
                         "nêu rõ số ngành đồng hạng nếu max_tied_count > 1 hoặc min_tied_count > 1, và dẫn đúng evidence_id tương ứng."
                     ),
                 },
@@ -606,11 +693,13 @@ def pack_messages(req, sources, context, **options):
             drop_set = set(to_drop)
             sources[:] = [s for idx, s in enumerate(sources) if idx not in drop_set]
             continue
-        if context.get("allow_table_budget_trim") and len(sources) > 1:
+        if (context.get("allow_table_budget_trim") or context.get("entity_profile")) and len(sources) > 1:
             trimmable_tables = [
                 index
                 for index, source in enumerate(sources)
-                if source.kind == "table" and source.chunk_id not in mandatory_added_ids
+                if source.kind == "table"
+                and source.chunk_id not in mandatory_added_ids
+                and source.chunk_id not in bridge_priority_ids
             ]
             if trimmable_tables:
                 # Drop the lowest-relevance / worst-ranked table chunk first instead of failing 422.

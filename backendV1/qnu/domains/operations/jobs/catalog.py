@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import String, cast, func, literal, null, select, union_all
+from sqlalchemy import String, cast, func, literal, null, or_, select, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from qnu.domains.conversations.models import Conversation, ConversationTurn
@@ -794,6 +794,7 @@ def job_union(
     statuses: Sequence[str] | None = None,
     created_from: datetime | None = None,
     created_to: datetime | None = None,
+    cleared_before: datetime | None = None,
 ):
     statements = []
     for name, spec in SPECS.items():
@@ -821,5 +822,14 @@ def job_union(
             stmt = stmt.where(created_col >= created_from)
         if created_to is not None:
             stmt = stmt.where(created_col <= created_to)
+        if cleared_before is not None:
+            finished_col = getattr(model, "finished_at", None)
+            visible_conditions = [
+                model.status.in_(("queued", "running")),
+                created_col > cleared_before,
+            ]
+            if finished_col is not None:
+                visible_conditions.append(finished_col > cleared_before)
+            stmt = stmt.where(or_(*visible_conditions))
         statements.append(stmt)
     return union_all(*statements).subquery()

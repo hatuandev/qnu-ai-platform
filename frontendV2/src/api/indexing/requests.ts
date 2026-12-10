@@ -22,6 +22,7 @@ export function startCollectionIndexingRun(
     {
       idempotencyKey,
       signal: options?.signal,
+      timeoutMs: 120_000,
     },
   );
 }

@@ -690,6 +690,22 @@ export function KnowledgeSourcesSection({
                             {doc.document_number}
                           </span>
                         )}
+                        {doc.effective_status &&
+                          doc.effective_status !== "active" && (
+                            <span
+                              title={
+                                doc.superseded_by_note ||
+                                (doc.effective_status === "superseded"
+                                  ? "Văn bản đã bị thay thế"
+                                  : "Văn bản đã hết hiệu lực")
+                              }
+                              className="shrink-0 rounded-md bg-amber-500/15 px-1.5 py-0.5 text-xs font-medium text-amber-800 dark:text-amber-300"
+                            >
+                              {doc.effective_status === "superseded"
+                                ? "Đã thay thế"
+                                : "Hết hiệu lực"}
+                            </span>
+                          )}
                       </div>
                       {doc.file_name !== doc.title && (
                         <span
@@ -824,6 +840,22 @@ export function KnowledgeSourcesSection({
                         {doc.document_number}
                       </span>
                     )}
+                    {doc.effective_status &&
+                      doc.effective_status !== "active" && (
+                        <span
+                          title={
+                            doc.superseded_by_note ||
+                            (doc.effective_status === "superseded"
+                              ? "Văn bản đã bị thay thế"
+                              : "Văn bản đã hết hiệu lực")
+                          }
+                          className="shrink-0 rounded-md bg-amber-500/15 px-1.5 py-0.5 text-xs font-medium text-amber-800 dark:text-amber-300"
+                        >
+                          {doc.effective_status === "superseded"
+                            ? "Đã thay thế"
+                            : "Hết hiệu lực"}
+                        </span>
+                      )}
                     <span className="text-xs text-muted-foreground font-mono truncate">
                       {doc.file_name}
                     </span>

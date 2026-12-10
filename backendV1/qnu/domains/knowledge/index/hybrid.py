@@ -1627,6 +1627,13 @@ def _hybrid_temporal_multiplier(hit, q_years: set[int]) -> float:
     return 1.0
 
 
+_LOOKUP_COMBO_CARD_RE = re.compile(r"\(Mã:\s*[A-Z]\d{2}\s*\)")
+_QUERY_COMBO_CUE_RE = re.compile(
+    r"\b(?:tổ\s+hợp|quy\s+đổi|bách\s+phân\s+vị|môn\s+thi|xét\s+tuyển|[ABCDXKT]\d{2})\b",
+    re.IGNORECASE,
+)
+
+
 def smart_hybrid_rescore(
     hits: list,
     query: str | None,
@@ -1642,6 +1649,7 @@ def smart_hybrid_rescore(
     if not hits or not query or not query.strip():
         return list(hits)
     q_years = {int(y) for y in _HYBRID_YEAR_RE.findall(query)}
+    q_wants_combo = bool(_QUERY_COMBO_CUE_RE.search(query))
     lexical_signals = _pool_idf_bm25_signals(hits, query)
 
     max_base = max((float(getattr(h, "score", 0.0) or 0.0) for h in hits), default=0.0)
@@ -1665,6 +1673,15 @@ def smart_hybrid_rescore(
     for idx, (hit, lexical_signal) in enumerate(zip(hits, lexical_signals, strict=True)):
         base_score = float(getattr(hit, "score", 0.0) or 0.0)
         temporal = _hybrid_temporal_multiplier(hit, q_years)
+        combo_mult = (
+            0.55
+            if (
+                not q_wants_combo
+                and getattr(hit, "kind", None) == "row_card"
+                and _LOOKUP_COMBO_CARD_RE.search(getattr(hit, "text", "") or "")
+            )
+            else 1.0
+        )
         if use_dense_blend and dense_scores is not None:
             rrf_norm = base_score / max_base
             if hit.chunk_id in dense_scores:
@@ -1675,9 +1692,9 @@ def smart_hybrid_rescore(
             else:
                 dense_norm = 0.0
             combined = 0.38 * rrf_norm + 0.37 * dense_norm + 0.25 * lexical_signal
-            boosted = max_base * combined * temporal
+            boosted = max_base * combined * temporal * combo_mult
         else:
-            boosted = base_score * (1.0 + 0.45 * lexical_signal) * temporal
+            boosted = base_score * (1.0 + 0.45 * lexical_signal) * temporal * combo_mult
         rescored_pairs.append(
             (boosted, idx, hit.model_copy(update={"score": round(boosted, 8)}))
         )

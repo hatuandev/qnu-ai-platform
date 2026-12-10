@@ -1,4 +1,12 @@
-import { ArrowUpRight, Bot, Copy, Loader2, Quote, Square } from "lucide-react";
+import {
+  ArrowUpRight,
+  Bot,
+  ChevronDown,
+  Copy,
+  Loader2,
+  Quote,
+  Square,
+} from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import type { AssistantResponse } from "@/api/assistants";
 import type {
@@ -6,6 +14,7 @@ import type {
   DocumentDraft,
   ExportFormat,
 } from "@/api/conversations";
+import { SourceList } from "@/components/assistants/answer-body";
 import {
   DocumentDraftCard,
   extractTurnDocumentDraft,
@@ -21,12 +30,17 @@ import {
 } from "@/components/chat/internal-chat-helpers";
 import { MarkdownContent } from "@/components/knowledge/markdown-content";
 import { Button } from "@/components/ui/button";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible";
 import { cn, sanitizeDisplayText } from "@/lib/utils";
 
 export function UserBubble({ question }: { question: string }) {
   return (
     <div className="flex justify-end min-w-0">
-      <div className="max-w-[82%] min-w-0 break-words whitespace-pre-wrap rounded-2xl rounded-tr-xs bg-primary px-4 py-2.5 text-sm leading-relaxed text-primary-foreground">
+      <div className="max-w-[82%] min-w-0 break-words whitespace-pre-wrap rounded-3xl bg-muted/85 px-4 py-2.5 text-sm leading-relaxed text-foreground">
         {question}
       </div>
     </div>
@@ -35,8 +49,8 @@ export function UserBubble({ question }: { question: string }) {
 
 export function AssistantAvatar() {
   return (
-    <div className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
-      <Bot className="size-4" />
+    <div className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full border border-primary/20 bg-primary/10 text-primary">
+      <Bot className="size-3.5" />
     </div>
   );
 }
@@ -83,20 +97,23 @@ export function TurnRow({
     return diff > 0 ? `${diff.toFixed(1)}s` : null;
   }, [turn.finished_at, turn.created_at]);
 
-  const sourcesCount =
+  const sources =
     turn.result && turn.result.status !== "direct_reply"
-      ? (turn.result.sources?.length ?? 0)
-      : 0;
+      ? (turn.result.sources ?? [])
+      : [];
+  const sourcesCount = sources.length;
+  const [quickSourcesOpen, setQuickSourcesOpen] = useState(false);
 
   return (
     <div className="space-y-4">
       <UserBubble question={turn.question} />
       <div className="flex items-start gap-3">
         <AssistantAvatar />
-        <div className="min-w-0 flex-1 space-y-3 pt-0.5">
+        <div className="min-w-0 flex-1 space-y-2.5 pt-0.5">
           <TurnResult
             turn={turn}
             suggestedPrompts={suggestedPrompts}
+            hideSourceActions={Boolean(onOpenEvidence)}
             onSelectEvidence={(evidenceId, idx) =>
               onOpenEvidence?.(evidenceId, idx)
             }
@@ -112,45 +129,75 @@ export function TurnRow({
               onDownload={(fmt) => onDownloadExport?.(fmt, documentDraft)}
             />
           ) : null}
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs text-muted-foreground">
-            <div className="flex items-center gap-2.5 flex-wrap tabular-nums">
-              <span>
-                {formatTime(turn.created_at)}
-                {durationSec ? ` (${durationSec})` : ""}
-              </span>
-              {sourcesCount > 0 && onOpenEvidence ? (
-                <button
-                  type="button"
-                  className="inline-flex items-center gap-1 rounded-md border border-primary/25 bg-primary/5 px-2 py-0.5 text-xs font-medium text-primary transition-colors hover:bg-primary/10 cursor-pointer"
-                  onClick={() => onOpenEvidence(undefined, 1)}
-                  title="Mở ngăn đối soát nguồn dẫn chứng"
-                >
-                  <Quote className="size-3" />
-                  <span>{sourcesCount} căn cứ đối soát</span>
-                </button>
-              ) : null}
-              {trace ? <TurnTraceDetails turn={turn} trace={trace} /> : null}
+          <Collapsible
+            open={quickSourcesOpen}
+            onOpenChange={setQuickSourcesOpen}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs text-muted-foreground">
+              <div className="flex items-center gap-2 flex-wrap tabular-nums">
+                <span>
+                  {formatTime(turn.created_at)}
+                  {durationSec ? ` · ${durationSec}` : ""}
+                </span>
+                {sourcesCount > 0 && onOpenEvidence ? (
+                  <>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-7 gap-1.5 rounded-md border-primary/25 bg-primary/5 px-2.5 text-xs font-medium text-primary hover:bg-primary/10 hover:text-primary"
+                      onClick={() => onOpenEvidence(sources[0]?.evidence_id, 1)}
+                      title="Mở ngăn đối soát nguồn dẫn chứng"
+                    >
+                      <Quote className="size-3" />
+                      <span>{sourcesCount} nguồn đối soát</span>
+                    </Button>
+                    <CollapsibleTrigger asChild>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+                      >
+                        <span>Xem nhanh</span>
+                        <ChevronDown
+                          className={cn(
+                            "size-3.5 transition-transform",
+                            quickSourcesOpen && "rotate-180",
+                          )}
+                        />
+                      </Button>
+                    </CollapsibleTrigger>
+                  </>
+                ) : null}
+                {trace ? <TurnTraceDetails turn={turn} trace={trace} /> : null}
+              </div>
+              <div className="flex items-center gap-1">
+                <TurnFeedback
+                  turnId={turn.id}
+                  conversationId={turn.conversation_id}
+                  initialFeedback={turn.feedback}
+                />
+                {copyText ? (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="size-7 p-0 text-muted-foreground hover:text-foreground cursor-pointer"
+                    title="Sao chép câu trả lời"
+                    onClick={() => onCopy(copyText)}
+                  >
+                    <Copy className="size-3.5" />
+                    <span className="sr-only">Sao chép câu trả lời</span>
+                  </Button>
+                ) : null}
+              </div>
             </div>
-            <div className="flex items-center gap-1">
-              <TurnFeedback
-                turnId={turn.id}
-                conversationId={turn.conversation_id}
-                initialFeedback={turn.feedback}
-              />
-              {copyText ? (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="size-7 p-0 text-muted-foreground hover:text-foreground cursor-pointer"
-                  title="Sao chép câu trả lời"
-                  onClick={() => onCopy(copyText)}
-                >
-                  <Copy className="size-3.5" />
-                  <span className="sr-only">Sao chép câu trả lời</span>
-                </Button>
-              ) : null}
-            </div>
-          </div>
+            {sourcesCount > 0 ? (
+              <CollapsibleContent className="pt-2">
+                <SourceList sources={sources} />
+              </CollapsibleContent>
+            ) : null}
+          </Collapsible>
         </div>
       </div>
     </div>

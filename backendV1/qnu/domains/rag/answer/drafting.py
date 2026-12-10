@@ -19,18 +19,18 @@ from qnu.domains.rag.answer.schemas import EvidenceSource, ModelAnswer
 from qnu.platform.errors import AppException
 from qnu.ports.chat_model import ChatMessage
 
-PROMPT_VERSION = "qnu.rag.answer/v42"
+PROMPT_VERSION = "qnu.rag.answer/v44"
 APPEAL_VERSION = "qnu.rag.answer.appeal/v6"
 
 _INTERNAL_OPENING_RULE = (
     "Mở đầu nhã nhặn trích dẫn nguồn tài liệu tuyển sinh chính thức của Trường Đại học Quy Nhơn;"
 )
 PUBLIC_OPENING_RULE = (
-    "Mở đầu tự nhiên, trả lời thẳng vào câu hỏi "
+    "Mở đầu ngắn gọn, lịch sự, thân thiện (xưng 'mình', gọi 'bạn') rồi trả lời thẳng vào câu hỏi "
     "(không mở đầu kiểu 'Theo tài liệu...', không nêu tên file, tên tài liệu hay số hiệu/tiêu đề bảng nội bộ);"
 )
 PUBLIC_FOLLOW_UP_OPENING_RULE = (
-    "Đi thẳng vào nội dung câu hỏi một cách tự nhiên "
+    "Giữ giọng lịch sự, thân thiện (xưng 'mình', gọi 'bạn') và đi thẳng vào nội dung câu hỏi một cách tự nhiên "
     "(không lặp lại lời chào 'Chào bạn'/'Xin chào' hay tự giới thiệu 'mình là...', "
     "không mở đầu kiểu 'Theo tài liệu...', không nêu tên file, tên tài liệu hay số hiệu/tiêu đề bảng nội bộ);"
 )
@@ -71,6 +71,11 @@ REPAIR_INSTRUCTIONS = {
     "answer_citation_invalid": (
         "Citations trong evidence_ids chứa mã không thuộc danh sách bằng chứng được cấp. "
         "Chỉ dùng các mã [E1, E2...] đã xuất hiện trong phần evidence; tuyệt đối không tự tạo mã mới."
+    ),
+    "answer_output_degenerate": (
+        "Phản hồi trước bị lỗi lặp câu chữ, lộ ghi chú nội bộ về prompt hoặc chứa ký hiệu giữ chỗ dạng "
+        "$$\\text{...}$$. Hãy viết lại ngắn gọn, mạch lạc bằng số liệu thực từ nguồn dẫn; "
+        "tuyệt đối không lặp câu, không nhắc đến từ 'prompt' và không dùng ký hiệu giữ chỗ."
     ),
     "answer_membership_contradiction": (
         "Kết luận Có/Không trong statements mâu thuẫn hoặc bỏ sót kết luận trực tiếp so với kết quả "
@@ -176,6 +181,8 @@ def output_schema(
     *,
     cells: dict | None = None,
     include_assessment: bool = True,
+    allow_table_statements: bool = False,
+    bridge_lookup_eids: set[str] | None = None,
 ) -> dict:
     """Provider contract matches the DTO; validators still enforce semantics after decoding."""
     schema = ModelAnswer.model_json_schema()
@@ -213,9 +220,21 @@ def output_schema(
         else:
             selectable = {s.evidence_id for s in sources if s.kind == "table"}
         # Unselectable tables have no lookup cells; their values are cited prose.
-        statement_ids = [
-            s.evidence_id for s in sources if s.kind != "table" or s.evidence_id not in selectable
-        ]
+        # For explicit comparison / summary-table requests (allow_table_statements=True),
+        # strict-schema models (e.g. OpenAI / GPT-6) may cite selectable tables in statements
+        # while cells.materialize() still enforces strict _unsupported_numbers verification.
+        bridge_lkp = bridge_lookup_eids or set()
+        statement_ids = (
+            list(allowed_ids)
+            if allow_table_statements
+            else [
+                s.evidence_id
+                for s in sources
+                if s.kind != "table"
+                or s.evidence_id not in selectable
+                or s.evidence_id in bridge_lkp
+            ]
+        )
         if statement_ids:
             schema["$defs"]["Statement"]["properties"]["evidence_ids"]["items"]["enum"] = (
                 statement_ids
@@ -384,7 +403,7 @@ Một phần có căn cứ, phần còn lại thiếu (vẫn bắt buộc answer
 Không có ý trả lời được:
 {"status":"insufficient_evidence","statements":[],"lookups":[],"assessment":[{"label":"Yêu cầu","status":"missing","evidence_ids":[]}],"message":"Lời đáp tự nhiên cho người dùng."}
 status answered bắt buộc có ít nhất một statement hoặc một lookup; mảng rỗng chỉ đi với insufficient_evidence. cell_id chỉ gồm đúng ba phần id:row:key, không thêm chữ, khoảng trắng, dấu nháy hoặc hậu tố.
-Khi status insufficient_evidence, message bắt buộc: viết 1 đến 3 câu tự nhiên, đúng ngôn ngữ câu hỏi, theo giọng văn trợ lý. Nói rằng chưa tìm thấy thông tin phù hợp trong nguồn hiện có và gợi ý người dùng nêu rõ tên văn bản, điều khoản, năm hoặc bổ sung tài liệu. Không nêu tên tài liệu, điều khoản, số liệu, kết luận hay bất kỳ dữ kiện nào; không khẳng định cả kho không có; không hứa hẹn; không citation, Markdown hoặc HTML. Với status answered, message là null.
+Khi status insufficient_evidence, message bắt buộc: viết 1 đến 3 câu tự nhiên, đúng ngôn ngữ câu hỏi, theo giọng văn trợ lý (xưng 'mình', gọi 'bạn'). Nói rằng mình chưa tìm thấy thông tin phù hợp trong nguồn hiện có và gợi ý người dùng kiểm tra lại tên ngành, số hiệu văn bản, năm áp dụng hoặc theo dõi thông báo chính thức từ Nhà trường (tuyệt đối không yêu cầu người dùng cung cấp hay bổ sung thêm tài liệu). Không nêu tên tài liệu, điều khoản, số liệu, kết luận hay bất kỳ dữ kiện nào; không khẳng định cả kho không có; không hứa hẹn; không citation, Markdown hoặc HTML. Với status answered, message là null.
 """
 )
 
@@ -512,11 +531,12 @@ _COMPACT_CORE = (
     "Đọc hết evidence trước khi chọn; nguồn đúng phạm vi hay top-k không phải toàn bộ kho.\n"
     "- Xác định đúng đối tượng, năm dữ liệu, năm ban hành, đơn vị, header, footnote; không suy năm từ tên file. "
     "Không đánh đồng đơn vị thời gian khác nhau (VD: 'học phí toàn khóa học 4/4,5 năm' KHÔNG phải 'học phí cả năm / 1 năm học' — nếu người hỏi hỏi 'cả năm' mà nguồn chỉ công bố 'toàn khóa học' và 'học kỳ I', phải ghi đúng 'toàn khóa học' kèm thời gian đào tạo và nêu rõ nguồn không tách riêng mức 1 năm). "
-    "Với bảng điểm sàn/ngưỡng đầu vào, con số trong cột từng phương thức (VD: 20 ở cột 'Phương thức xét điểm thi TN. THPT') CHÍNH LÀ mức điểm sàn đã công bố cho phương thức đó ngay cả khi cột phương thức khác ghi dấu '–'. "
+    "Với bảng điểm sàn/ngưỡng đầu vào, con số trong cột từng phương thức (VD: 20 ở cột 'Phương thức xét điểm thi TN. THPT') CHÍNH LÀ mức điểm sàn đã công bố cho phương thức đó; ô ghi dấu '–' hoặc bỏ trống trong cột phương thức khác nghĩa là không xét tuyển / không công bố cho phương thức đó (diễn đạt tự nhiên là 'không xét tuyển' hoặc 'không áp dụng', không viết máy móc 'ký hiệu chưa có định nghĩa'). "
     "Với bảng quy đổi nhiều cột viết tắt (VD: A00 > SPT, A00 > HB, A00 > THPT), BẮT BUỘC đối chiếu đúng chính xác tên cột (THPT ≠ SPT ≠ HB), không lấy giá trị cột này gán cho cột khác; nếu điểm người hỏi nằm giữa 2 mốc bách phân vị trong bảng, nêu rõ cả 2 mốc kẹp liền kề (dưới và trên) kèm đúng giá trị cột tương ứng. "
     "Nếu bảng quy đổi ngoại ngữ chỉ ghi theo thang điểm số (VD: điểm VSTEP 4.0, 5.0, 6.0, 7.0, ≥ 8.0) mà không ghi cột quy đổi theo bậc (B1/B2/C1), TUYỆT ĐỐI không tự dùng kiến thức ngoài để gán cứng một bậc thành một mốc điểm duy nhất — phải nêu đầy đủ các mốc quy đổi trong bảng và ghi rõ bảng chỉ quy đổi theo mức điểm số cụ thể. "
     "Khi bảng hoặc thẻ dữ liệu có nhiều tiêu đề phân nhóm / nhãn `Nhóm:` (VD: ĐỐI TƯỢNG ĐƯỢC MIỄN 100% HỌC PHÍ ≠ ĐỐI TƯỢNG ĐƯỢC GIẢM 70% HỌC PHÍ ≠ ĐỐI TƯỢNG ĐƯỢC GIẢM 50% HỌC PHÍ), BẮT BUỘC kiểm tra nhãn `Nhóm:` / tiêu đề phân nhóm của TỪNG mục và tách riêng rõ từng mức (nếu người hỏi chỉ hỏi nhóm miễn 100%, CHỈ liệt kê đúng các mục thuộc nhóm miễn 100% — tuyệt đối không gộp mục giảm 70% hoặc giảm 50% vào chung danh sách miễn 100%). "
     "Khi câu hỏi nêu tên ngành chung hoặc viết tắt (VD: CNTT, Kế toán, Tài chính - Ngân hàng) mà evidence có cả chương trình chuẩn/đại trà lẫn chương trình đặc thù (Tiếng Anh, ACCA, CLC...), BẮT BUỘC trình bày đầy đủ cả hai nhánh cho từng ý hỏi (tổ hợp, điểm sàn, học phí), không tự ý chỉ chọn một nhánh. "
+    "Khi nhiều bảng/nguồn ghi tên hiển thị hơi khác nhau cho CÙNG MỘT MÃ NGÀNH / MÃ XÉT TUYỂN (VD: có hoặc không có tên chuyên ngành/chú thích trong ngoặc nhưng trùng chính xác mã số), đó là CÙNG một ngành — BẮT BUỘC ghép đầy đủ chỉ tiêu năm hiện hành, tổ hợp, điểm sàn và học phí theo đúng mã ngành đó; TUYỆT ĐỐI không lấy chỉ tiêu của năm cũ (VD: 2024/2025) để điền vào cột chỉ tiêu năm hiện hành (VD: 2026). "
     "Quy định chung và ngoại lệ cho trường hợp riêng không phải mâu thuẫn; khi thuộc trường hợp riêng phải đọc đủ điều kiện và ngoại lệ riêng.\n"
     "- Tách từng yêu cầu độc lập của câu hỏi và ghi assessment (covered / missing / conflicting). "
     "missing chỉ nói về evidence đã cấp, không khẳng định cả kho không có.\n"
@@ -534,7 +554,7 @@ _COMPACT_CORE = (
     "bắt buộc viết rõ từng bước tính trung gian trước khi chốt kết quả cuối cùng. Nếu thiếu tên đối tượng cụ thể, trả quy tắc chung kèm dẫn chứng và nêu cần tên đối tượng.\n"
     "- Mỗi item trong evidence có id (E1...), kind và text hoặc title; item có same dùng nội dung và citation của id được nêu. "
     "Chỉ dẫn evidence_ids có trong evidence.\n"
-    "- statements dùng cho ý văn bản (hỗ trợ Markdown: in đậm, gạch đầu dòng - , tiêu đề ###); trình bày súc tích, đúng trọng tâm, "
+    "- statements dùng cho ý văn bản (hỗ trợ Markdown: in đậm, gạch đầu dòng - , tiêu đề ###, bảng Markdown); trình bày mạch lạc, tự nhiên, đúng trọng tâm (ưu tiên cấu trúc: câu dẫn ngắn nêu rõ chủ đề/năm → bảng Markdown hoặc gạch đầu dòng phân mục rõ ràng → lưu ý ngắn về điều kiện/tính chất số liệu như 'tạm tính' hay 'điểm sàn không phải điểm chuẩn' nếu có trong nguồn → 1 câu gợi mở hỗ trợ ngắn ở cuối), "
     "không đánh số thứ tự (1., 2., 3.) hay tự thêm số đếm nếu chữ số đó không có nguyên văn trong nguồn. "
     "TUYỆT ĐỐI không tự chèn citation [E1], không nhắc mã kỹ thuật nội bộ (E1, S1, S2, S3, ký hiệu S..., chunk_id, cell_id), không chèn Markdown link [text](url) "
     "hoặc thẻ HTML <tags> (BE tự gắn badge dẫn chứng); dùng ký hiệu Unicode thuần (≥, ≤, ≠, ×, ±) thay vì bọc cú pháp LaTeX ($\\ge$, $\\le$...) cho ngưỡng/so sánh đơn giản; "
@@ -564,7 +584,7 @@ _COMPACT_CATALOG_ADMISSION = (
     "- Lọc/liệt kê danh sách đối tượng từ danh mục: đọc đủ các mảnh liên quan, bỏ mục trùng do nối trang, chỉ chọn mục có bằng chứng đúng nhóm được hỏi "
     "(không suy theo hàng liền kề hay lĩnh vực gần), trình bày khoa học trong statements (có thể phân nhóm khi từ 4 mục trở lên) và để lookups rỗng [] "
     "nếu đã tổng hợp đủ trong statements; chỉ nêu đúng tổ hợp/điều kiện người hỏi yêu cầu, không liệt kê tràn lan.\n"
-    "- Khi style là Trợ lý Tuyển sinh QNU: giữ văn phong thân thiện, mực thước sư phạm; nếu người hỏi nêu tổ hợp thế mạnh không khớp ngành, "
+    "- Giữ văn phong lịch sự, thân thiện, xưng hô tự nhiên ('mình' – 'bạn'); nếu người hỏi nêu tổ hợp thế mạnh không khớp ngành, "
     "gợi ý tra cứu các ngành có xét tuyển tổ hợp đó."
 )
 
@@ -624,7 +644,7 @@ _COMPACT_TAIL_COMMON_SUFFIX = (
     "Ngược lại, nếu người dùng hỏi điểm sàn/điều kiện cho một phương thức mà tài liệu nêu rõ ngành đó KHÔNG áp dụng (ví dụ hỏi xét học bạ cho ngành chỉ xét thi THPT và ĐGNL), hãy đặt status answered và giải thích rõ các phương thức thực tế ngành đó đang áp dụng kèm trích dẫn. "
     "cell_id gồm đúng ba phần id:row:key.\n"
     "Khi status insufficient_evidence, message bắt buộc: viết 1 đến 3 câu tự nhiên, đúng ngôn ngữ câu hỏi, theo giọng văn trợ lý. "
-    "Nói rằng chưa tìm thấy thông tin phù hợp trong nguồn hiện có và gợi ý người dùng nêu rõ tên văn bản, điều khoản, năm hoặc bổ sung tài liệu. "
+    "Nói rằng mình chưa tìm thấy thông tin phù hợp trong nguồn hiện có và gợi ý người dùng kiểm tra lại tên ngành, số hiệu văn bản, năm áp dụng hoặc theo dõi thông báo chính thức từ Nhà trường (không yêu cầu người dùng cung cấp hay bổ sung thêm tài liệu). "
     "Không nêu tên tài liệu, điều khoản, số liệu, kết luận hay bất kỳ dữ kiện nào; không khẳng định cả kho không có; không hứa hẹn; không citation, Markdown hoặc HTML. Với status answered, message là null.\n"
 )
 
@@ -718,7 +738,13 @@ def _compose_system_prompt(
     if _needs_catalog_admission_module(payload):
         parts.append(_COMPACT_CATALOG_ADMISSION)
     if payload.get("tables"):
-        parts.append(_SYSTEM_SECTIONS["table_full"])
+        parts.append(
+            _SYSTEM_SECTIONS["table_full"]
+            + "\nLƯU Ý SO SÁNH & BẢNG TÓM TẮT: Khi người dùng yêu cầu SO SÁNH nhiều đối tượng "
+            "hoặc LẬP BẢNG TÓM TẮT (Markdown), viết câu so sánh/bảng Markdown lịch sự đầy đủ trong "
+            "statements với đúng số nguyên văn từ tables (vẫn điền lookups[] các ô thực dùng để BE "
+            "đối chiếu; không để statements rỗng thành các dòng dữ liệu thô)."
+        )
     elif payload.get("unselectable") or any(
         item.get("kind") == "table" for item in payload.get("evidence", [])
     ):
@@ -731,6 +757,25 @@ def _compose_system_prompt(
             parts.append(_SYSTEM_SECTIONS["dialogue_full"])
         else:
             parts.append(_SYSTEM_SECTIONS["dialogue_no_facts"])
+    if payload.get("style"):
+        if is_follow_up:
+            parts.append(
+                "VĂN PHONG & TRÌNH BÀY: Giữ giọng điệu lịch sự, thân thiện theo trường style, "
+                "xưng hô tự nhiên (xưng 'mình', gọi 'bạn') với câu dẫn ngắn gọn (không lặp lại "
+                "lời chào hay tự giới thiệu danh xưng). Trình bày thoáng mắt, rõ cấu trúc như "
+                "ChatGPT/Gemini: tách nhóm ý bằng tiêu đề nhỏ (###) hoặc gạch đầu dòng in đậm "
+                "đầu mục, dùng bảng Markdown khi so sánh nhiều ngành/chỉ số, tránh dồn cục thành "
+                "đoạn văn dài; kết nhẹ 1 câu gợi mở khi phù hợp."
+            )
+        else:
+            parts.append(
+                "VĂN PHONG & TRÌNH BÀY: Bạn là trợ lý QNU AI của Trường Đại học Quy Nhơn; giữ "
+                "giọng điệu lịch sự, thân thiện, tự nhiên theo trường style (xưng 'mình', gọi 'bạn', "
+                "không lặp danh xưng cứng nhắc). Trình bày thoáng mắt, mạch lạc như ChatGPT/Gemini: "
+                "mở đầu ngắn gọn 1 câu; tách nhóm thông tin rõ ràng bằng tiêu đề nhỏ (###) hoặc "
+                "gạch đầu dòng in đậm từ khóa (dùng bảng Markdown khi so sánh nhiều ngành/chỉ số), "
+                "tránh viết dồn cục thành đoạn văn dài; kết nhẹ 1 câu gợi mở hỗ trợ tiếp."
+            )
     if public_channel:
         opening_rule = PUBLIC_FOLLOW_UP_OPENING_RULE if is_follow_up else PUBLIC_OPENING_RULE
         parts.append(f"KÊNH CÔNG KHAI\n{opening_rule}")
@@ -738,15 +783,126 @@ def _compose_system_prompt(
     else:
         parts.append(_COMPACT_TAIL_FORMAT)
     if any(
-        isinstance(item, dict) and item.get("code")
+        isinstance(item, dict)
+        and item.get("type") in {"lookup_appendix", "query_lookup"}
+        and item.get("code")
         for item in (payload.get("cross_doc_links") or ())
     ):
         parts.append(
             "NHẮC LẠI BẮT BUỘC VỀ MÃ TỔ HỢP: Payload đã cung cấp sẵn bảng ánh xạ mã 'code' "
             "trong cross_doc_links và evidence[].links. Khi liệt kê tổ hợp môn của ngành, BẮT BUỘC "
-            "ghi rõ mã 'code' (ví dụ A01, D01, D07, X25, X26, D09, D10...) ngay cạnh từng tổ hợp môn "
-            "tương ứng và dẫn kèm id nguồn đích [to]."
+            "ghi rõ mã 'code' (ví dụ A01, D01, D07, X06, X07, X25, X26, D09, D10...) ngay cạnh từng "
+            "tổ hợp môn tương ứng và dẫn kèm id nguồn đích [to]."
         )
+    legend_links = [
+        item
+        for item in (payload.get("cross_doc_links") or ())
+        if isinstance(item, dict) and item.get("type") == "attribute_legend"
+    ]
+    if legend_links:
+        parts.append(
+            "GIẢI NGHĨA MÃ THUỘC TÍNH TRONG VĂN BẢN (attribute_legend)\n"
+            "Payload đã cung cấp sẵn đoạn giải nghĩa (đánh dấu type='attribute_legend' trong "
+            "cross_doc_links) cho các trường giá trị dạng danh sách mã số ngắn (ví dụ: `1, 2, 3, 4`). "
+            "Khi trình bày trường đó, BẮT BUỘC đối chiếu đúng đoạn giải nghĩa được cấp để ghi rõ "
+            "tên đầy đủ kèm mã chính thức của từng mục (ví dụ `Phương thức 1 (PT1 - mã 100): ...`, "
+            "`Phương thức 2 (PT2 - mã 200): ...`) thay vì chỉ in dãy số thô, và dẫn kèm evidence_id "
+            "của đoạn giải nghĩa đó."
+        )
+    ep_links = [
+        item
+        for item in (payload.get("cross_doc_links") or ())
+        if isinstance(item, dict) and item.get("type") == "entity_profile"
+    ]
+    if ep_links:
+        ep_entities = list(
+            dict.fromkeys(
+                str(item.get("entity") or item.get("entity_code") or "").strip()
+                for item in ep_links
+                if item.get("entity") or item.get("entity_code")
+            )
+        )
+        if len(ep_entities) == 1:
+            parts.append(
+                "HỒ SƠ TỔNG QUAN LIÊN TÀI LIỆU (360° — 1 ĐỐI TƯỢNG)\n"
+                "Hệ thống đã tự động tổng hợp đủ các mảnh bằng chứng liên tài liệu của đúng đối tượng "
+                "(đánh dấu type='entity_profile' trong cross_doc_links: tổ hợp/chỉ tiêu, học phí K49, "
+                "điểm sàn 2026 và điểm chuẩn tham khảo 2024–2025 nếu có). ƯU TIÊN TRÌNH BÀY ĐẦY ĐỦ 360°: "
+                "Dù câu hỏi ban đầu chỉ hỏi một khía cạnh như tổ hợp xét tuyển của ngành, BẮT BUỘC "
+                "trình bày trọn vẹn CẢ 3 mục dưới đây từ các mảnh `entity_profile` đã cấp (KHÔNG dừng "
+                "lại ở mỗi danh sách tổ hợp rồi hỏi ngược lại xem người dùng có muốn xem học phí/điểm sàn không):\n"
+                "1. Mở đầu ngắn gọn 1 câu và trả lời TRỰC TIẾP trọng tâm câu hỏi trước (nếu hỏi tổ hợp "
+                "xét tuyển, tách từng tổ hợp thành gạch đầu dòng kèm đầy đủ mã tổ hợp tương ứng như "
+                "`A00`, `A01`, `D07`, `X06`, `X07`, `X26`...).\n"
+                "2. Bổ sung mục `### Thông tin tổng quan ngành` bằng **bảng Markdown 2 cột** "
+                "(`Nội dung | Thông tin`) gom gọn các dữ kiện thực có trong evidence (Mã ngành, Chỉ tiêu, "
+                "Phương thức tuyển sinh — giải nghĩa rõ kèm mã chính thức nếu có attribute_legend, "
+                "Nhóm ngành, Thời gian học, Số tín chỉ toàn khóa, Số tín chỉ HK1, "
+                "Học phí/tín chỉ, Học phí HK1 tạm thu, Học phí toàn khóa tạm tính...).\n"
+                "3. Nếu evidence có dữ liệu ngưỡng đầu vào (điểm sàn) hoặc điểm trúng tuyển các năm trước, "
+                "thêm mục `### Ngưỡng đầu vào & điểm chuẩn tham khảo` bằng **bảng Markdown** liệt kê "
+                "ĐẦY ĐỦ cả ngưỡng đầu vào năm 2026 VÀ điểm trúng tuyển tham khảo các năm trước (2024, "
+                "2025...) khi có mặt trong evidence — tách bạch rõ từng năm (TUYỆT ĐỐI không gọi điểm "
+                "sàn là điểm chuẩn và không suy diễn điểm chuẩn 2026 nếu chưa công bố).\n"
+                "4. Ghi chú ngắn gọn nếu học phí là mức tạm tính và kết nhẹ 1 câu gợi mở hỗ trợ tiếp.\n"
+                "BẮT BUỘC: Mọi số liệu phải khớp nguyên văn trong evidence (không tự điền ô thiếu) và dẫn "
+                "đủ evidence_ids của tất cả các nguồn đã dùng."
+            )
+        elif len(ep_entities) >= 2:
+            from qnu.domains.rag.answer.bridge_strategies import _SUMMARY_COMPARISON_RE
+            from qnu.platform.text import fold_vn
+
+            q_blob = fold_vn(
+                f"{payload.get('question') or ''} {payload.get('resolved') or ''}"
+            )
+            if _SUMMARY_COMPARISON_RE.search(q_blob):
+                parts.append(
+                    "BẢNG TÓM TẮT SO SÁNH TOÀN DIỆN LIÊN TÀI LIỆU (2 ĐỐI TƯỢNG)\n"
+                    "Người dùng yêu cầu lập bảng tóm tắt tổng hợp so sánh hai đối tượng và hệ thống "
+                    "đã gom đủ toàn bộ mảnh bằng chứng liên tài liệu của cả hai bên (type='entity_profile', "
+                    "attribute_legend và lookup_appendix nếu có). Dù lượt hỏi trước chỉ so sánh 1–2 tiêu "
+                    "chí (hoặc trường `resolved` nhắc lại tiêu chí cũ như chỉ học phí và chỉ tiêu), vì "
+                    "câu hỏi gốc đang yêu cầu lập bảng tóm tắt so sánh, BẮT BUỘC mở rộng bảng bao phủ "
+                    "ĐẦY ĐỦ tất cả các tiêu chí thực có trong evidence (không bó hẹp ở 2 dòng):\n"
+                    "1. Mở đầu bằng **1 câu dẫn tự nhiên, lịch sự** nêu rõ tên hai ngành và năm/khóa áp dụng "
+                    "(KHÔNG mở đầu cộc lốc thẳng bằng tiêu đề bảng).\n"
+                    "2. Lập **bảng Markdown so sánh song song toàn diện** (`Tiêu chí | <Đối tượng 1> | <Đối tượng 2>`) "
+                    "gồm đầy đủ các dòng có dữ kiện trong evidence: Mã xét tuyển, Khối ngành, "
+                    "Chỉ tiêu tuyển sinh 2026, Phương thức xét tuyển (giải nghĩa rõ kèm mã chính thức từ "
+                    "attribute_legend), Tổ hợp môn xét tuyển (kèm mã tổ hợp tương ứng), "
+                    "Ngưỡng đầu vào (điểm sàn) 2026 theo từng phương thức, Điểm trúng tuyển tham khảo "
+                    "(2024, 2025), Thời gian đào tạo, Số tín chỉ toàn khóa & HK1, Học phí/tín chỉ (K49), "
+                    "Học phí HK1 tạm thu và Học phí toàn khóa K49 tạm tính.\n"
+                    "3. Dưới bảng, thêm mục `### Điểm khác biệt chính` bằng gạch đầu dòng (`- `) nêu rõ "
+                    "chênh lệch chỉ tiêu và học phí (trình bày rõ phép trừ như `112.297.000 - 96.997.000 = 15.300.000 đồng`, "
+                    "`85 - 45 = 40 chỉ tiêu`), lưu ý ngắn học phí là tạm tính/tạm thu và kết nhẹ 1 câu gợi mở.\n"
+                    "4. Mọi con số phải khớp nguyên văn trong evidence và dẫn đủ evidence_ids của tất cả "
+                    "các nguồn đã dùng; nếu mục nào một bên chưa có dữ liệu thì ghi rõ chưa có trong tài liệu."
+                )
+            else:
+                parts.append(
+                    "SO SÁNH LIÊN TÀI LIỆU (2 ĐỐI TƯỢNG)\n"
+                    "Hệ thống đã tự động tổng hợp đủ các mảnh bằng chứng liên tài liệu cho cả hai đối tượng "
+                    "(đánh dấu type='entity_profile' trong cross_doc_links). ƯU TIÊN TRÌNH BÀY ĐẦY ĐẶN "
+                    "CHUẨN CHATGPT/GEMINI (KHÔNG trình bày cộc lốc bảng 2 dòng):\n"
+                    "1. Mở đầu bằng **1 câu dẫn ngắn lịch sự, tự nhiên** nêu rõ hai ngành và các mốc năm/khóa "
+                    "đang so sánh (KHÔNG nhảy thẳng vào tiêu đề `###` hay bảng mà thiếu câu dẫn).\n"
+                    "2. Trình bày **bảng Markdown so sánh song song đầy đủ** (`Tiêu chí | <Đối tượng 1> | <Đối tượng 2>`) "
+                    "đặt nổi bật các chỉ tiêu người dùng hỏi CÙNG các thông số liên quan trực tiếp có trong "
+                    "evidence để người đọc hiểu rõ nguyên nhân chênh lệch: Mã xét tuyển, Khối ngành, "
+                    "Chỉ tiêu tuyển sinh năm 2026, Thời gian đào tạo, Số tín chỉ toàn khóa, Số tín chỉ Học kỳ I, "
+                    "Học phí/tín chỉ (tạm tính), Học phí Học kỳ I (tạm thu), Học phí toàn khóa K49 (tạm tính) "
+                    "— KHÔNG bó hẹp bảng chỉ còn 2 dòng.\n"
+                    "3. Dưới bảng, thêm mục `### Điểm khác biệt chính` bằng các gạch đầu dòng (`- `) rõ ràng: "
+                    "nêu ngành nào cao hơn/thấp hơn kèm phép trừ cụ thể cho MỌI mức chênh lệch (ví dụ "
+                    "`112.297.000 - 96.997.000 = 15.300.000 đồng`, `85 - 45 = 40 chỉ tiêu`, `162 - 147 = 15 tín chỉ`) "
+                    "và giải thích ngắn gọn dựa trên đúng dữ kiện trong bảng (thời gian đào tạo, "
+                    "tổng số tín chỉ, đơn giá/tín chỉ, học phí học kỳ I).\n"
+                    "4. Ghi chú ngắn rằng học phí là mức tạm tính/tạm thu và kết nhẹ **1 câu gợi mở thân thiện** "
+                    "(ví dụ gợi ý so sánh thêm ngưỡng đầu vào 2026 hoặc điểm chuẩn tham khảo 2024–2025).\n"
+                    "BẮT BUỘC: Mọi con số phải khớp nguyên văn trong evidence và dẫn đủ evidence_ids của cả hai đối tượng; "
+                    "nếu mục nào một bên thiếu dữ liệu thì ghi rõ chưa có trong tài liệu."
+                )
     return "\n\n".join(parts)
 
 
@@ -860,6 +1016,22 @@ def messages_for(
             seen_resolved.add(dedup)
             is_doc_link = ltype in {"document_citation", "query_document"}
             entry: dict[str, str] = {"from": src_eids[0], "to": tgt_eid, "type": ltype}
+            if ltype == "entity_profile":
+                if key_val:
+                    entry["entity_code"] = key_val
+                match_val = (link.match or "").strip()
+                if match_val:
+                    entry["entity"] = match_val
+                resolved_links.append(entry)
+                continue
+            if ltype == "attribute_legend":
+                if key_val:
+                    entry["attr"] = key_val
+                match_val = (link.match or "").strip()
+                if match_val:
+                    entry["heading"] = match_val
+                resolved_links.append(entry)
+                continue
             if key_val:
                 entry["doc" if is_doc_link else "code"] = key_val
             match_val = (link.match or "").strip()
@@ -1036,8 +1208,93 @@ _REFUSAL_FOLLOWUP_ONLY_RE = re.compile(
 )
 
 
+_MATH_TAG_RE = re.compile(r"</?math\b[^>]*>", re.IGNORECASE)
+_MATH_UNICODE_RE = re.compile(r"[\U0001D400-\U0001D7FF]+")
+_STRAY_MUSICAL_SYMBOL_RE = re.compile(r"[\U0001D100-\U0001D1FF]+")
+_TABLE_SEP_LINE_RE = re.compile(r"^\s*\|(?:\s*:?-{3,}:?\s*\|)+\s*$")
+
+
+def _normalize_math_and_ocr_symbols(text: str) -> str:
+    """Strip raw <math> tags, stray musical OCR glyphs, and convert Math Unicode bold/italic to ASCII."""
+    import unicodedata
+
+    cleaned = _MATH_TAG_RE.sub("", text)
+    cleaned = _STRAY_MUSICAL_SYMBOL_RE.sub("", cleaned)
+    if _MATH_UNICODE_RE.search(cleaned):
+        cleaned = _MATH_UNICODE_RE.sub(
+            lambda m: unicodedata.normalize("NFKC", m.group(0)), cleaned
+        )
+    return cleaned
+
+
+def _repair_multiline_table_rows(text: str) -> str:
+    """Join accidental raw newlines inside Markdown table rows so tables never shatter on render."""
+    lines = text.split("\n")
+    out: list[str] = []
+    in_table = False
+    pending_row: str | None = None
+    expected_pipes = 0
+
+    for line in lines:
+        stripped = line.strip()
+        if pending_row is not None:
+            if not stripped:
+                out.append(pending_row)
+                pending_row = None
+                in_table = False
+                out.append(line)
+                continue
+            # Join continuation cell content onto the active row using '; ' (or '<br>' inside cells)
+            if stripped.startswith("|") and not pending_row.rstrip().endswith("|"):
+                pending_row = f"{pending_row.rstrip()} {stripped}"
+            else:
+                pending_row = f"{pending_row.rstrip()}; {stripped}"
+            if pending_row.rstrip().endswith("|") and pending_row.count("|") >= expected_pipes:
+                out.append(pending_row)
+                pending_row = None
+            continue
+
+        if _TABLE_SEP_LINE_RE.match(stripped):
+            in_table = True
+            expected_pipes = max(3, stripped.count("|"))
+            out.append(line)
+            continue
+
+        if in_table:
+            if not stripped:
+                in_table = False
+                out.append(line)
+                continue
+            if stripped.startswith("|"):
+                if stripped.endswith("|") and stripped.count("|") >= expected_pipes:
+                    out.append(line)
+                else:
+                    pending_row = line.rstrip()
+                continue
+            in_table = False
+
+        out.append(line)
+
+    if pending_row is not None:
+        out.append(pending_row)
+    return "\n".join(out)
+
+
+def _replace_br_preserving_tables(text: str) -> str:
+    """Replace <br> with '; ' inside Markdown table rows (so rows never break) and '\\n' elsewhere."""
+    repaired = _repair_multiline_table_rows(text)
+    out_lines: list[str] = []
+    for line in repaired.split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("|") and stripped.endswith("|") and stripped.count("|") >= 2:
+            out_lines.append(re.sub(r"\s*<br\s*/?>\s*", "; ", line, flags=re.IGNORECASE))
+        else:
+            out_lines.append(re.sub(r"<br\s*/?>", "\n", line, flags=re.IGNORECASE))
+    return "\n".join(out_lines)
+
+
 def _sanitize_plain_answer_text(raw_text: str) -> tuple[str, list[str]]:
-    """Strip inline [E1]/[E1, E2] tags, <br>, and markdown links; return (clean_text, extracted_ids)."""
+    """Strip inline [E1]/[E1, E2] tags, <br>, raw <math>, and markdown links; return (clean_text, extracted_ids)."""
     inline_ids: list[str] = []
     for match in _INLINE_BRACKET_RE.finditer(raw_text):
         for part in match.group(1).split(","):
@@ -1045,7 +1302,8 @@ def _sanitize_plain_answer_text(raw_text: str) -> tuple[str, list[str]]:
             if tok:
                 inline_ids.append(tok)
     cleaned = _INLINE_BRACKET_RE.sub("", raw_text)
-    cleaned = re.sub(r"<br\s*/?>", "\n", cleaned, flags=re.IGNORECASE)
+    cleaned = _normalize_math_and_ocr_symbols(cleaned)
+    cleaned = _replace_br_preserving_tables(cleaned)
     cleaned = _MD_LINK_RE.sub(r"\1", cleaned).strip()
     return cleaned, inline_ids
 _MODEL_ANSWER_FIELDS = frozenset({"status", "statements", "lookups", "assessment", "message"})

@@ -26,7 +26,7 @@ from qnu.domains.rag.answer.cross_doc_bridge import (
 )
 from qnu.domains.rag.answer.drafting import APPEAL_VERSION, PROMPT_VERSION, parse_answer
 from qnu.domains.rag.answer.fallback import is_prompt_echo
-from qnu.domains.rag.answer.hygiene import clean_model_answer
+from qnu.domains.rag.answer.hygiene import clean_model_answer, detect_degenerate_output
 from qnu.domains.rag.answer.narrative import continuation_supports
 from qnu.domains.rag.answer.reasoning import split_reasoning_and_answer
 from qnu.domains.rag.answer.schemas import (
@@ -36,6 +36,7 @@ from qnu.domains.rag.answer.schemas import (
     EvidenceSource,
     ModelAnswer,
 )
+from qnu.domains.rag.answer.validity import derive_evidence_state, format_outdated_footer
 from qnu.domains.rag.answer.verification import verify
 from qnu.platform.errors import AppException
 from qnu.platform.logging import get_logger
@@ -108,6 +109,13 @@ def evaluate_model_output(
     reasoning, clean_content = split_reasoning_and_answer(raw_content)
     proposed = parse_answer(clean_content, sources)
     proposed, hygiene = clean_model_answer(proposed, question)
+    degenerate_reason = detect_degenerate_output(proposed)
+    if degenerate_reason is not None:
+        raise AppException(
+            f"Phản hồi mô hình có dấu hiệu thoái hóa ({degenerate_reason}).",
+            code="answer_output_degenerate",
+            status_code=502,
+        )
     if names_schema is not None:
         allowed_names = set(
             names_schema["$defs"]["CellSelection"]["properties"]["cell_id"]["enum"]
@@ -169,7 +177,7 @@ def build_cache_keys(
     """Compute exact answer-cache and semantic-cache keys plus effective TTLs."""
     cache_ttl = cache_mod.ttl_seconds()
     cache_prompt_version = (
-        f"{PROMPT_VERSION}:public-stream-v3:{'followup' if is_follow_up else 'first'}"
+        f"{PROMPT_VERSION}:public-stream-v7:{'followup' if is_follow_up else 'first'}"
         if public_channel
         else PROMPT_VERSION
     )
@@ -216,6 +224,10 @@ def build_cache_keys(
         )
     cache_key = cache_mod.key(cache_material) if cache_ttl else None
 
+    non_active_validity = (trace.context.get("source_validity") or {}).get("non_active_statuses")
+    validity_tag = (
+        f":val={digest(non_active_validity)[:12]}" if non_active_validity else ""
+    )
     norm_q = semantic_cache.normalize_for_semantic_cache(effective_query)
     sem_key = semantic_cache.semantic_cache_key(
         workspace_id,
@@ -231,7 +243,7 @@ def build_cache_keys(
         model_name=runtime.model_name,
         prompt_version=(
             f"{cache_prompt_version}:bridge={BRIDGE_CACHE_VERSION if req.enable_cross_doc_bridge else '0'}"
-            f":hop2={int(bool(req.enable_adaptive_second_hop))}"
+            f":hop2={int(bool(req.enable_adaptive_second_hop))}{validity_tag}"
         ),
         collection_manifests=trace.retrieval.get("manifests") if len(ids) > 1 else None,
     )
@@ -369,6 +381,9 @@ def build_validation_failed_detail(
     }
 
 
+MAX_INLINE_CITATIONS_PER_STATEMENT = 5
+
+
 def _render_answer_statements(draft: ModelAnswer, bridge_trace: dict) -> str:
     missing_q_doc_keys = {
         normalize_doc_number(d) for d in (bridge_trace.get("missing_query_doc_numbers") or ())
@@ -383,7 +398,14 @@ def _render_answer_statements(draft: ModelAnswer, bridge_trace: dict) -> str:
                 and _MISSING_DOC_NEGATION_RE.search(stmt.text)
             ):
                 return stmt.text
-        return stmt.text + " " + " ".join(f"[{e}]" for e in stmt.evidence_ids)
+        unique_eids = list(dict.fromkeys(stmt.evidence_ids))[:MAX_INLINE_CITATIONS_PER_STATEMENT]
+        if not unique_eids:
+            return stmt.text
+        badges = " ".join(f"[{e}]" for e in unique_eids)
+        trimmed = stmt.text.rstrip()
+        last_line = trimmed.splitlines()[-1].strip() if trimmed else ""
+        sep = "\n\n" if (last_line.startswith("|") and last_line.endswith("|")) else " "
+        return trimmed + sep + badges
 
     return "\n\n".join(_render_stmt(s) for s in draft.statements)
 
@@ -416,6 +438,8 @@ async def finalize_answer_response(
     sem_key: str,
     norm_q: str,
     sem_cache_ttl: int,
+    fast_public_cache_key: str | None = None,
+    fast_public_index_run_ids: list[str] | None = None,
     compose_insufficient_message: bool,
     request_started: float,
     safety_check: Callable[[], Awaitable[None]],
@@ -468,8 +492,11 @@ async def finalize_answer_response(
 
     response.status, response.statements = draft.status, draft.statements
     response.coverage = coverage
-    visible = referenced_ids(draft, coverage)
-    response.sources = [s for s in sources if s.evidence_id in visible]
+    if draft.status == "answered":
+        visible = referenced_ids(draft, coverage)
+        response.sources = [s for s in sources if s.evidence_id in visible]
+    else:
+        response.sources = []
 
     if draft.status == "answered":
         response.answer = _render_answer_statements(draft, bridge_trace)
@@ -514,6 +541,20 @@ async def finalize_answer_response(
                 "draft_message_rejected": "prompt_echo",
             }
 
+    response.evidence_state = derive_evidence_state(
+        response, response.coverage, trace.context, trace.grounding
+    )
+    if response.evidence_state == "outdated" and response.answer:
+        footer = format_outdated_footer(response, trace.context)
+        if footer:
+            response.answer = f"{response.answer}\n\n{footer}"
+            if response.statements:
+                last_stmt = response.statements[-1]
+                response.statements[-1] = last_stmt.model_copy(
+                    update={"text": f"{last_stmt.text}\n\n{footer}"}
+                )
+    trace.coverage["evidence_state"] = response.evidence_state
+
     cacheable = (
         cached is None
         and not hop2_improved
@@ -556,6 +597,26 @@ async def finalize_answer_response(
             "rag_semantic_cache_stored",
             answer_id=answer_id,
             total_tokens=result.total_tokens,
+        )
+
+    if (
+        fast_public_cache_key
+        and sem_cache_ttl > 0
+        and req.fact_query is None
+        and response.status == "answered"
+        and response.answer
+        and trace.verification["status"] in {"not_run", "supported"}
+    ):
+        await semantic_cache.store_fast_public_cache(
+            fast_public_cache_key,
+            semantic_cache.FastPublicCacheEntry(
+                workspace_id=workspace_id,
+                index_run_ids=list(fast_public_index_run_ids or [retrieval.index_run_id]),
+                normalized_query=norm_q,
+                response=response.model_dump(mode="json"),
+                saved_tokens=result.total_tokens if result is not None else trace.total_tokens,
+            ),
+            sem_cache_ttl,
         )
 
     if not trace.semantic_cache:

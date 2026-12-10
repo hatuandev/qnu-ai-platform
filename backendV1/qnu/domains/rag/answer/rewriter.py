@@ -185,6 +185,72 @@ _PROPERTY_FOLLOWUP_KEYWORDS = (
 )
 
 
+_MAJOR_EXTRACT_RE = re.compile(
+    r"\b(?P<plural>(?:cả\s+)?(?:hai|2|các)\s+)?ngành\s+(?P<name>[A-ZĐÀ-Ỹa-zđà-ỹ][A-ZĐÀ-Ỹa-zđà-ỹ\s\-&/()]{1,80}?)"
+    r"(?=\s+(?:\d|tại|ở|của|thì\s+sao|thế\s+nào|như\s+thế\s+nào|là\b|năm\b|học\s+phí|điểm\b|"
+    r"chỉ\s+tiêu|xét\s+tuyển|bao\s+nhiêu|có\b|gồm\b|bao\s+gồm|cao\s+hơn|thấp\s+hơn|"
+    r"nhiều\s+hơn|ít\s+hơn|lớn\s+hơn|nhỏ\s+hơn|so\s+với|giúp\b|để\b|vừa\b|này\b|đó\b|trên\b|mã\b)|\s*[,.;:?()]|$)",
+    re.IGNORECASE,
+)
+_ANAPHORIC_MAJOR_RE = re.compile(
+    r"^(?:này|đó|trên|vừa\s+(?:hỏi|nêu|đề\s+cập|trao\s+đổi|so\s+sánh)|nêu\s+trên|nói\s+trên|"
+    r"nào|gì|khác|còn\s+lại|thứ\s+(?:nhất|hai|ba)|như\s+sau|dưới\s+đây|sau\s+đây|trên\s+đây|"
+    r"phía\s+(?:trên|dưới)|tương\s+ứng|liên\s+quan|cụ\s+thể|cùng\s+nhóm|"
+    r"hai\s+ngành|2\s+ngành|cả\s+hai)$",
+    re.IGNORECASE,
+)
+_PLURAL_MAJOR_ANAPHORA_RE = re.compile(
+    r"\b(?:cả\s+)?(?:hai|2)\s+ngành(?:\s+(?:vừa\s+(?:hỏi|nêu|đề\s+cập|trao\s+đổi)|này|đó|trên|nêu\s+trên))?\b",
+    re.IGNORECASE,
+)
+
+
+def has_unresolved_anaphora(text: str) -> bool:
+    """Return True only when a query still contains unresolved pronouns or plural-major anaphora."""
+    clean = _normalize_text(text)
+    if not clean:
+        return False
+    if _ANAPHORA_PRONOUN_RE.search(clean) or _COMPARE_PREVIOUS_RE.search(clean):
+        return True
+    plural_m = _PLURAL_MAJOR_ANAPHORA_RE.search(clean)
+    return bool(plural_m and len(_extract_major_names(clean)) < 2)
+
+
+def _extract_major_names(text: str) -> list[str]:
+    """Extract clean distinct Vietnamese major names without splitting single majors containing 'và'."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in _MAJOR_EXTRACT_RE.finditer(text or ""):
+        raw = m.group("name")
+        if m.group("plural"):
+            # Plural ("hai ngành A và B"): split only before a capitalized second major name
+            # so internal lowercase 'và' (e.g. "Kỹ thuật điều khiển và tự động hóa") stays intact.
+            parts = re.split(
+                r"\s+(?:và|với|so\s+với)\s+(?=(?:ngành\s+)?[A-ZĐÀÁÂÃÈÉÊÌÍÒÓÔÕÙÚĂĨŨƠƯẠ-Ỹ])",
+                raw,
+            )
+        else:
+            # Singular ("ngành Kỹ thuật điều khiển và tự động hóa"): only split if 'ngành' repeats.
+            parts = re.split(r"\s+(?:và|với|so\s+với)\s+ngành\s+", raw, flags=re.IGNORECASE)
+        for part in parts:
+            cand = re.sub(r"^ngành\s+", "", part, flags=re.IGNORECASE)
+            cand = " ".join(cand.split()).strip(" -–—:;,.")
+            if not cand or len(cand) < 2 or _ANAPHORIC_MAJOR_RE.match(cand):
+                continue
+            if re.match(
+                r"^(?:học|đào\s+tạo|mới|hot|trên|này|đó|như\s+sau|dưới\s+đây|sau\s+đây|"
+                r"tương\s+ứng|liên\s+quan|đang\s+|được\s+|vừa\s+|phía\s+|nói\s+trên|cụ\s+thể)\b",
+                cand,
+                re.IGNORECASE,
+            ):
+                continue
+            low = cand.casefold()
+            if low not in seen:
+                seen.add(low)
+                out.append(cand)
+    return out
+
+
 def _extract_cumulative_history_context(
     pairs: list[tuple[str, str]],
     conversation_memory: dict[str, Any] | None = None,
@@ -193,6 +259,7 @@ def _extract_cumulative_history_context(
     last_certificate: str | None = None
     last_year: str | None = None
     last_major: str | None = None
+    majors_history: list[str] = []
     last_document: str | None = None
     all_codes: list[str] = []
     user_codes: list[str] = []
@@ -243,14 +310,14 @@ def _extract_cumulative_history_context(
         if years:
             last_year = years[-1]
 
-        # Detect major names
-        major_match = re.search(
-            r"ngành\s+([A-ZÀ-Ỹa-zà-ỹ0-9\s]+?)(?:\s+(?:năm|học phí|điểm|chỉ tiêu|xét tuyển|như thế nào)|\?|$)",
-            user_q,
-            re.IGNORECASE,
-        )
-        if major_match:
-            last_major = f"ngành {major_match.group(1).strip()}"
+        # Detect major names (preserve ordered unique history for multi-major comparisons)
+        turn_majors = _extract_major_names(user_q)
+        if not turn_majors:
+            turn_majors = _extract_major_names(bot_a)
+        for mj in turn_majors:
+            last_major = f"ngành {mj}"
+            if not any(existing.casefold() == mj.casefold() for existing in majors_history):
+                majors_history.append(mj)
 
         # Codes
         q_codes = _CODE_RE.findall(user_q)
@@ -302,6 +369,7 @@ def _extract_cumulative_history_context(
         "certificate": last_certificate,
         "year": last_year,
         "major": last_major,
+        "majors": majors_history,
         "document": last_document,
         "last_entity": last_entity,
         "prior_entity": prior_entity,
@@ -359,14 +427,26 @@ def rewrite_contextual_query(
 
     # Detect elliptical property questions (e.g. "Đơn vị nào chủ trì và phối hợp?", "Thời gian thực hiện khi nào?")
     curr_codes = _CODE_RE.findall(clean_current)
+    curr_majors = _extract_major_names(clean_current)
     has_own_entity = bool(
         curr_codes
+        or curr_majors
         or _DOC_REF_RE.search(clean_current)
         or _CRITERIA_MATCH_RE.search(clean_current)
         or _TASK_MATCH_RE.search(clean_current)
     )
+    has_standalone_topic_scope = bool(
+        re.search(
+            r"\b(?:kỳ\s+xét\s+tuyển|xét\s+tuyển\s+đợt|nhập\s+học|miễn\s+(?:giảm\s+)?học\s+phí|"
+            r"hỗ\s+trợ\s+sinh\s+hoạt\s+phí|năm\s+20\d{2}|khóa\s+\d{2}|k\d{2})\b",
+            clean_current,
+            re.IGNORECASE,
+        )
+    )
     is_property_followup = (
         not has_own_entity
+        and not has_standalone_topic_scope
+        and len(clean_current.split()) <= 10
         and any(
             re.search(r"\b" + re.escape(w) + r"\b", clean_current, re.IGNORECASE)
             for w in _PROPERTY_FOLLOWUP_KEYWORDS
@@ -374,9 +454,11 @@ def rewrite_contextual_query(
         and bool(ctx.get("last_entity") or ctx.get("document"))
     )
 
+    plural_major_match = _PLURAL_MAJOR_ANAPHORA_RE.search(clean_current)
     is_anaphoric = (
         has_leading_connector
         or bool(pronoun_match)
+        or bool(plural_major_match)
         or has_score_or_tier
         or is_compare_previous
         or is_property_followup
@@ -518,6 +600,70 @@ def rewrite_contextual_query(
         ).strip()
         rewritten = True
         rewrite_mode = "user_score_followup"
+
+    # Case 2.8: Plural multi-major anaphora ("hai ngành vừa hỏi", "hai ngành đó", "cả hai ngành")
+    # Never run when the query already explicitly names >= 2 distinct majors (e.g. already resolved).
+    majors_hist: list[str] = []
+    seen_majors_fold: set[str] = set()
+    for raw_m in ctx.get("majors") or []:
+        cleaned_m = " ".join(str(raw_m).split()).strip(" ,.;:()")
+        if not cleaned_m or len(cleaned_m.split()) > 8:
+            continue
+        if re.search(r"\b(?:đều|chương\s+trình\s+chuẩn\s+và|thì|là|có\s+mức)\b", cleaned_m, re.IGNORECASE):
+            continue
+        key_m = cleaned_m.casefold()
+        if key_m in seen_majors_fold:
+            continue
+        seen_majors_fold.add(key_m)
+        majors_hist.append(cleaned_m)
+    if not rewritten and plural_major_match and len(curr_majors) < 2 and len(majors_hist) >= 2:
+        m_a, m_b = majors_hist[-2], majors_hist[-1]
+        resolved = (
+            clean_current[: plural_major_match.start()]
+            + f"hai ngành {m_a} và {m_b}"
+            + clean_current[plural_major_match.end() :]
+        )
+        # If this follow-up asks to summarize/tabulate without repeating the metrics (e.g. "lập bảng tóm tắt"),
+        # carry forward the metric topic (học phí / chỉ tiêu / điểm chuẩn) from earlier user turns.
+        has_metric = bool(
+            re.search(
+                r"\b(?:học\s+phí|chỉ\s+tiêu|điểm\s+chuẩn|điểm\s+sàn|tổ\s+hợp|phương\s+thức|thời\s+gian)\b",
+                resolved,
+                re.IGNORECASE,
+            )
+        )
+        if not has_metric:
+            prev_metrics: list[str] = []
+            prev_qs = " ".join(q for q, _ in pairs[-3:])
+            prev_all = " ".join(f"{q} {a}" for q, a in pairs[-3:])
+            is_summary_cmp = bool(
+                re.search(
+                    r"\b(?:bảng\s+tóm\s+tắt|tóm\s+tắt\s+so\s+sánh|tổng\s+hợp\s+so\s+sánh|"
+                    r"bảng\s+tổng\s+hợp|so\s+sánh\s+toàn\s+diện|so\s+sánh\s+đầy\s+đủ)\b",
+                    clean_current,
+                    re.IGNORECASE,
+                )
+            )
+            if re.search(r"\btổ\s+hợp\b", prev_qs, re.IGNORECASE):
+                prev_metrics.append("tổ hợp môn xét tuyển")
+            if is_summary_cmp and re.search(r"\bphương\s+thức\b", prev_all, re.IGNORECASE):
+                prev_metrics.append("phương thức tuyển sinh")
+            if is_summary_cmp and re.search(r"\b(?:điểm\s+sàn|ngưỡng\s+đầu\s+vào)\b", prev_all, re.IGNORECASE):
+                prev_metrics.append("ngưỡng đầu vào năm 2026")
+            if re.search(r"\bhọc\s+phí\b", prev_qs, re.IGNORECASE):
+                cohort_m = re.search(r"\b(?:khóa\s+\d{2}|k\d{2})\b", prev_qs, re.IGNORECASE)
+                prev_metrics.append(
+                    f"học phí toàn khóa {cohort_m.group(0)}" if cohort_m else "học phí"
+                )
+            if re.search(r"\bchỉ\s+tiêu\b", prev_qs, re.IGNORECASE):
+                yr = ctx.get("year")
+                prev_metrics.append(f"chỉ tiêu năm {yr}" if yr else "chỉ tiêu tuyển sinh")
+            if re.search(r"\bđiểm\s+(?:chuẩn|trúng\s+tuyển)\b", prev_all if is_summary_cmp else prev_qs, re.IGNORECASE):
+                prev_metrics.append("điểm trúng tuyển tham khảo")
+            if prev_metrics:
+                resolved = f"{resolved.rstrip(' .?')} về {', '.join(prev_metrics)}"
+        rewritten = True
+        rewrite_mode = "plural_major_comparison"
 
     # Case 3: Anaphoric references with pronoun or contextual noun phrase
     if not rewritten and pronoun_match:
@@ -779,6 +925,23 @@ def rewrite_contextual_query(
                         resolved += " như thế nào?"
                 rewritten = True
                 rewrite_mode = "anaphora_substitution"
+            elif (
+                (curr_majors := _extract_major_names(clean_follow_up))
+                and (prev_majors := _extract_major_names(prev_user_q))
+                and curr_majors[0].casefold() != prev_majors[0].casefold()
+            ):
+                # Switch-major follow-up ("Còn ngành Khoa học dữ liệu thì sao?"):
+                # substitute the previous turn's major with the new major while preserving
+                # the year, cohort (K49), and all asked attributes intact.
+                resolved = re.sub(
+                    re.escape(prev_majors[0]),
+                    curr_majors[0],
+                    prev_user_q,
+                    count=1,
+                    flags=re.IGNORECASE,
+                )
+                rewritten = True
+                rewrite_mode = "major_substitution"
             elif ctx.get("major") and "ngành" not in clean_follow_up.lower():
                 resolved = f"{clean_follow_up} {ctx['major']}".strip()
                 if ctx.get("year") and ctx["year"] not in resolved:

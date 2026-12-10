@@ -32,7 +32,7 @@ _ORDINAL = re.compile(r"(?m)(?:^|(?<=[;\n]))\s*\d{1,2}[.)](?=\s)")
 _STRUCTURAL_REF = re.compile(
     r"(?iu)\b(?:bảng(?:\s+số)?|tiêu\s+chí(?:\s+số)?|chỉ\s+số(?:\s+số)?|hình(?:\s+số)?|"
     r"sơ\s+đồ(?:\s+số)?|biểu\s+đồ(?:\s+số)?|phụ\s+lục(?:\s+số)?|điều|khoản|mục|chương|"
-    r"phần|công\s+thức)\s*(?:số\s*)?\d+(?:[.,]\d+)*"
+    r"phần|công\s+thức|đợt|bước|lần)\s*(?:số\s*)?\d+(?:[.,]\d+)*"
 )
 # "không đồng nghĩa số 0" denies a meaning; it does not claim a value.
 _NEGATED_VALUE = re.compile(
@@ -199,7 +199,13 @@ def _row_facts(source: EvidenceSource) -> list[dict]:
             or (
                 p.column == min_col
                 and len(p.cell["text"].strip()) <= 20
-                and _ORDINAL_OR_CODE_RE.match(p.cell["text"].strip())
+                and (
+                    _ORDINAL_OR_CODE_RE.match(p.cell["text"].strip())
+                    or (
+                        len(filled) == 2
+                        and re.fullmatch(r"\d+(?:[.,]\d+)?", p.cell["text"].strip())
+                    )
+                )
             )
         ]
         code_cells = [
@@ -653,7 +659,7 @@ def _table_support(
 
 
 _ARITHMETIC_QUERY_RE = re.compile(
-    r"\b(?:chênh\s+nhau|chênh\s+lệch|hiệu\s+số|tổng\s+(?:cộng|học\s+phí|điểm|số)|"
+    r"\b(?:so\s+sánh|đối\s+chiếu|chênh\s+nhau|chênh\s+lệch|hiệu\s+số|tổng\s+(?:cộng|học\s+phí|điểm|số)|"
     r"trung\s+bình|chia\s+đều|tăng|giảm|gấp\s+mấy|tỷ\s+lệ|tỉ\s+lệ|cao\s+hơn|thấp\s+hơn|"
     r"nhiều\s+hơn|ít\s+hơn|vượt|cộng\s+thêm|thực\s+tế|tối\s+đa|bao\s+nhiêu|tính)\b",
     re.IGNORECASE,
@@ -793,14 +799,24 @@ def _unsupported_numbers(
         # Contextual document years belonging explicitly to the cited sources (title/metadata).
         for eid in statement.evidence_ids:
             context_years |= _source_context_years(by_id[eid])
-        # Collect all numbers that appear in cited tables. A table the
-        # statement attributes no row to cannot verify or suppress anything:
-        # its digits prove no subject binding, and blocking passage support
-        # there only drops evidence the passage itself carries.
+        # Collect all numbers that appear in cited tables, scoped per document so a
+        # cross-document lookup appendix table (e.g. PHỤ LỤC 2 with STT row 49) cannot
+        # suppress grounded numbers (e.g. K49) coming from a different cited document.
+        # Within the SAME document, a passage still cannot override its table's column/row
+        # binding. A table the statement attributes no row to blocks nothing.
         table_all_numbers: set[str] = set()
+        table_numbers_by_doc: dict[tuple[str, str, str], set[str]] = {}
         for eid in table_ids:
-            if _mentions_subject(by_id[eid], statement.text):
-                table_all_numbers |= _table_numbers(by_id[eid])
+            src_tbl = by_id[eid]
+            if _mentions_subject(src_tbl, statement.text):
+                tnums = _table_numbers(src_tbl)
+                table_all_numbers |= tnums
+                doc_key = (
+                    src_tbl.document_id,
+                    src_tbl.version_id,
+                    src_tbl.publication_decision_id,
+                )
+                table_numbers_by_doc.setdefault(doc_key, set()).update(tnums)
         # Table-sourced numbers must pass per-fact verification.
         grounded_support: set[str] = set()
         for eid in table_ids:
@@ -817,12 +833,17 @@ def _unsupported_numbers(
             for eid in table_ids:
                 table_counts |= _table_count_support(by_id[eid], statement.text)
             grounded_support |= table_counts - table_all_numbers
-        # Passage numbers only support numbers NOT present in any cited table.
-        # If a number appears in a table, the passage cannot override the
-        # table's column binding.
+        # Passage numbers only support numbers NOT present in a cited table of the SAME
+        # document. If a number appears in a table of the same document, the passage cannot
+        # override that table's column/row binding.
         for eid in passage_ids:
-            passage_numbers = _numbers(_visible_text(by_id[eid]))
-            grounded_support |= passage_numbers - table_all_numbers
+            src_p = by_id[eid]
+            passage_numbers = _numbers(_visible_text(src_p))
+            same_doc_table_nums = table_numbers_by_doc.get(
+                (src_p.document_id, src_p.version_id, src_p.publication_decision_id),
+                set(),
+            )
+            grounded_support |= passage_numbers - same_doc_table_nums
         supported = context_years | grounded_support
         # A user-stated premise value echoed verbatim from the question (e.g. "65%"
         # compared against a cited threshold cell "dưới 81%") is not a fabricated
@@ -887,13 +908,27 @@ def _numeric_variants(val: str) -> list[str]:
         swapped = val.replace(".", ",") if "." in val else val.replace(",", ".")
         if swapped not in variants:
             variants.append(swapped)
+    elif re.fullmatch(r"\d{1,2}(?:,\d{1,2}){2,}", val):
+        # Compact comma-separated code/method lists without spaces (e.g. "1,2,3,4")
+        # remain extractive when formatted with spaces ("1, 2, 3, 4").
+        for part in val.split(","):
+            if part not in variants:
+                variants.append(part)
     return variants
 
 
 def _cell_covered_by_statements(cell: dict, statements_norm: str) -> bool:
     """True when prose statements already include the selected cell's content verbatim."""
-    if not statements_norm or cell.get("row_name"):
+    if not statements_norm:
         return False
+    if cell.get("row_name"):
+        val_norm = _normalized(str(cell.get("value") or ""))
+        if not val_norm:
+            return False
+        if val_norm in statements_norm:
+            return True
+        val_nums = _numbers(val_norm)
+        return len(val_nums) >= 2 and val_nums.issubset(_numbers(statements_norm))
     lines = [_normalized(line) for line in str(cell.get("value") or "").splitlines()]
     lines = [line for line in lines if line]
     if not lines:
@@ -927,7 +962,27 @@ def _cell_covered_by_statements(cell: dict, statements_norm: str) -> bool:
 
     def _subject_mentioned(cand: str) -> bool:
         if len(cand) >= 3:
-            return cand in statements_norm
+            if cand in statements_norm:
+                return True
+            # Handle key-value subjects like 'điểm vstep: 4.0' when prose writes 'vstep ... 4.0'
+            if ":" in cand:
+                parts = [p.strip() for p in cand.split(":", 1)]
+                rhs_nums = _numbers(parts[1])
+                lhs_words = [
+                    w for w in re.findall(r"[a-zđà-ỹ0-9]{2,}", parts[0]) if w not in {"điểm", "mức", "bậc", "số"}
+                ]
+                if (
+                    rhs_nums
+                    and lhs_words
+                    and all(w in statements_norm for w in lhs_words)
+                    and any(
+                        re.search(rf"(?<![\d.,]){re.escape(v)}(?!(?:\d|[.,]\d))", statements_norm)
+                        for n in rhs_nums
+                        for v in _numeric_variants(n)
+                    )
+                ):
+                    return True
+            return False
         # Short grade/code subjects (e.g. 'b+', 'a+', 'b', 'c', 'd', 'f') need token boundaries.
         return bool(
             re.search(rf"(?<![\w\d]){re.escape(cand)}(?![\w\d])", statements_norm)
@@ -965,6 +1020,68 @@ _OPEN_LIST_QUESTION_RE = re.compile(
     re.IGNORECASE,
 )
 _ROW_INDEX_FIELDS = frozenset({"stt", "tt", "so thu tu"})
+_TEMPORAL_LABEL_WORDS = frozenset(
+    {
+        "truoc",
+        "sau",
+        "tu",
+        "den",
+        "ngay",
+        "thang",
+        "nam",
+        "gio",
+        "phut",
+        "sang",
+        "chieu",
+        "toi",
+        "het",
+        "cham",
+        "nhat",
+        "trong",
+        "khoang",
+        "dot",
+        "lan",
+        "thu",
+        "tuan",
+        "quy",
+        "luc",
+        "vao",
+        "va",
+        "hoac",
+    }
+)
+
+
+def _is_bare_temporal_row_name(value: str) -> bool:
+    """True when a row_name cell contains only a date/clock phrase with no subject/action label."""
+    folded = _fold_diacritics(_normalized(value))
+    if not folded:
+        return False
+    words = re.findall(r"[a-z]{2,}", folded)
+    if not words:
+        return False
+    if not any(w in {"ngay", "thang", "nam", "gio", "phut", "truoc", "tu", "den"} for w in words):
+        return False
+    return all(w in _TEMPORAL_LABEL_WORDS for w in words)
+
+
+_BARE_SHORT_CODE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{1,9}$")
+_QUERY_SHORT_CODE_RE = re.compile(r"(?<![a-z0-9])[a-z]{1,3}\d{1,3}(?![a-z0-9])")
+
+
+def _is_unrequested_bare_code_row_name(value: str, question_folded: str) -> bool:
+    """True when a row_name cell is a short bare code (e.g. 'X14') not asked in the query."""
+    token = value.strip()
+    if not token or not _BARE_SHORT_CODE_RE.match(token):
+        return False
+    token_low = token.lower()
+    if re.search(rf"(?<![a-z0-9]){re.escape(token_low)}(?![a-z0-9])", question_folded):
+        return False
+    # If the query explicitly names specific codes (e.g. X06, X07, X26), any unmentioned
+    # sibling code (like X14) is off-topic even when asking "gồm những môn nào".
+    if _QUERY_SHORT_CODE_RE.search(question_folded):
+        return True
+    return not bool(_OPEN_LIST_QUESTION_RE.search(question_folded))
 
 
 def _is_off_topic_lookup_tail(
@@ -978,8 +1095,14 @@ def _is_off_topic_lookup_tail(
     has_covered_table_prose: bool,
 ) -> bool:
     """Suppress noisy/off-topic lookup tails when prose already answered the table query."""
-    if not statements_norm or cell.get("row_name"):
+    if not statements_norm:
         return False
+    if cell.get("row_name"):
+        val = str(cell.get("value") or "")
+        return (has_covered_table_prose or len(statements_norm) >= 120) and (
+            _is_bare_temporal_row_name(val)
+            or _is_unrequested_bare_code_row_name(val, question_folded)
+        )
     field_folded = _fold_diacritics(_normalized(field))
     if field_folded in _ROW_INDEX_FIELDS and not re.search(
         r"\b(?:stt|so\s+thu\s+tu)\b", question_folded
@@ -1009,6 +1132,24 @@ def _is_off_topic_lookup_tail(
     )
     if not prose_has_cell_value or not question_norm:
         return False
+    # When prose already rendered a grounded Markdown table or multi-bullet list covering
+    # selected cells (or already stating the cell's core dates/numbers), suppress raw
+    # "Subject — Field: Value" tails appended below the answer.
+    if has_covered_table_prose and (
+        re.search(r"\|\s*:?-{3,}:?\s*\|", statements_norm)
+        or len(re.findall(r"(?m)^\s*[-*•]\s+\S", statements_norm)) >= 2
+    ):
+        return True
+    # Also suppress redundant date/schedule tails when prose already presented a bulleted timeline
+    # containing the cell's date/number tokens (even if formatting differed, e.g. '17:00' vs '17 giờ 00').
+    if len(re.findall(r"(?m)^\s*[-*•]\s+\S", statements_norm)) >= 2:
+        subj_nums = _numbers(_normalized(str(cell.get("subject") or "")))
+        val_nums = _numbers(_normalized(str(cell.get("value") or "")))
+        stmt_nums = _numbers(statements_norm)
+        if (len(subj_nums) >= 2 and subj_nums.issubset(stmt_nums)) or (
+            val_nums and val_nums.issubset(stmt_nums) and len(str(cell.get("value") or "")) <= 80
+        ):
+            return True
     if _OPEN_LIST_QUESTION_RE.search(question_folded):
         return False
     candidates = _subject_candidates(str(cell.get("subject") or ""))

@@ -490,6 +490,10 @@ class SourceService:
         *,
         document_number: str | None = None,
         update_document_number: bool = False,
+        effective_status: str | None = None,
+        update_effective_status: bool = False,
+        superseded_by_note: str | None = None,
+        update_superseded_by_note: bool = False,
     ) -> tuple[KBSource, KBSourceRevision]:
         clean_title = unicodedata.normalize("NFC", title.strip())
         if not clean_title:
@@ -505,6 +509,21 @@ class SourceService:
             else:
                 normalized = normalize_document_number(raw_num)
                 source.document_number = (normalized or raw_num)[:120]
+        if update_effective_status and effective_status is not None:
+            if effective_status not in ("active", "superseded", "expired"):
+                raise AppException(
+                    "Trạng thái hiệu lực không hợp lệ.",
+                    code="invalid_effective_status",
+                    status_code=422,
+                )
+            source.effective_status = effective_status
+            if effective_status == "active" and not update_superseded_by_note:
+                source.superseded_by_note = None
+        if update_superseded_by_note:
+            clean_note = unicodedata.normalize("NFC", (superseded_by_note or "").strip())
+            source.superseded_by_note = clean_note[:255] if clean_note else None
+        if source.effective_status == "active":
+            source.superseded_by_note = None
         await record_workspace_event(
             db,
             workspace_id=workspace.id,
@@ -514,6 +533,16 @@ class SourceService:
                 "source_id": source.id,
                 "title": source.title,
                 **({"document_number": source.document_number} if update_document_number else {}),
+                **(
+                    {"effective_status": source.effective_status}
+                    if update_effective_status
+                    else {}
+                ),
+                **(
+                    {"superseded_by_note": source.superseded_by_note}
+                    if update_superseded_by_note or update_effective_status
+                    else {}
+                ),
             },
         )
         await db.commit()

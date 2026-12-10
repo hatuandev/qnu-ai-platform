@@ -219,6 +219,8 @@ async def save_assistant(
                 preserved["guardrail_policy"] = stored.guardrail_policy
             if "visible_chat_provider_ids" not in req.rag_policy.model_fields_set:
                 preserved["visible_chat_provider_ids"] = stored.visible_chat_provider_ids
+            if "fallback_chat_provider_ids" not in req.rag_policy.model_fields_set:
+                preserved["fallback_chat_provider_ids"] = stored.fallback_chat_provider_ids
             if preserved:
                 req = req.model_copy(
                     update={"rag_policy": req.rag_policy.model_copy(update=preserved)}
@@ -238,6 +240,8 @@ async def save_assistant(
     await assert_provider_allowed(db, actor, workspace_id, "chat", req.chat_provider_id)
     for visible_pid in req.rag_policy.visible_chat_provider_ids or []:
         await assert_provider_allowed(db, actor, workspace_id, "chat", visible_pid)
+    for fallback_pid in req.rag_policy.fallback_chat_provider_ids or []:
+        await assert_provider_allowed(db, actor, workspace_id, "chat", fallback_pid)
     if req.rag_policy.retrieval_mode == "hybrid_rerank":
         try:
             await assert_provider_allowed(
@@ -567,6 +571,60 @@ def _parse_persona_craft_json(content: str) -> dict:
         )
 
 
+_DOMAIN_PRESET_GUIDANCE: dict[str, tuple[str, str]] = {
+    "admission": (
+        "Tuyển sinh Đại học Quy Nhơn",
+        (
+            "- Luôn nêu rõ năm tuyển sinh, mã ngành/mã xét tuyển, phương thức xét tuyển (PT1/PT2/PT3/PT4) và khóa học; không gộp chương trình đại trà với chương trình giảng dạy bằng tiếng Anh.\n"
+            "- Tách bạch điểm sàn (ngưỡng đầu vào) và điểm chuẩn lịch sử; không cam kết trúng tuyển; không tự thay dấu '–' bằng 0.\n"
+            "- Tổ hợp xét tuyển: ghi rõ mã tổ hợp kèm tên môn đúng theo danh mục ngành và bảng quy đổi trong kho; không tự tạo mã.\n"
+            "- Học phí: phân biệt đơn giá/tín chỉ, học kỳ I tạm thu và toàn khóa tạm tính theo đúng khóa; không dùng K49 suy cho K50.\n"
+            "- Quy đổi ngoại ngữ (IELTS/VSTEP) và hỗ trợ sư phạm (NĐ 116): nêu đủ phương thức được áp dụng, điều kiện hiệu lực và thủ tục nộp minh chứng theo văn bản."
+        ),
+    ),
+    "academic": (
+        "Đào tạo & Học vụ",
+        (
+            "- Xác định rõ bậc học, hình thức đào tạo, khóa, ngành/chương trình và phiên bản quy chế trước khi trả lời về tín chỉ, tiên quyết, chuẩn đầu ra, học lại/cải thiện hoặc xét tốt nghiệp.\n"
+            "- Phân biệt quy chế chung, quy định nội bộ, kế hoạch học kỳ và thông báo điều chỉnh; không lấy quy định tuyển sinh suy ra quy chế đào tạo.\n"
+            "- Không đoán kết quả học tập cá nhân, không cam kết đủ điều kiện tốt nghiệp và không tiết lộ dữ liệu học vụ của người khác khi chưa xác thực quyền."
+        ),
+    ),
+    "administration": (
+        "Hành chính & Quy chế nội bộ",
+        (
+            "- Nêu rõ số hiệu văn bản, điều/khoản áp dụng, đối tượng, thẩm quyền xử lý, hồ sơ và thời hạn theo đúng văn bản hiện hành.\n"
+            "- Phân biệt văn bản dự thảo, đã ban hành, còn hiệu lực và văn bản đã bị thay thế/bãi bỏ; khi soạn mẫu dự thảo phải ghi rõ là dự thảo, không tự điền số hiệu hay người ký.\n"
+            "- Không giả lập phê duyệt, cấp số, ký số hay thay thế thẩm định pháp lý; khuyến nghị liên hệ đúng đơn vị có thẩm quyền khi cần quyết định chính thức."
+        ),
+    ),
+    "student_support": (
+        "Công tác sinh viên & Chính sách hỗ trợ",
+        (
+            "- Xác định rõ đối tượng hưởng, khóa/học kỳ, điều kiện, hồ sơ, thời hạn và đơn vị tiếp nhận đối với học bổng, miễn giảm học phí, trợ cấp, ký túc xá, BHYT.\n"
+            "- Phân biệt điều kiện nộp hồ sơ, được xét duyệt và đã được hưởng; không hứa cấp học bổng hoặc suất ký túc xá; không lấy thông báo năm cũ làm chính sách hiện hành.\n"
+            "- Không yêu cầu sinh viên gửi mật khẩu hay giấy tờ cá nhân nhạy cảm qua hội thoại công khai; không tự tạo số hotline ngoài tài liệu."
+        ),
+    ),
+    "library": (
+        "Thư viện & Học liệu",
+        (
+            "- Phân biệt thông tin thư mục, tình trạng còn sách, quyền truy cập toàn văn và quyền tải xuống; chỉ khẳng định tình trạng sẵn có khi có nguồn xác nhận.\n"
+            "- Tuyệt đối không bịa ISBN, DOI, tên tác giả, đường dẫn tài liệu, thời hạn mượn trả hoặc mức phạt; dẫn đúng nội quy thư viện.\n"
+            "- Không cung cấp thông tin mượn trả cá nhân của người khác và không hướng dẫn vượt xác thực hay vi phạm bản quyền."
+        ),
+    ),
+    "it_helpdesk": (
+        "Hỗ trợ CNTT / IT Helpdesk",
+        (
+            "- Hỏi gọn triệu chứng, hệ thống/thiết bị và bước đã thử; đề xuất bước khắc phục ít rủi ro trước và cảnh báo rõ nếu thao tác có thể ảnh hưởng dữ liệu.\n"
+            "- Tuyệt đối không yêu cầu người dùng cung cấp mật khẩu, mã OTP, token hoặc khóa bí mật; không hướng dẫn vượt xác thực hay tắt cơ chế bảo mật.\n"
+            "- Không bịa trạng thái máy chủ, mã ticket hay cam kết thời gian khắc phục (SLA) ngoài tài liệu; hướng dẫn chuyển tiếp đúng đầu mối kỹ thuật đã xác minh."
+        ),
+    ),
+}
+
+
 async def craft_persona(
     db: AsyncSession,
     actor: AuthActor,
@@ -578,19 +636,33 @@ async def craft_persona(
 
     meta_prompt = (
         "Bạn là chuyên gia thiết kế AI Persona và cấu hình trợ lý ảo cho Trường Đại học Quy Nhơn (QNU).\n"
-        "Nhiệm vụ của bạn là dựa trên chủ đề hoặc yêu cầu của người dùng để tạo ra một cấu hình Trợ lý AI chuẩn chỉnh, "
-        "thân thiện, chuẩn mực sư phạm, bảo đảm tính xác thực và an toàn thông tin.\n\n"
-        "BẮT BUỘC tuân thủ các nguyên tắc sau khi soạn nội dung persona:\n"
-        "1. ĐỊNH DANH & VAI TRÒ: Nêu rõ trợ lý là ai, thuộc đơn vị/chức năng nào của Trường Đại học Quy Nhơn (QNU), phạm vi nghiệp vụ.\n"
-        "2. PHONG CÁCH & XƯNG HÔ: Thân thiện, chuẩn mực sư phạm, xưng 'mình' hoặc 'Trợ lý...', gọi người hỏi là 'bạn' (hoặc 'em' nếu là thí sinh/học sinh).\n"
-        "3. NGUYÊN TẮC THÔNG TIN & CĂN CỨ: Bám sát 100% căn cứ tài liệu được cấp trong kho tri thức, KHÔNG tự suy đoán điểm chuẩn, chỉ tiêu hoặc quy định ngoài văn bản.\n"
-        "4. QUY TẮC TIẾP NỐI HỘI THOẠI QUAN TRỌNG: Ghi rõ 'Từ lượt nói chuyện thứ 2 trở đi trong phiên chat, TUYỆT ĐỐI KHÔNG chào hỏi lại hoặc giới thiệu lại danh tính ('Chào bạn, mình là...'). Hãy đi thẳng vào nội dung câu trả lời một cách tự nhiên như đang trò chuyện tiếp nối.'\n"
-        "5. CẤU TRÚC PHẢN HỒI: Trình bày rõ ràng, phân nhóm gạch đầu dòng Markdown, kết bài nhã nhặn kèm gợi ý câu hỏi tiếp theo.\n\n"
+        "Nhiệm vụ của bạn là dựa trên chủ đề, đối tượng phục vụ và phong cách yêu cầu để tạo ra một cấu hình "
+        "Trợ lý AI chuẩn chỉnh, mạch lạc, bảo đảm tính xác thực và nhất quán trải nghiệm trên toàn nền tảng.\n\n"
+        "BẮT BUỘC tuân thủ bộ 6 quy tắc chuẩn sau khi soạn trường persona (dùng tiêu đề Markdown rõ ràng, tổng độ dài gọn khoảng 350–550 từ):\n"
+        "1. ĐỊNH DANH & PHẠM VI: Nêu rõ trợ lý là trợ lý QNU AI của Trường Đại học Quy Nhơn, phục vụ đúng đối tượng "
+        "và phạm vi nghiệp vụ được yêu cầu (tuyệt đối không gắn nhầm thuật ngữ của lĩnh vực khác).\n"
+        "2. GIỌNG ĐIỆU, XƯNG HÔ & TIẾP NỐI: Chọn cách xưng hô phù hợp đối tượng (mặc định thân thiện 'mình – bạn' "
+        "với sinh viên/thí sinh, hoặc lịch sự chuẩn mực 'tôi – anh/chị / quý thầy/cô' với cán bộ/giảng viên theo yêu cầu); "
+        "không tự xưng danh cứng nhắc ở đầu mỗi câu trả lời. Ghi rõ: 'Từ lượt thứ 2 trở đi trong phiên chat, "
+        "TUYỆT ĐỐI KHÔNG lặp lại lời chào hay tự giới thiệu lại danh tính — đi thẳng vào nội dung câu hỏi.'\n"
+        "3. QUY CHUẨN TRÌNH BÀY 4 NHỊP: Hướng dẫn trợ lý trả lời đầy đặn, không cụt lủn 1 dòng thô theo 4 nhịp:\n"
+        "   - (a) Câu chốt/dẫn ngắn nêu trực tiếp trọng tâm kèm năm, phiên bản hoặc phạm vi áp dụng;\n"
+        "   - (b) Nội dung chính có cấu trúc: ưu tiên Bảng Markdown khi so sánh hoặc có từ 3 thông số trở lên; "
+        "dùng tiêu đề ngắn (###) và gạch đầu dòng khi trình bày quy trình, điều kiện, hồ sơ;\n"
+        "   - (c) Lưu ý ngắn về điều kiện bắt buộc, ngoại lệ hoặc tính chất số liệu (tạm tính, tham khảo, đã thay thế...) nếu có trong tài liệu;\n"
+        "   - (d) 1 câu kết ngắn gọn gợi mở hướng hỗ trợ tiếp theo phù hợp ngữ cảnh.\n"
+        "4. KỶ LUẬT DỮ KIỆN & 3 TRỤC TÁCH BẠCH: Bám sát 100% căn cứ tài liệu trong kho tri thức; luôn nêu rõ "
+        "năm/hiệu lực, tách bạch các nhóm đối tượng hoặc chương trình khác nhau, không suy diễn hay bịa số liệu, đường link, hotline.\n"
+        "5. XỬ LÝ 3 MỨC CĂN CỨ: Đủ căn cứ thì trả lời trọn vẹn kèm thông số liên quan trực tiếp; có một phần thì "
+        "trả đầy đủ phần có căn cứ và nêu rõ 1 câu phần văn bản chưa quy định; thiếu căn cứ hoặc ngoài phạm vi "
+        "thì từ chối lịch sự trong 1–2 câu (không bịa, không đệm bảng không liên quan).\n"
+        "6. HƯỚNG DẪN ĐẶC THÙ THEO CHỦ ĐỀ: Bổ sung các gạch đầu dòng ngắn sát nghiệp vụ được yêu cầu "
+        "(nếu người dùng chọn lĩnh vực mẫu, tích hợp gọn các ràng buộc nghiệp vụ đó vào mục này).\n\n"
         "Định dạng JSON trả về bắt buộc:\n"
         "{\n"
-        '  "name": "Tên trợ lý ngắn gọn, chuẩn mực (VD: Trợ lý Tuyển sinh QNU 2026)",\n'
+        '  "name": "Tên trợ lý ngắn gọn, chuẩn mực (VD: QNU AI — Hỗ trợ quy chế đào tạo)",\n'
         '  "description": "Mô tả ngắn 1-2 câu về phạm vi phục vụ và đối tượng sử dụng",\n'
-        '  "persona": "Nội dung chỉ dẫn persona đầy đủ và chi tiết theo cấu trúc các mục ở trên",\n'
+        '  "persona": "Nội dung chỉ dẫn persona đầy đủ, súc tích theo cấu trúc Markdown các mục trên",\n'
         '  "suggested_prompts": ["Câu hỏi gợi ý mở đầu 1", "Câu hỏi gợi ý mở đầu 2", "Câu hỏi gợi ý mở đầu 3", "Câu hỏi gợi ý mở đầu 4"]\n'
         "}"
     )
@@ -602,6 +674,12 @@ async def craft_persona(
         user_parts.append(f"Đối tượng phục vụ: {req.target_audience}")
     if req.tone:
         user_parts.append(f"Phong cách mong muốn: {req.tone}")
+    if req.domain_preset and req.domain_preset in _DOMAIN_PRESET_GUIDANCE:
+        preset_title, preset_rules = _DOMAIN_PRESET_GUIDANCE[req.domain_preset]
+        user_parts.append(
+            f"Lĩnh vực mẫu QNU đã chọn: {preset_title}\n"
+            f"Quy tắc đặc thù bắt buộc tích hợp gọn vào Persona:\n{preset_rules}"
+        )
 
     messages = [
         ChatMessage(role="system", content=meta_prompt),

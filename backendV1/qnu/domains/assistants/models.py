@@ -89,6 +89,16 @@ class Assistant(Base):
                 return [str(v).strip() for v in raw if isinstance(v, str) and v.strip()]
         return None
 
+    @property
+    def fallback_chat_provider_ids(self) -> list[str]:
+        if isinstance(self.rag_policy, dict):
+            raw = self.rag_policy.get("fallback_chat_provider_ids")
+            if isinstance(raw, list):
+                return list(
+                    dict.fromkeys(str(v).strip() for v in raw if isinstance(v, str) and v.strip())
+                )[:5]
+        return []
+
 
 class AssistantCollection(Base):
     """Collections an assistant answers from; ``position`` keeps the request order.

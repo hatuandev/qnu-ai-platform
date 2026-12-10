@@ -65,9 +65,29 @@ def format_rule_constraints(rc: RuleConstraints) -> str:
     return "\n".join(lines)
 
 
+_JSON_NOISE_RE = re.compile(r'["{}[\]\\]|"version"\s*:|"original_column_count"\s*:')
+
+
+def _strip_chunk_json_prefix(text: str) -> str:
+    """Remove leading qnu.search-context JSON envelope and raw table JSON lines before regex extraction."""
+    if not text:
+        return ""
+    lines: list[str] = []
+    for raw_line in text.splitlines():
+        s = raw_line.strip()
+        if not s:
+            continue
+        if s.startswith("{") and (
+            '"version"' in s or '"original_column_count"' in s or '"rows"' in s
+        ):
+            continue
+        lines.append(s)
+    return "\n".join(lines)
+
+
 def extract_rule_constraints_from_text(text: str, default_scope: str = "Quy cháº¿ chung") -> RuleConstraints | None:
     """Extract rule constraints from regulation text using pattern matching."""
-    text = unicodedata.normalize("NFC", text or "")
+    text = unicodedata.normalize("NFC", _strip_chunk_json_prefix(text or ""))
     if not text or len(text.strip()) < 10:
         return None
 
@@ -79,25 +99,35 @@ def extract_rule_constraints_from_text(text: str, default_scope: str = "Quy cháº
     sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(text) if s.strip()]
 
     for sentence in sentences:
+        if _JSON_NOISE_RE.search(sentence):
+            continue
         for p in _APPLIES_PATTERNS:
             m = p.search(sentence)
             if m and not applies_to:
-                applies_to = m.group(1).strip()
+                cand = m.group(1).strip(" \t\r\n.,;:\"'()[]{}")
+                if cand and len(cand) >= 4 and not re.fullmatch(r"[\d.,\s]+", cand):
+                    applies_to = cand[:180]
 
         for p in _PRECONDITION_PATTERNS:
             m = p.search(sentence)
             if m:
-                preconditions.append(m.group(0).strip())
+                val = m.group(0).strip(" \t\r\n.,;:\"'()[]{}")
+                if val and len(val) >= 8:
+                    preconditions.append(val[:220])
 
         for p in _EXCEPTION_PATTERNS:
             m = p.search(sentence)
             if m:
-                exceptions.append(m.group(0).strip())
+                val = m.group(0).strip(" \t\r\n.,;:\"'()[]{}")
+                if val and len(val) >= 8:
+                    exceptions.append(val[:220])
 
         for p in _PROHIBITION_PATTERNS:
             m = p.search(sentence)
             if m:
-                prohibitions.append(m.group(0).strip())
+                val = m.group(0).strip(" \t\r\n.,;:\"'()[]{}")
+                if val and len(val) >= 8:
+                    prohibitions.append(val[:220])
 
     if not (preconditions or exceptions or prohibitions):
         return None
@@ -116,6 +146,8 @@ def extract_constraints_for_sources(
     """Extract constraints from evidence sources (from structure or text)."""
     results: list[dict[str, Any]] = []
     for s in sources:
+        if s.kind == "table":
+            continue
         rc: RuleConstraints | None = None
         if s.structure and "rule_constraints" in s.structure:
             try:

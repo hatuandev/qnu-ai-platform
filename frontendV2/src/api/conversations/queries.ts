@@ -5,6 +5,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   createConversation,
+  deleteConversation,
   listConversations,
   listConversationTurns,
   promoteTurnToBenchmark,
@@ -107,6 +108,41 @@ export function useCreateConversationMutation(workspaceId?: string | null) {
             ]
           : [conversation],
       );
+      void queryClient.invalidateQueries({
+        queryKey: [...conversationKeys.all, "list", workspaceId],
+      });
+    },
+  });
+}
+
+export function useDeleteConversationMutation(workspaceId?: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      conversationId,
+    }: {
+      conversationId: string;
+      assistantId?: string;
+    }) => {
+      if (!workspaceId) throw new Error("workspaceId is required");
+      return deleteConversation(workspaceId, conversationId);
+    },
+    onSuccess: (_data, variables) => {
+      if (!workspaceId) return;
+      if (variables.assistantId) {
+        const listKey = conversationKeys.list(
+          workspaceId,
+          variables.assistantId,
+        );
+        queryClient.setQueryData<Conversation[]>(listKey, (previous) =>
+          previous
+            ? previous.filter((item) => item.id !== variables.conversationId)
+            : previous,
+        );
+      }
+      queryClient.removeQueries({
+        queryKey: conversationKeys.turns(workspaceId, variables.conversationId),
+      });
       void queryClient.invalidateQueries({
         queryKey: [...conversationKeys.all, "list", workspaceId],
       });

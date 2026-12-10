@@ -68,6 +68,7 @@ def _source_out(
     manual_num = getattr(source, "document_number", None)
     doc_num = manual_num or auto_document_number
     doc_num_source = "manual" if manual_num else ("auto" if auto_document_number else None)
+    eff_status = getattr(source, "effective_status", "active") or "active"
     return SourceResponse(
         id=source.id,
         workspace_id=source.workspace_id,
@@ -76,6 +77,8 @@ def _source_out(
         title=source.title,
         document_number=doc_num,
         document_number_source=doc_num_source,
+        effective_status=eff_status,
+        superseded_by_note=getattr(source, "superseded_by_note", None),
         status=source.status,
         revision_count=source.latest_revision_no,
         current_revision_no=revision.revision_no,
@@ -263,6 +266,10 @@ async def rename_source(
         actor,
         document_number=req.document_number,
         update_document_number="document_number" in req.model_fields_set,
+        effective_status=req.effective_status,
+        update_effective_status="effective_status" in req.model_fields_set,
+        superseded_by_note=req.superseded_by_note,
+        update_superseded_by_note="superseded_by_note" in req.model_fields_set,
     )
     auto_doc_nums = (
         {}

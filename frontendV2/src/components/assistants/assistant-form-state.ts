@@ -55,7 +55,7 @@ export function initialState(
     persona: assistant?.persona ?? "",
     collectionIds: assistant ? collectionIdsOf(assistant) : [],
     providerId: assistant?.chat_provider_id ?? AUTO_MODEL,
-    topK: String(assistant?.top_k ?? 5),
+    topK: String(assistant?.top_k ?? 8),
     historyTurns: String(assistant?.history_turns ?? 3),
     maxOutputTokens:
       assistant?.max_output_tokens != null

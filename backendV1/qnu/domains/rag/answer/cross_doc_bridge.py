@@ -59,10 +59,14 @@ from qnu.domains.knowledge.index.schemas import SearchHit, SearchResponse
 from qnu.domains.knowledge.index.search import _eligible, _hits, manifest
 from qnu.domains.knowledge.metadata import matches_metadata
 from qnu.domains.rag.answer.bridge_strategies import (
+    _SUMMARY_COMPARISON_RE,
+    MAX_ENTITY_PROFILE_HITS,
     MAX_EXTREME_BRIDGE_HITS,
     MAX_REVERSE_ELIGIBILITY_HITS,
     _BridgeCandidate,
     _extract_scale_target_values,
+    _load_attribute_legend_candidates,
+    _load_entity_profile_candidates,
     _load_numeric_scale_bracket_candidates,
     _load_reverse_eligibility_candidates,
     _load_single_subject_reverse_candidates,
@@ -77,14 +81,14 @@ from qnu.domains.rag.answer.schemas import AnswerRequest, EvidenceSource, ModelA
 from qnu.ports.blob_store import BlobStore
 from qnu.ports.vector_store import VectorHit
 
-BRIDGE_CACHE_VERSION = "v15"
-MAX_SOURCE_HITS_TO_SCAN = 16
-MAX_FALLBACK_SOURCE_HITS = 8
-MAX_TUPLES_TO_BRIDGE = 10
-MAX_LOOKUP_BRIDGE_HITS = 10
+BRIDGE_CACHE_VERSION = "v23"
+MAX_SOURCE_HITS_TO_SCAN = 24
+MAX_FALLBACK_SOURCE_HITS = 12
+MAX_TUPLES_TO_BRIDGE = 16
+MAX_LOOKUP_BRIDGE_HITS = 16
 MAX_CITATION_BRIDGE_HITS = 2
-MAX_QUERY_DOC_BRIDGE_HITS = 3
-MAX_TOTAL_BRIDGE_HITS = 10
+MAX_QUERY_DOC_BRIDGE_HITS = 4
+MAX_TOTAL_BRIDGE_HITS = 24
 
 _CITATION_QUERY_CUE_RE = re.compile(
     r"\b(?:nghi\s+dinh|thong\s+tu|quyet\s+dinh|quy\s+che|quy\s+dinh|dieu\s+chinh|lo\s+trinh|"
@@ -93,7 +97,8 @@ _CITATION_QUERY_CUE_RE = re.compile(
 )
 _LOOKUP_CODE_QUESTION_RE = re.compile(
     r"\b(?:ma\s+to\s+hop|ma\s+xet\s+tuyen|ma\s+gi|ma\s+nao|ky\s+hieu|ki\s+hieu|"
-    r"to\s+hop\s+nao|ma\s+doi\s+chieu|ma\s+tuong\s+ung)\b",
+    r"to\s+hop\s+nao|ma\s+doi\s+chieu|ma\s+tuong\s+ung|"
+    r"to\s+hop(?:\s+mon)?\s+xet\s+tuyen|cac\s+to\s+hop)\b",
     re.IGNORECASE,
 )
 _STMT_PAREN_TUPLE_RE = re.compile(r"\(([^()]{3,140})\)")
@@ -109,6 +114,7 @@ _chunk_scope_year = chunk_scope_year
 
 __all__ = [
     "BRIDGE_CACHE_VERSION",
+    "MAX_ENTITY_PROFILE_HITS",
     "MAX_EXTREME_BRIDGE_HITS",
     "MAX_REVERSE_ELIGIBILITY_HITS",
     "_BridgeCandidate",
@@ -118,6 +124,7 @@ __all__ = [
     "_fold_vn",
     "_has_bijection",
     "_item_matches",
+    "_load_entity_profile_candidates",
     "_load_numeric_scale_bracket_candidates",
     "_load_reverse_eligibility_candidates",
     "_load_single_subject_reverse_candidates",
@@ -569,6 +576,8 @@ async def _load_candidates_from_indexed_edges(
     q_tokens: set[str],
     remaining_lookup: int,
     remaining_cite: int,
+    *,
+    allow_all_lookup_attrs: bool = False,
 ) -> tuple[bool, list[_BridgeCandidate], list[dict[str, str]]]:
     """Query precomputed kb_chunk_edges for this run with row-filtered table precision."""
     if not run_source_hits:
@@ -773,7 +782,9 @@ async def _load_candidates_from_indexed_edges(
             continue
 
         if edge.edge_type == "lookup_appendix":
-            if not attr_label_matches_question(edge.attr_label, effective_q):
+            if not allow_all_lookup_attrs and not attr_label_matches_question(
+                edge.attr_label, effective_q
+            ):
                 continue
             resolved_codes: list[str]
             if src_cid in filtered_source_tuples:
@@ -1052,6 +1063,8 @@ async def expand_cross_document_bridge(
         "source": "none",
         "lookup_tuples": 0,
         "lookup_matches": 0,
+        "entity_profile_matches": 0,
+        "legend_matches": 0,
         "cited_doc_numbers": [],
         "citation_matches": 0,
         "added_chunk_ids": [],
@@ -1275,6 +1288,60 @@ async def expand_cross_document_bridge(
             candidate_chunks.extend(scale_cands)
             sources_used.add("numeric_scale_bracket")
 
+        # Cross-Document 360-Degree Entity Profile Fan-Out: for 1-2 concrete named entities
+        # (single-major query or 2-major comparison), pull compact row_cards across distinct
+        # documents/tables (quota/combos, K49 tuition, floor scores, historical cutoffs) so the
+        # model sees the full cross-document dossier in one pass.
+        ep_cands: list[_BridgeCandidate] = []
+        ep_summary: dict[str, Any] | None = None
+        ep_matched_chunks: list[tuple[IndexChunk, list[str]]] = []
+        if (
+            not has_reverse_elig
+            and ext_summary is None
+            and not target_doc_specs
+            and not scale_cands
+            and not q_lookup_tuples
+        ):
+            ep_cands, ep_existing_links, ep_summary = await _load_entity_profile_candidates(
+                db,
+                run,
+                workspace_id,
+                col_id,
+                top_hits,
+                effective_q,
+                q_years,
+                existing_chunk_ids,
+                matched_chunks_out=ep_matched_chunks,
+            )
+            for link in ep_existing_links:
+                _record_link(link)
+            if ep_summary is not None:
+                context_trace["entity_profile"] = ep_summary
+            if ep_cands:
+                candidate_chunks.extend(ep_cands)
+                sources_used.add("entity_profile")
+
+        # In-document attribute legend bridge: decode short numeric code lists (e.g.
+        # 'Phương thức tuyển sinh: 1,2,3,4' or narrative 'Phương thức 1 và phương thức 2')
+        # using the matching definition section in the same doc. Runs even when scale_cands
+        # matched (e.g. IELTS/VSTEP conversion referencing 'Phương thức 1 và phương thức 2').
+        top_para_hits = [h for h in top_hits if h.kind == "paragraph"]
+        if ep_matched_chunks or top_para_hits:
+            legend_cands, legend_existing = await _load_attribute_legend_candidates(
+                db,
+                run,
+                workspace_id,
+                col_id,
+                ep_matched_chunks,
+                existing_chunk_ids,
+                narrative_hits=top_para_hits,
+            )
+            for link in legend_existing:
+                _record_link(link)
+            if legend_cands:
+                candidate_chunks.extend(legend_cands)
+                sources_used.add("attribute_legend")
+
         # Only use this run's precomputed kb_chunk_edges for Hop-1 hits belonging to this same run;
         # cross-collection targets (e.g. Hop-1 hit in Col A -> appendix in Col B) use runtime fallback.
         if isinstance(hit_scope_map, dict):
@@ -1284,14 +1351,54 @@ async def expand_cross_document_bridge(
         else:
             run_source_hits = top_hits if col_id == collection_id else []
 
+        # Also include newly fanned-out entity_profile row_cards as edge sources so their
+        # combo-code lookup_appendix edges (e.g. X26, X06, X07) are resolved in the same pass.
+        if ep_cands:
+            run_source_hit_ids = {h.chunk_id for h in run_source_hits}
+            for ep_c in ep_cands:
+                if ep_c.chunk.id in run_source_hit_ids:
+                    continue
+                run_source_hit_ids.add(ep_c.chunk.id)
+                run_source_hits.append(
+                    SearchHit(
+                        chunk_id=ep_c.chunk.id,
+                        document_id="",
+                        version_id="",
+                        publication_decision_id="",
+                        source_id="",
+                        kind=ep_c.chunk.kind,
+                        text=ep_c.chunk.text or "",
+                        score=0.05,
+                        citations=ep_c.chunk.citations or {},
+                        structure=ep_c.chunk.structure or {},
+                    )
+                )
+
+        prior_lookup_cands = sum(
+            1 for c in candidate_chunks if c.edge_type in {"lookup_appendix", "query_lookup"}
+        )
         rem_lookup = (
             0
             if has_reverse_elig
             else max(
-                0, MAX_LOOKUP_BRIDGE_HITS - bridge_trace["lookup_matches"] - len(candidate_chunks)
+                0, MAX_LOOKUP_BRIDGE_HITS - bridge_trace["lookup_matches"] - prior_lookup_cands
             )
         )
         rem_cite = max(0, MAX_CITATION_BRIDGE_HITS - bridge_trace["citation_matches"])
+        is_summary_comparison = bool(
+            isinstance(ep_summary, dict)
+            and len(ep_summary.get("entities") or ()) >= 2
+            and _SUMMARY_COMPARISON_RE.search(fold_vn(f"{req.question} {effective_q}"))
+        )
+        edge_effective_q = effective_q
+        if is_summary_comparison and isinstance(ep_summary, dict):
+            missing_names = [
+                e["name"]
+                for e in (ep_summary.get("entities") or ())
+                if e.get("name") and fold_vn(e["name"]) not in fold_vn(edge_effective_q)
+            ]
+            if missing_names:
+                edge_effective_q = f"{edge_effective_q} {' '.join(missing_names)}"
 
         used_indexed, edge_candidates, existing_links = await _load_candidates_from_indexed_edges(
             db,
@@ -1299,10 +1406,11 @@ async def expand_cross_document_bridge(
             run_source_hits,
             existing_chunk_ids,
             existing_hit_rank,
-            effective_q,
+            edge_effective_q,
             q_tokens,
             rem_lookup,
             rem_cite,
+            allow_all_lookup_attrs=is_summary_comparison,
         )
         for link in existing_links:
             _record_link(link)
@@ -1402,6 +1510,10 @@ async def expand_cross_document_bridge(
             added_col_by_chunk[hit.chunk_id] = col_id
             if cand.edge_type in {"lookup_appendix", "query_lookup"}:
                 bridge_trace["lookup_matches"] += 1
+            elif cand.edge_type == "entity_profile":
+                bridge_trace["entity_profile_matches"] += 1
+            elif cand.edge_type == "attribute_legend":
+                bridge_trace["legend_matches"] += 1
             elif cand.edge_type in {"document_citation", "query_document"}:
                 bridge_trace["citation_matches"] += 1
                 if cand.match_key and cand.match_key not in cited_doc_numbers_seen:

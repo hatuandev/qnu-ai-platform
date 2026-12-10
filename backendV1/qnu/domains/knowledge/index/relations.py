@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from qnu.domains.knowledge.document_identity import (
     infer_document_kind,
+    is_polluted_notice_doc_number,
 )
 from qnu.domains.knowledge.document_identity import (
     is_bare_preamble_doc_number as _is_bare_preamble_doc_number,
@@ -148,6 +149,8 @@ class CrossDocLink(BaseModel):
         "document_citation",
         "query_document",
         "page_continuation",
+        "entity_profile",
+        "attribute_legend",
     ]
     source_chunk_id: str | None = None
     source_chunk_ids: list[str] = Field(default_factory=list)
@@ -174,6 +177,8 @@ class CrossDocLink(BaseModel):
             "document_citation",
             "query_document",
             "page_continuation",
+            "entity_profile",
+            "attribute_legend",
         } or not target_cid:
             return None
         src_cid = str(raw.get("source_chunk_id") or "").strip() or None
@@ -310,7 +315,12 @@ def resolve_source_doc_number(
         if ctx_title_num and not _is_bare_preamble_doc_number(ctx_title_num):
             return ctx_title_num
         raw_ctx_num = str(ctx.get("document_number") or "").strip()
-        if raw_ctx_num and not _is_bare_preamble_doc_number(raw_ctx_num):
+        effective_title = raw_title or str(ctx.get("title") or "")
+        if (
+            raw_ctx_num
+            and not _is_bare_preamble_doc_number(raw_ctx_num)
+            and not is_polluted_notice_doc_number(effective_title, raw_ctx_num)
+        ):
             return raw_ctx_num
     return None
 

@@ -1,3 +1,4 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import {
   Activity,
@@ -18,6 +19,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Trash2,
   X,
 } from "lucide-react";
 import { Fragment, useEffect, useMemo, useState } from "react";
@@ -25,6 +27,7 @@ import { toast } from "sonner";
 import { ApiProblemError } from "@/api/client";
 import { useCollectionsQuery } from "@/api/knowledge/queries";
 import {
+  operationsKeys,
   useOperationsGroupedJobsQuery,
   useOperationsJobsQuery,
   useOperationsSummaryQuery,
@@ -32,6 +35,7 @@ import {
 import {
   acceptOperationAction,
   canInspectJobArtifacts,
+  clearOperationsJobsLog,
   downloadOperationsJobsLog,
   getOperationJobDetail,
   previewJobRecovery,
@@ -41,6 +45,7 @@ import type {
   OperationJobItem,
 } from "@/api/operations/types";
 import { useWorkspacesQuery } from "@/api/workspaces/queries";
+import { ConfirmDialog } from "@/components/admin/confirm-dialog";
 import { CopyButton } from "@/components/admin/copy-button";
 import { DataPagination } from "@/components/admin/data-pagination";
 import { EmptyState } from "@/components/admin/empty-state";
@@ -207,14 +212,33 @@ function fallbackTargetLabel(job: OperationJobItem): string {
   }
 }
 
+function progressPercent(job: OperationJobItem): number | null {
+  if (
+    job.progress_total === null ||
+    job.progress_total === undefined ||
+    job.progress_total <= 0
+  ) {
+    return null;
+  }
+  const done = job.progress_done ?? 0;
+  return Math.max(
+    0,
+    Math.min(100, Math.round((done / job.progress_total) * 100)),
+  );
+}
+
 function formatProgress(job: OperationJobItem): string {
   if (job.progress_total !== null && job.progress_total !== undefined) {
     const done = job.progress_done ?? 0;
-    if (job.kind === "ocr") return `${done} / ${job.progress_total} trang`;
+    const pct = progressPercent(job);
+    const pctText = pct !== null ? ` (${pct}%)` : "";
+    const doneFmt = done.toLocaleString("vi-VN");
+    const totalFmt = job.progress_total.toLocaleString("vi-VN");
+    if (job.kind === "ocr") return `${doneFmt} / ${totalFmt} trang${pctText}`;
     if (job.kind === "index" || job.kind === "spelling") {
-      return `${done} / ${job.progress_total} đoạn`;
+      return `${doneFmt} / ${totalFmt} đoạn${pctText}`;
     }
-    return `${done} / ${job.progress_total}`;
+    return `${doneFmt} / ${totalFmt}${pctText}`;
   }
   if (job.kind === "turn") {
     if (job.usage_tokens && job.usage_tokens > 0) {
@@ -226,6 +250,28 @@ function formatProgress(job: OperationJobItem): string {
     return `${job.usage_tokens.toLocaleString("vi-VN")} token`;
   }
   return "—";
+}
+
+function JobProgressDisplay({ job }: { job: OperationJobItem }) {
+  const text = formatProgress(job);
+  const pct = progressPercent(job);
+  const isActive = job.status === "running" || job.status === "queued";
+  if (!isActive || pct === null) {
+    return <span>{text}</span>;
+  }
+  return (
+    <div className="space-y-1 min-w-[120px]">
+      <span className="block whitespace-nowrap">{text}</span>
+      <div className="h-1.5 w-28 rounded-full bg-muted overflow-hidden">
+        <div
+          className="h-full rounded-full bg-primary transition-[width] duration-300"
+          style={{
+            width: `${Math.max(pct, job.status === "running" ? 4 : 0)}%`,
+          }}
+        />
+      </div>
+    </div>
+  );
 }
 
 function isSupersededIndexJob(job: OperationJobItem): boolean {
@@ -319,6 +365,8 @@ function describeErrorCode(code: string): string {
       "Khóa API của nhà cung cấp AI không hợp lệ hoặc đã hết quyền truy cập. Kiểm tra lại cấu hình trong ModelOps.",
     chat_provider_rate_limited:
       "Nhà cung cấp AI đang giới hạn tần suất gọi (HTTP 429). Hãy chờ ít phút hoặc giảm số tác vụ chạy đồng thời.",
+    chat_provider_unavailable:
+      "Nhà cung cấp AI hoặc cổng trung gian tạm thời quá tải hoặc lỗi 5xx. Bạn có thể thử lại hoặc cấu hình mô hình dự phòng cho trợ lý.",
     chat_provider_quota_exceeded:
       "Nhà cung cấp AI đã vượt hạn mức sử dụng (quota).",
     ocr_spelling_interrupted:
@@ -416,7 +464,10 @@ function OperationsPage() {
   const [isLoadingJobDetail, setIsLoadingJobDetail] = useState(false);
   const [isRecoveringJob, setIsRecoveringJob] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
+  const [clearLogsConfirmOpen, setClearLogsConfirmOpen] = useState(false);
+  const [isClearingLogs, setIsClearingLogs] = useState(false);
 
+  const queryClient = useQueryClient();
   const storeWorkspaceId = useUiStore((s) => s.activeWorkspaceId);
 
   useEffect(() => {
@@ -543,6 +594,28 @@ function OperationsPage() {
     }
   };
 
+  const handleConfirmClearLogs = async () => {
+    if (!effectiveWorkspaceId || isClearingLogs) return;
+    setIsClearingLogs(true);
+    try {
+      const res = await clearOperationsJobsLog(effectiveWorkspaceId);
+      setClearLogsConfirmOpen(false);
+      setSelectedJob(null);
+      setSelectedJobPasses([]);
+      setPage(1);
+      await queryClient.invalidateQueries({ queryKey: operationsKeys.all });
+      toast.success(
+        res.cleared_jobs > 0
+          ? `Đã dọn ${res.cleared_jobs.toLocaleString("vi-VN")} mục nhật ký tác vụ đã kết thúc.`
+          : "Đã làm sạch danh sách nhật ký tác vụ.",
+      );
+    } catch (err) {
+      toast.error(formatApiError(err, "Không thể xóa nhật ký tác vụ lúc này."));
+    } finally {
+      setIsClearingLogs(false);
+    }
+  };
+
   const handleOpenJobDetail = async (
     job: OperationJobItem,
     passesOverride?: OperationJobItem[],
@@ -653,6 +726,22 @@ function OperationsPage() {
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
+
+            <Button
+              variant="outline"
+              className="gap-1.5"
+              onClick={() => setClearLogsConfirmOpen(true)}
+              disabled={
+                !effectiveWorkspaceId || totalJobs === 0 || isClearingLogs
+              }
+            >
+              {isClearingLogs ? (
+                <Loader2 className="size-4 animate-spin" />
+              ) : (
+                <Trash2 className="size-4" />
+              )}
+              <span>Xóa nhật ký</span>
+            </Button>
 
             <Button
               variant="outline"
@@ -1115,9 +1204,11 @@ function OperationsPage() {
                             {statusBadge(group.status, group.latest_error_code)}
                           </TableCell>
                           <TableCell className="text-muted-foreground text-xs tabular-nums">
-                            {singleStep
-                              ? formatProgress(singleStep)
-                              : `${group.step_count} bước`}
+                            {singleStep ? (
+                              <JobProgressDisplay job={singleStep} />
+                            ) : (
+                              `${group.step_count} bước`
+                            )}
                           </TableCell>
                           <TableCell className="text-muted-foreground text-xs tabular-nums">
                             {formatDate(group.latest_at)}
@@ -1192,7 +1283,7 @@ function OperationsPage() {
                                   {statusBadge(step.status, step.error_code)}
                                 </TableCell>
                                 <TableCell className="text-muted-foreground text-xs tabular-nums">
-                                  {formatProgress(step)}
+                                  <JobProgressDisplay job={step} />
                                 </TableCell>
                                 <TableCell className="text-muted-foreground text-xs tabular-nums">
                                   {formatDate(
@@ -1290,8 +1381,8 @@ function OperationsPage() {
                         <TableCell>
                           {statusBadge(job.status, job.error_code)}
                         </TableCell>
-                        <TableCell className="text-muted-foreground text-xs">
-                          {formatProgress(job)}
+                        <TableCell className="text-muted-foreground text-xs tabular-nums">
+                          <JobProgressDisplay job={job} />
                         </TableCell>
                         <TableCell className="text-muted-foreground text-xs tabular-nums">
                           {formatDate(job.started_at || job.created_at)}
@@ -1819,6 +1910,19 @@ function OperationsPage() {
             })()}
         </SheetContent>
       </Sheet>
+
+      <ConfirmDialog
+        open={clearLogsConfirmOpen}
+        onOpenChange={(open) => {
+          if (!open && !isClearingLogs) setClearLogsConfirmOpen(false);
+        }}
+        title="Xóa nhật ký tác vụ đã kết thúc"
+        description="Toàn bộ lịch sử tác vụ đã kết thúc sẽ được ẩn khỏi trang này và nhật ký trực tiếp cũ sẽ được dọn sạch. Các tác vụ đang chạy, tài liệu kho tri thức, chỉ mục và lịch sử hội thoại không bị ảnh hưởng."
+        confirmLabel="Xóa nhật ký"
+        confirmVariant="destructive"
+        isLoading={isClearingLogs}
+        onConfirm={() => void handleConfirmClearLogs()}
+      />
     </div>
   );
 }

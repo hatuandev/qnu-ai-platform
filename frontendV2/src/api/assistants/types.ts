@@ -21,6 +21,7 @@ export type RagPolicy = {
   allow_export_pdf?: boolean;
   allow_export_xlsx?: boolean;
   visible_chat_provider_ids?: string[] | null;
+  fallback_chat_provider_ids?: string[] | null;
 };
 
 export type AssistantResponse = {
@@ -101,11 +102,20 @@ export type AssistantReadiness = {
   checked_at: string;
 };
 
+export type PersonaDomainPreset =
+  | "admission"
+  | "academic"
+  | "administration"
+  | "student_support"
+  | "library"
+  | "it_helpdesk";
+
 export type PersonaCraftRequest = {
   topic: string;
   name?: string | null;
   target_audience?: string | null;
   tone?: string | null;
+  domain_preset?: PersonaDomainPreset | null;
   provider_id?: string | null;
 };
 

@@ -14,6 +14,7 @@ _ASSISTANT_ONLY_POLICY_FIELDS = frozenset(
         "allow_export_pdf",
         "allow_export_xlsx",
         "visible_chat_provider_ids",
+        "fallback_chat_provider_ids",
     }
 )
 
@@ -27,6 +28,7 @@ class AssistantRagPolicy(RagPolicy):
     allow_export_pdf: bool = False
     allow_export_xlsx: bool = False
     visible_chat_provider_ids: list[str] | None = Field(default=None, max_length=100)
+    fallback_chat_provider_ids: list[str] = Field(default_factory=list, max_length=5)
 
     @field_validator("suggested_prompts")
     @classmethod
@@ -45,6 +47,18 @@ class AssistantRagPolicy(RagPolicy):
         if not cleaned:
             raise ValueError("Cần chọn ít nhất một mô hình hiển thị khi bật chọn lọc.")
         return cleaned[:100]
+
+    @field_validator("fallback_chat_provider_ids", mode="before")
+    @classmethod
+    def clean_fallback_chat_provider_ids(cls, values: object) -> list[str]:
+        if values is None:
+            return []
+        if not isinstance(values, list):
+            raise TypeError("Danh sách mô hình dự phòng phải là mảng.")
+        cleaned = list(
+            dict.fromkeys(v.strip() for v in values if isinstance(v, str) and v.strip())
+        )
+        return cleaned[:5]
 
     def model_dump(self, *args, **kwargs):
         exclude = kwargs.get("exclude")
@@ -161,12 +175,25 @@ class AssistantReadiness(BaseModel):
     checked_at: datetime
 
 
+PersonaDomainPreset = Literal[
+    "admission",
+    "academic",
+    "administration",
+    "student_support",
+    "library",
+    "it_helpdesk",
+]
+
+
 class PersonaCraftRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     topic: str = Field(min_length=2, max_length=500, description="Mô tả mục đích hoặc chủ đề của trợ lý")
     name: str | None = Field(default=None, max_length=160, description="Tên gợi ý ban đầu nếu có")
     target_audience: str | None = Field(default=None, max_length=200, description="Đối tượng phục vụ")
     tone: str | None = Field(default=None, max_length=100, description="Phong cách/văn phong")
+    domain_preset: PersonaDomainPreset | None = Field(
+        default=None, description="Lĩnh vực mẫu nghiệp vụ QNU (tùy chọn)"
+    )
     provider_id: str | None = Field(default=None, max_length=64, description="Mã nhà cung cấp mô hình AI")
 
 

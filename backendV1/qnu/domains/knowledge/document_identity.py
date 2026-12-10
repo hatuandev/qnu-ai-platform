@@ -181,6 +181,14 @@ _SO_ATTR_LABELS = frozenset({"số", "số hiệu", "số văn bản", "số quy
 MAX_LEGAL_REFS = 8
 
 _BARE_PREAMBLE_DECISION_RE = re.compile(r"^\d{1,5}/(?:QĐ|QD|HĐBT|HDBT)$", re.IGNORECASE)
+_NOTICE_TITLE_RE = re.compile(
+    r"^\s*(?:tb|thông\s+báo|thong\s+bao|thông\s+tin|thong\s+tin|hd|hướng\s+dẫn|huong\s+dan)\b",
+    re.IGNORECASE,
+)
+_EXTERNAL_MINISTRY_DOC_RE = re.compile(
+    r"/(?:NĐ-CP|ND-CP|TT-BGDĐT|TT-BGDDT|QĐ-BGDĐT|QD-BGDDT|QĐ-TTG|QD-TTG|QH\d*)$",
+    re.IGNORECASE,
+)
 _HEADER_OWN_DOC_NUMBER_RE = re.compile(
     r"\bSố:\s*(\d{1,5}/\d{4}/[A-ZĐ]{1,6}\d{0,2}(?:-[A-ZĐ0-9]+)*"
     r"|\d{1,5}/(?:QĐ|QD|NĐ|ND|TT|KH|TB|CV|HD|NQ|QC)(?:-[A-ZĐ0-9]+)*)\b",
@@ -273,6 +281,17 @@ def normalize_document_number(raw: str | None) -> str | None:
 def is_bare_preamble_doc_number(doc_number: str | None) -> bool:
     """True for bare historical founding-decree numbers without issuing authority (e.g. '1842/QĐ', '02/HĐBT')."""
     return bool(doc_number and _BARE_PREAMBLE_DECISION_RE.fullmatch(doc_number.strip()))
+
+
+def is_polluted_notice_doc_number(title: str | None, doc_number: str | None) -> bool:
+    """True when an institutional notice/info title was polluted with a parent ministry/government doc number."""
+    if not title or not doc_number:
+        return False
+    if is_bare_preamble_doc_number(doc_number):
+        return True
+    if not _NOTICE_TITLE_RE.match(title.strip()):
+        return False
+    return bool(_EXTERNAL_MINISTRY_DOC_RE.search(doc_number.strip()))
 
 
 def normalize_doc_number_key(text: str | None) -> str:
@@ -370,17 +389,69 @@ def _extract_from_annotations(annotations: list[dict]) -> tuple[str | None, list
             if norm_label not in _SO_ATTR_LABELS:
                 continue
             normalized = normalize_document_number(value)
-            if normalized:
-                ev = [
-                    {"citation": str(e["citation"]), "quote": str(e["quote"])}
-                    for e in (ann.get("evidence") or [])
-                    if isinstance(e, dict) and e.get("citation") and e.get("quote")
-                ]
-                return normalized, ev
+            if not normalized or is_bare_preamble_doc_number(normalized):
+                continue
+            ev = [
+                {"citation": str(e["citation"]), "quote": str(e["quote"])}
+                for e in (ann.get("evidence") or [])
+                if isinstance(e, dict) and e.get("citation") and e.get("quote")
+            ]
+            if ev and all(_CAN_CU_ANY_RE.search(e["quote"]) for e in ev):
+                continue
+            return normalized, ev
     return None, []
 
 
-def _extract_from_page1(documents: list[dict]) -> tuple[str | None, list[dict[str, str]]]:
+_BLANK_HEADER_SO_RE = re.compile(
+    r"(?i)^\s*số(?:\s+hiệu)?\s*[:.]?\s*/\s*[A-Za-zĐđ][A-Za-zĐđ0-9-]*"
+)
+
+
+def _iter_content_header_paragraphs(content: dict | None, *, limit: int = 12) -> list[str]:
+    """Return the first ``limit`` paragraph strings from compiled/published content before body/Căn cứ."""
+    if not isinstance(content, dict):
+        return []
+    out: list[str] = []
+    for section in content.get("sections") or []:
+        if not isinstance(section, dict):
+            continue
+        for para in section.get("paragraphs") or []:
+            text = (
+                str(para.get("text") or "").strip()
+                if isinstance(para, dict)
+                else str(para or "").strip()
+            )
+            if not text:
+                continue
+            if _CAN_CU_START_RE.match(text) or _BODY_SECTION_START_RE.match(text):
+                return out
+            out.append(text)
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def _extract_from_content_header(content: dict | None) -> tuple[str | None, list[dict[str, str]]]:
+    """Extract official letterhead 'Số: <doc_num>' from early published content paragraphs.
+
+    Published/reviewed Markdown/content reflects human-verified red-stamp numbers (e.g.
+    'Số: 1906/TB-ĐHQN') even when raw OCR blocks still contain a blank stamp ('Số: /TB-ĐHQN').
+    Stops before any 'Căn cứ' or body section so cited external regulations are never picked.
+    """
+    for idx, text in enumerate(_iter_content_header_paragraphs(content, limit=12)):
+        if _CAN_CU_ANY_RE.search(text):
+            continue
+        m = _HEADER_SO_RE.search(text)
+        if m:
+            normalized = normalize_document_number(m.group(1))
+            if normalized and not is_bare_preamble_doc_number(normalized):
+                return normalized, [{"citation": f"paragraph:0:{idx}", "quote": text[:200]}]
+    return None, []
+
+
+def _extract_from_page1(
+    documents: list[dict], *, allow_issued_as_fallback: bool = True
+) -> tuple[str | None, list[dict[str, str]]]:
     if len(documents) != 1:
         return None, []
     doc = documents[0]
@@ -393,28 +464,43 @@ def _extract_from_page1(documents: list[dict]) -> tuple[str | None, list[dict[st
     run_id = doc.get("ocr_run_id") or ""
     blocks = (first.get("blocks") or [])[:20]
 
-    # Pass 1: explicit "Số: <doc_num>" header block on page 1
+    has_blank_own_header_stamp = False
+    # Pass 1: explicit "Số: <doc_num>" header block on page 1 (never from "Căn cứ ..." legal basis lines)
     for block in blocks:
         text = str(block.get("text") or "").strip()
         if not text:
+            continue
+        if _CAN_CU_START_RE.match(text) or _BODY_SECTION_START_RE.match(text):
+            break
+        if _CAN_CU_ANY_RE.search(text):
+            continue
+        if _BLANK_HEADER_SO_RE.match(text):
+            has_blank_own_header_stamp = True
             continue
         m = _HEADER_SO_RE.search(text)
         if m:
             normalized = normalize_document_number(m.group(1))
-            if normalized:
+            if normalized and not is_bare_preamble_doc_number(normalized):
                 ev_id = block.get("evidence_id") or ""
                 ev = [{"citation": f"{run_id}:{ev_id}", "quote": text}] if run_id and ev_id else []
                 return normalized, ev
 
-    # Pass 2: explicit "ban hành kèm theo Thông tư số <doc_num>" on page 1
+    # Pass 2: explicit "ban hành kèm theo Thông tư số <doc_num>" on page 1 (only when the document
+    # itself is an attachment/regulation without its own letterhead 'Số: /...' stamp).
+    if not allow_issued_as_fallback or has_blank_own_header_stamp:
+        return None, []
     for block in blocks:
         text = str(block.get("text") or "").strip()
         if not text:
             continue
+        if _CAN_CU_START_RE.match(text) or _BODY_SECTION_START_RE.match(text):
+            break
+        if _CAN_CU_ANY_RE.search(text):
+            continue
         m = _ISSUED_AS_RE.search(text)
         if m:
             normalized = normalize_document_number(m.group(1))
-            if normalized:
+            if normalized and not is_bare_preamble_doc_number(normalized):
                 ev_id = block.get("evidence_id") or ""
                 ev = [{"citation": f"{run_id}:{ev_id}", "quote": text}] if run_id and ev_id else []
                 return normalized, ev
@@ -636,15 +722,22 @@ def extract_document_identity(
         raw_explicit = unicodedata.normalize("NFC", explicit_document_number.strip())
         doc_num = normalize_document_number(raw_explicit) or raw_explicit
     if not doc_num:
+        doc_num, evidence = _extract_from_content_header(content)
+    if not doc_num:
+        doc_num, evidence = _extract_from_page1(documents, allow_issued_as_fallback=False)
+    if not doc_num:
         doc_num, evidence = _extract_from_annotations(annotations)
     if not doc_num:
-        doc_num, evidence = _extract_from_page1(documents)
+        doc_num, evidence = _extract_from_page1(documents, allow_issued_as_fallback=True)
     # Fallback only if content title itself contains an explicit standard VN document number.
-    if not doc_num and isinstance(content, dict):
-        title = str(content.get("title") or "")
-        for m in _RAW_DOC_NUM_RE.finditer(title):
+    title_text = str(content.get("title") or "") if isinstance(content, dict) else ""
+    if doc_num and is_polluted_notice_doc_number(title_text, doc_num):
+        doc_num = None
+        evidence = []
+    if not doc_num and title_text:
+        for m in _RAW_DOC_NUM_RE.finditer(title_text):
             candidate = normalize_document_number(m.group(1))
-            if candidate:
+            if candidate and not is_bare_preamble_doc_number(candidate):
                 doc_num = candidate
                 break
 
@@ -673,7 +766,7 @@ def format_document_label(
 ) -> str:
     """Build a human- and LLM-readable source label carrying the official document number."""
     clean_title = (title or "").strip()
-    if not document_number:
+    if not document_number or is_polluted_notice_doc_number(clean_title, document_number):
         return clean_title
     num_key = document_number_key(document_number)
     if clean_title and num_key:

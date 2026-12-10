@@ -22,6 +22,7 @@ from qnu.platform.logging import get_logger
 logger = get_logger(__name__)
 
 VERSION = "qnu.rag.semantic-cache/v2"
+FAST_PUBLIC_CACHE_VERSION = "qnu.rag.public-fast-cache/v1"
 LOCAL_CACHE_MAX_ENTRIES = 256
 
 _FILLER_PHRASES = [
@@ -232,7 +233,9 @@ async def invalidate_semantic_cache(
     to_delete = []
     for k, (_, v) in list(_LOCAL_SEMANTIC_CACHE.items()):
         if v.get("workspace_id") == workspace_id and (
-            index_run_id is None or v.get("index_run_id") == index_run_id
+            index_run_id is None
+            or v.get("index_run_id") == index_run_id
+            or index_run_id in (v.get("index_run_ids") or ())
         ):
             to_delete.append(k)
     for k in to_delete:
@@ -243,3 +246,82 @@ async def invalidate_semantic_cache(
         except Exception:
             pass
     return cleared
+
+
+def fast_public_cache_key(
+    *,
+    workspace_id: str,
+    collection_runs: list[tuple[str, str, int]],
+    normalized_query: str,
+    persona: str,
+    provider_id: str | None,
+    model_name: str | None,
+    policy_fingerprint: str,
+    validity_fingerprint: str,
+    prompt_version: str,
+) -> str:
+    """Generation- and validity-bound cache key for zero-retrieval public turn hits."""
+    material = {
+        "version": FAST_PUBLIC_CACHE_VERSION,
+        "workspace_id": workspace_id,
+        "collection_runs": sorted(collection_runs),
+        "normalized_query": normalized_query,
+        "persona_sha256": digest(persona or ""),
+        "provider_id": provider_id or "",
+        "model_name": model_name or "",
+        "policy_fingerprint": policy_fingerprint,
+        "validity_fingerprint": validity_fingerprint,
+        "prompt_version": prompt_version,
+    }
+    return f"pub_fast_cache:{digest(material)}"
+
+
+class FastPublicCacheEntry(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    version: str = FAST_PUBLIC_CACHE_VERSION
+    workspace_id: str
+    index_run_ids: list[str] = Field(default_factory=list)
+    normalized_query: str
+    response: dict[str, Any]
+    saved_tokens: int | None = None
+
+
+async def get_fast_public_cache(cache_key: str) -> FastPublicCacheEntry | None:
+    local_data = _local_get(cache_key)
+    if local_data is not None:
+        try:
+            entry = FastPublicCacheEntry.model_validate(local_data)
+            if entry.version == FAST_PUBLIC_CACHE_VERSION:
+                return entry
+        except (ValidationError, TypeError):
+            pass
+        await discard_semantic_cache(cache_key)
+        return None
+
+    try:
+        raw = await cache.get_json(cache_key)
+        if raw is not None:
+            try:
+                entry = FastPublicCacheEntry.model_validate(raw)
+            except (ValidationError, TypeError):
+                await discard_semantic_cache(cache_key)
+                return None
+            if entry.version != FAST_PUBLIC_CACHE_VERSION:
+                await discard_semantic_cache(cache_key)
+                return None
+            _local_set(cache_key, raw, max(60, min(ttl_seconds(), 600)))
+            return entry
+    except Exception as exc:
+        logger.warning("fast_public_cache_read_failed", error=str(exc))
+    return None
+
+
+async def store_fast_public_cache(
+    cache_key: str, entry: FastPublicCacheEntry, ttl_seconds: int = 3600
+) -> None:
+    payload = entry.model_dump()
+    _local_set(cache_key, payload, ttl_seconds)
+    try:
+        await cache.set_json(cache_key, payload, ttl_seconds)
+    except Exception as exc:
+        logger.warning("fast_public_cache_write_failed", error=str(exc))

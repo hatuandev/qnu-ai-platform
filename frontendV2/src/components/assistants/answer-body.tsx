@@ -1,6 +1,16 @@
-import { ChevronDown, HelpCircle, Quote, TriangleAlert } from "lucide-react";
+import {
+  ChevronDown,
+  ClockAlert,
+  HelpCircle,
+  Quote,
+  TriangleAlert,
+} from "lucide-react";
 import { useState } from "react";
-import type { AnswerResult, AnswerSource } from "@/api/answer-reviews";
+import type {
+  AnswerResult,
+  AnswerSource,
+  EvidenceState,
+} from "@/api/answer-reviews";
 import { CitationBadge } from "@/components/knowledge/citation-badge";
 import { MarkdownContent } from "@/components/knowledge/markdown-content";
 import { Badge } from "@/components/ui/badge";
@@ -12,6 +22,26 @@ import {
 } from "@/components/ui/collapsible";
 import { cn } from "@/lib/utils";
 
+const EVIDENCE_STATE_NOTICE: Partial<
+  Record<EvidenceState, { label: string; detail: string; isOutdated?: boolean }>
+> = {
+  partial: {
+    label: "Trả lời một phần",
+    detail:
+      "Một số nội dung trong câu hỏi chưa có căn cứ trong tài liệu hiện có.",
+  },
+  outdated: {
+    label: "Tài liệu đã cũ / hết hiệu lực",
+    detail:
+      "Thông tin dưới đây trích từ văn bản đã được đánh dấu hết hiệu lực hoặc đã bị thay thế.",
+    isOutdated: true,
+  },
+  conflict: {
+    label: "Lưu ý đối chiếu hiệu lực",
+    detail:
+      "Phát hiện văn bản liên quan có thay đổi hoặc khác biệt hiệu lực; cần đối chiếu bản gốc.",
+  },
+};
 const REASON_TEXT: Record<string, string> = {
   no_eligible_content:
     "Kho tri thức chưa có nội dung phù hợp để trả lời câu hỏi này.",
@@ -22,6 +52,21 @@ const REASON_TEXT: Record<string, string> = {
   answer_verification_uncertain:
     "Bước kiểm chứng câu trả lời chưa đủ chắc chắn để công bố.",
 };
+
+function EvidenceStateNotice({ state }: { state?: EvidenceState | null }) {
+  if (!state) return null;
+  const info = EVIDENCE_STATE_NOTICE[state];
+  if (!info) return null;
+  const Icon = info.isOutdated ? ClockAlert : TriangleAlert;
+  return (
+    <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs text-amber-800 dark:border-amber-400/25 dark:bg-amber-950/20 dark:text-amber-300">
+      <Icon className="mt-0.5 size-3.5 shrink-0" />
+      <p className="leading-relaxed">
+        <span className="font-semibold">{info.label}:</span> {info.detail}
+      </p>
+    </div>
+  );
+}
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -176,7 +221,7 @@ function SourceItem({
   );
 }
 
-function SourceList({ sources }: { sources: AnswerSource[] }) {
+export function SourceList({ sources }: { sources: AnswerSource[] }) {
   return (
     <ul className="space-y-2">
       {sources.map((source, index) => (
@@ -279,9 +324,11 @@ function InsufficientEvidenceCallout({ result }: { result: AnswerResult }) {
 export function AnswerBody({
   result,
   onSelectEvidence,
+  hideSourceActions = false,
 }: {
   result: AnswerResult;
   onSelectEvidence?: (evidenceId: string, index: number) => void;
+  hideSourceActions?: boolean;
 }) {
   if (result.status === "insufficient_evidence") {
     return <InsufficientEvidenceCallout result={result} />;
@@ -292,6 +339,7 @@ export function AnswerBody({
 
   return (
     <div className="space-y-3">
+      <EvidenceStateNotice state={result.evidence_state} />
       {reason ? (
         <p className="flex items-start gap-2 text-xs text-muted-foreground">
           <TriangleAlert className="mt-0.5 size-3.5 shrink-0" />
@@ -309,7 +357,7 @@ export function AnswerBody({
       ) : result.answer ? (
         <MarkdownContent content={result.answer} compact />
       ) : null}
-      {result.sources.length > 0 ? (
+      {!hideSourceActions && result.sources.length > 0 ? (
         <div className="flex items-center gap-2 pt-1 flex-wrap">
           {onSelectEvidence && (
             <Button

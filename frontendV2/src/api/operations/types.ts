@@ -102,6 +102,12 @@ export interface OperationsSummaryResponse {
   usage?: Array<Record<string, unknown>>;
 }
 
+export interface ClearOperationsLogsResponse {
+  cleared_at: string;
+  cleared_jobs: number;
+  cleared_streams: number;
+}
+
 export type JobLogLevel = "info" | "success" | "warn" | "error";
 
 export interface JobLogEntry {

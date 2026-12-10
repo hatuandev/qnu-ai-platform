@@ -356,7 +356,7 @@ def extract_safe_conversation_memory(
             if ent not in active_entities:
                 active_entities.append(ent)
 
-        # Extract brief grounded conclusion (max 160 chars) from first verified statement
+        # Extract brief grounded conclusion (max 360 chars) from first verified statement
         stmts = result.get("statements") or []
         if stmts and isinstance(stmts, list):
             first_stmt = stmts[0]
@@ -365,9 +365,9 @@ def extract_safe_conversation_memory(
             )
             clean_stmt = _normalize(stmt_text)
             if clean_stmt:
-                short_conclusion = clean_stmt[:160] + ("..." if len(clean_stmt) > 160 else "")
+                short_conclusion = clean_stmt[:360] + ("..." if len(clean_stmt) > 360 else "")
                 grounded_conclusions.append({
-                    "question": q[:100],
+                    "question": q[:140],
                     "conclusion": short_conclusion,
                 })
 

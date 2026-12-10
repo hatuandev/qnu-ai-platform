@@ -225,6 +225,7 @@ export function formToRagPolicy(
         : Number(form.temperature),
     suggested_prompts: base.suggested_prompts ?? [],
     visible_chat_provider_ids: base.visible_chat_provider_ids ?? null,
+    fallback_chat_provider_ids: base.fallback_chat_provider_ids ?? [],
   };
 }
 

@@ -2,7 +2,7 @@
 
 from datetime import timedelta
 
-from sqlalchemy import or_, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from qnu.domains.assistants.schemas import AssistantConfig, AssistantRagPolicy
@@ -143,6 +143,36 @@ async def update(
     )
     await db.commit()
     return row
+
+
+async def remove(
+    db: AsyncSession,
+    actor: AuthActor,
+    workspace_id: str,
+    conversation_id: str,
+) -> None:
+    row = await owned(db, actor, workspace_id, conversation_id)
+    cancelled_turns = await cancel_related_jobs(db, workspace_id, "conversation", row)
+    await db.execute(
+        delete(ConversationTurn).where(
+            ConversationTurn.conversation_id == row.id,
+            ConversationTurn.workspace_id == workspace_id,
+        )
+    )
+    assistant_id = row.assistant_id
+    await db.delete(row)
+    await record_workspace_event(
+        db,
+        workspace_id=workspace_id,
+        actor=actor,
+        action="conversation.deleted",
+        detail={
+            "conversation_id": conversation_id,
+            "assistant_id": assistant_id,
+            "cancelled_turns": cancelled_turns,
+        },
+    )
+    await db.commit()
 
 
 async def expire(db: AsyncSession, conversation: Conversation) -> None:

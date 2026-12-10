@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import {
   type PersonaCraftResponse,
+  type PersonaDomainPreset,
   useCraftPersonaMutation,
 } from "@/api/assistants";
 import { ApiProblemError } from "@/api/client";
@@ -35,11 +36,62 @@ export type AssistantPersonaCraftDialogProps = {
   }) => void;
 };
 
-const TOPIC_PRESETS = [
-  "Tư vấn tuyển sinh ĐH Quy Nhơn 2026",
-  "Hỗ trợ học vụ, khảo thí & đăng ký tín chỉ",
-  "Cố vấn học tập & Kế hoạch đào tạo sinh viên",
-  "Tư vấn hướng nghiệp, việc làm & doanh nghiệp",
+type DomainPresetOption = {
+  key: PersonaDomainPreset;
+  label: string;
+  topic: string;
+  audience: string;
+  tone: string;
+};
+
+const DOMAIN_PRESETS: DomainPresetOption[] = [
+  {
+    key: "admission",
+    label: "Tuyển sinh",
+    topic: "Tư vấn tuyển sinh đại học chính quy Trường Đại học Quy Nhơn",
+    audience: "Thí sinh THPT và phụ huynh",
+    tone: "Thân thiện, gần gũi (xưng mình – bạn), chính xác số liệu",
+  },
+  {
+    key: "academic",
+    label: "Đào tạo & Học vụ",
+    topic:
+      "Hỗ trợ quy chế đào tạo, đăng ký tín chỉ, khảo thí và xét tốt nghiệp",
+    audience: "Sinh viên và cố vấn học tập",
+    tone: "Rõ ràng, mạch lạc, thân thiện (xưng mình – bạn)",
+  },
+  {
+    key: "administration",
+    label: "Hành chính & Quy chế",
+    topic:
+      "Tra cứu văn bản, quy chế nội bộ, biểu mẫu và quy trình hành chính QNU",
+    audience: "Cán bộ, giảng viên và đơn vị trong trường",
+    tone: "Chuẩn mực, lịch sự (xưng tôi – anh/chị), viện dẫn điều khoản rõ ràng",
+  },
+  {
+    key: "student_support",
+    label: "Công tác sinh viên",
+    topic:
+      "Hỗ trợ học bổng, miễn giảm học phí, ký túc xá, BHYT và thủ tục sinh viên",
+    audience: "Sinh viên Trường Đại học Quy Nhơn",
+    tone: "Ân cần, dễ hiểu (xưng mình – bạn), rõ điều kiện và hồ sơ",
+  },
+  {
+    key: "library",
+    label: "Thư viện & Học liệu",
+    topic:
+      "Tra cứu nội quy thư viện, dịch vụ mượn trả và nguồn học liệu số QNU",
+    audience: "Sinh viên, giảng viên và bạn đọc thư viện",
+    tone: "Thân thiện, súc tích, không bịa thông tin thư mục",
+  },
+  {
+    key: "it_helpdesk",
+    label: "Hỗ trợ CNTT",
+    topic:
+      "Hỗ trợ tài khoản, email trường, mạng Wi-Fi, LMS và sự cố hệ thống CNTT QNU",
+    audience: "Sinh viên, giảng viên và cán bộ QNU",
+    tone: "Gọn gàng theo từng bước, an toàn thông tin",
+  },
 ];
 
 export function AssistantPersonaCraftDialog({
@@ -53,6 +105,9 @@ export function AssistantPersonaCraftDialog({
   const [topic, setTopic] = useState("");
   const [targetAudience, setTargetAudience] = useState("");
   const [tone, setTone] = useState("");
+  const [domainPreset, setDomainPreset] = useState<PersonaDomainPreset | null>(
+    null,
+  );
   const [error, setError] = useState<string | null>(null);
 
   const [result, setResult] = useState<PersonaCraftResponse | null>(null);
@@ -88,6 +143,7 @@ export function AssistantPersonaCraftDialog({
         name: currentName?.trim() || null,
         target_audience: targetAudience.trim() || null,
         tone: tone.trim() || null,
+        domain_preset: domainPreset,
         provider_id: providerId || null,
       });
       setResult(response);
@@ -185,22 +241,38 @@ export function AssistantPersonaCraftDialog({
                 </FieldDescription>
               </Field>
 
-              {/* Topic Preset Chips */}
+              {/* QNU Domain Preset Chips */}
               <div className="space-y-1.5">
                 <span className="text-xs font-medium text-muted-foreground">
-                  Chủ đề gợi ý nhanh:
+                  Lĩnh vực mẫu QNU (tự gắn quy tắc nghiệp vụ chuẩn):
                 </span>
                 <div className="flex flex-wrap gap-1.5">
-                  {TOPIC_PRESETS.map((preset) => (
-                    <Badge
-                      key={preset}
-                      variant="outline"
-                      className="cursor-pointer hover:bg-accent hover:text-accent-foreground text-xs py-1 px-2.5 font-normal transition-colors"
-                      onClick={() => setTopic(preset)}
-                    >
-                      + {preset}
-                    </Badge>
-                  ))}
+                  {DOMAIN_PRESETS.map((preset) => {
+                    const active = domainPreset === preset.key;
+                    return (
+                      <Badge
+                        key={preset.key}
+                        variant={active ? "default" : "outline"}
+                        className="cursor-pointer text-xs py-1 px-2.5 font-normal transition-colors"
+                        onClick={() => {
+                          if (active) {
+                            setDomainPreset(null);
+                            return;
+                          }
+                          setDomainPreset(preset.key);
+                          setTopic(preset.topic);
+                          if (!targetAudience.trim()) {
+                            setTargetAudience(preset.audience);
+                          }
+                          if (!tone.trim()) {
+                            setTone(preset.tone);
+                          }
+                        }}
+                      >
+                        {active ? `✓ ${preset.label}` : `+ ${preset.label}`}
+                      </Badge>
+                    );
+                  })}
                 </div>
               </div>
 

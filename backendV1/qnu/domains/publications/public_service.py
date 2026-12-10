@@ -46,10 +46,12 @@ from qnu.domains.conversations.document_export import (
     ExportFormat,
     active_draft_prompt_context,
     dialogue_turn_policy,
+    disabled_format_inline_note,
     disabled_format_refusal_message,
     disabled_requested_format,
     enabled_export_formats,
     export_policy_prompt_addon,
+    has_substantive_content_request,
     is_abnormally_truncated_reply,
     is_incomplete_draft_preamble,
     render_docx,
@@ -694,7 +696,7 @@ def _history_key(session_id: str) -> str:
 
 
 async def _load_public_history(session_id: str, limit: int) -> list[dict[str, str]]:
-    cap = min(max(int(limit or 0), 0), 6)
+    cap = min(max(int(limit or 0), 0), 10)
     if cap == 0:
         return []
     raw = await get_json(_history_key(session_id))
@@ -720,9 +722,9 @@ def _build_public_rag_context(
     prior_history = [
         {
             "question": item["question"],
-            "answer": item["answer"].strip()[:1200],
+            "answer": item["answer"].strip()[:3000],
         }
-        for item in history_rows[-6:]
+        for item in history_rows[-10:]
     ]
     prior_turns = [
         {
@@ -749,14 +751,14 @@ async def _append_public_history(
 ) -> None:
     if not answer_text or not answer_text.strip():
         return
-    existing = await _load_public_history(session_id, 6)
+    existing = await _load_public_history(session_id, 10)
     existing.append(
         {
-            "question": question.strip()[:1000],
-            "answer": answer_text.strip()[:2000],
+            "question": question.strip()[:2000],
+            "answer": answer_text.strip()[:4000],
         }
     )
-    await set_json(_history_key(session_id), existing[-6:], ttl)
+    await set_json(_history_key(session_id), existing[-10:], ttl)
 
 
 def _draft_key(session_id: str, draft_id: str) -> str:
@@ -977,7 +979,12 @@ async def turn(
             model_name=selected_model_name,
         )
         disabled_fmt = disabled_requested_format(req.question, export_formats)
-        if disabled_fmt is not None:
+        hybrid_disabled_fmt = (
+            disabled_fmt
+            if disabled_fmt is not None and has_substantive_content_request(req.question)
+            else None
+        )
+        if disabled_fmt is not None and hybrid_disabled_fmt is None:
             refusal_text = disabled_format_refusal_message(disabled_fmt)
             await _append_public_history(req.session_id, req.question, refusal_text, ttl)
             await _bump_stats(
@@ -1229,7 +1236,13 @@ async def turn(
                 public_channel=True,
                 is_follow_up=bool(prior_history) or prior_turns > 0,
                 on_event=on_event,
+                fallback_provider_ids=assistant.fallback_chat_provider_ids,
+                ops_turn_id=ops_turn_id,
             )
+            if result.trace.provider_id:
+                selected_provider_id = result.trace.provider_id
+            if result.trace.model_name:
+                selected_model_name = result.trace.model_name
     except (Exception, asyncio.CancelledError) as exc:
         try:
             await _refund_turn(req.session_id, publication_id, ttl)
@@ -1263,6 +1276,11 @@ async def turn(
         latest_draft,
         allow_draft=not insufficient,
     )
+    if hybrid_disabled_fmt is not None and not insufficient:
+        base_ans = answer_override if answer_override is not None else (result.answer or "")
+        note = disabled_format_inline_note(hybrid_disabled_fmt, base_ans)
+        if note:
+            answer_override = base_ans.rstrip() + note
     rag_draft: PublicDocumentDraft | None = (
         await _store_public_draft(req.session_id, row.id, extracted_rag, ttl)
         if extracted_rag is not None
